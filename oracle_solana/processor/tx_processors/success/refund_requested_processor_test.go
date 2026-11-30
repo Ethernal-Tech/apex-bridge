@@ -163,6 +163,27 @@ func TestRefundRequestProcessorSkyline(t *testing.T) {
 		require.ErrorContains(t, err, "invalid sender addr")
 	})
 
+	t.Run("ValidateAndAddClaim off-curve sender", func(t *testing.T) {
+		pda, _, err := solana.FindProgramAddress([][]byte{[]byte("sender")}, solana.SystemProgramID)
+		require.NoError(t, err)
+
+		cfg := testRefundAppConfig()
+		metadata, err := solCore.MarshalSolMetadata(solCore.RefundBridgingRequestSolMetadata{
+			BridgingTxType:     common.TxTypeRefundRequest,
+			DestinationChainID: common.ChainIDStrPrime,
+			SenderAddr:         pda.String(),
+		})
+		require.NoError(t, err)
+
+		claims := &oCore.BridgeClaims{}
+		err = proc.ValidateAndAddClaim(claims, &solCore.SolanaTx{
+			OriginChainID: common.ChainIDStrSolana,
+			Metadata:      metadata,
+		}, cfg)
+		require.ErrorContains(t, err, "invalid sender addr")
+		require.Empty(t, claims.RefundRequestClaims)
+	})
+
 	t.Run("ValidateAndAddClaim tx value below min fee", func(t *testing.T) {
 		cfg := testRefundAppConfig()
 		metadata, err := solCore.MarshalSolMetadata(solCore.RefundBridgingRequestSolMetadata{

@@ -15,7 +15,6 @@ import (
 	"github.com/Ethernal-Tech/cardano-infrastructure/indexer"
 	"github.com/Ethernal-Tech/cardano-infrastructure/sendtx"
 	cardanowallet "github.com/Ethernal-Tech/cardano-infrastructure/wallet"
-	solanawallet "github.com/Ethernal-Tech/solana-infrastructure/wallet"
 	goEthCommon "github.com/ethereum/go-ethereum/common"
 	"github.com/hashicorp/go-hclog"
 )
@@ -405,7 +404,7 @@ func (p *BridgingRequestedProcessorSkylineImpl) validateReceiverSolana(
 ) error {
 	receiverAddr := strings.Join(receiver.Address, "")
 
-	if !solanawallet.IsSolanaAddress(receiverAddr) {
+	if !common.IsValidSolanaReceiverAddress(receiverAddr) {
 		return fmt.Errorf(
 			"found an invalid receiver addr in metadata. metadata: %v, receiver: %v", ctx.metadata, receiver)
 	}

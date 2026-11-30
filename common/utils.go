@@ -322,6 +322,13 @@ func IsValidAddress(chainID string, addr string, chainIDConverter *ChainIDConver
 	}
 }
 
+// IsValidSolanaReceiverAddress reports whether addr can receive a bridged payout on Solana.
+// Off-curve addresses (PDAs) are rejected: the relayer refuses to build a batch for them,
+// so accepting one would leave a signed batch that can never land.
+func IsValidSolanaReceiverAddress(addr string) bool {
+	return solanawallet.ValidateAddress(addr, false) == nil
+}
+
 func HTTPGet[T any](ctx context.Context, requestURL string) (t T, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
 	if err != nil {

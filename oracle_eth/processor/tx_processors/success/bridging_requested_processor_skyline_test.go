@@ -17,6 +17,7 @@ import (
 	"github.com/Ethernal-Tech/apex-bridge/oracle_eth/core"
 	solanatx "github.com/Ethernal-Tech/apex-bridge/solana"
 	"github.com/Ethernal-Tech/cardano-infrastructure/wallet"
+	solanago "github.com/gagliardetto/solana-go"
 	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/require"
 )
@@ -720,6 +721,68 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 
 		err = proc.ValidateAndAddClaim(claims, ethTx, appConfig)
 		require.NoError(t, err)
+	})
+
+	t.Run("ValidateAndAddClaim solana receiver must be on curve", func(t *testing.T) {
+		pda, _, err := solanago.FindProgramAddress([][]byte{[]byte("receiver")}, solanago.SystemProgramID)
+		require.NoError(t, err)
+
+		receivers := []struct {
+			name  string
+			addr  string
+			valid bool
+		}{
+			{"on curve", solanago.NewWallet().PublicKey().String(), true},
+			{"off curve", pda.String(), false},
+		}
+
+		for _, receiver := range receivers {
+			t.Run(receiver.name, func(t *testing.T) {
+				appConfig := getAppConfig(false)
+				appConfig.EthChains[common.ChainIDStrNexus].DestinationChains[common.ChainIDStrSolana] = common.TokenPairs{
+					{SourceTokenID: nexusCurrencyID, DestinationTokenID: cardanoCurrencyID, TrackSourceToken: true, TrackDestinationToken: true},
+				}
+
+				amount := common.DfmToWei(big.NewInt(minFeeForBridging))
+				bridgingFee := common.DfmToWei(big.NewInt(minFeeForBridging))
+
+				metadata, err := core.MarshalEthMetadata(core.BridgingRequestEthMetadata{
+					BridgingTxType:     common.BridgingTxTypeBridgingRequest,
+					DestinationChainID: common.ChainIDStrSolana,
+					SenderAddr:         "addr1",
+					Transactions: []core.BridgingRequestEthMetadataTransaction{
+						{Address: receiver.addr, Amount: amount, TokenID: nexusCurrencyID},
+					},
+					BridgingFee:  bridgingFee,
+					OperationFee: common.DfmToWei(big.NewInt(minOperationFee)),
+				})
+				require.NoError(t, err)
+
+				ethTx := &core.EthTx{
+					Metadata:      metadata,
+					OriginChainID: common.ChainIDStrNexus,
+					Value:         new(big.Int).Add(amount, bridgingFee),
+				}
+
+				claims := &oCore.BridgeClaims{}
+				refundRequestProcessorMock := &core.EthTxSuccessRefundProcessorMock{}
+				refundRequestProcessorMock.On(
+					"HandleBridgingProcessorPreValidate", ethTx, appConfig).Return(nil)
+				refundRequestProcessorMock.On(
+					"HandleBridgingProcessorError", claims, ethTx, appConfig).Return(nil)
+
+				proc := NewEthBridgingRequestedProcessorSkyline(refundRequestProcessorMock, hclog.NewNullLogger(), getChainInfos())
+
+				err = proc.ValidateAndAddClaim(claims, ethTx, appConfig)
+				if receiver.valid {
+					require.NoError(t, err)
+					require.Len(t, claims.BridgingRequestClaims, 1)
+				} else {
+					require.ErrorContains(t, err, "invalid receiver addr")
+					require.Empty(t, claims.BridgingRequestClaims)
+				}
+			})
+		}
 	})
 
 	t.Run("ValidateAndAddClaim fee address aliases", func(t *testing.T) {
