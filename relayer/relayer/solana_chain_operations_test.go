@@ -404,6 +404,33 @@ func TestSolanaChainOperations_SendTx(t *testing.T) {
 		submiterMock.AssertExpectations(t)
 	})
 
+	t.Run("missing confirmation timeout falls back to the default", func(t *testing.T) {
+		submiterMock := &solanaWallet.MockTxProvider{}
+		ops := newSendTxTestOps(t, submiterMock, privateKey)
+
+		rawTx := buildTestRawTx(t, privateKey.PublicKey())
+		validSigs := make([][]byte, 3)
+		bridgeMock := buildBridgeMockWithSignatures(t, ctx, common.ChainIDStrSolana, rawTx, validSigs)
+
+		batch := &eth.ConfirmedBatch{
+			ID:             2,
+			RawTransaction: rawTx,
+			Bitmap:         new(big.Int),
+			Signatures:     validSigs,
+		}
+
+		expectedSig := solana.Signature{1, 2, 3}
+
+		submiterMock.On("SendTransaction", mock.Anything, mock.AnythingOfType("*solana.Transaction")).
+			Return(expectedSig, nil).Once()
+		submiterMock.On("WaitForSignature", mock.Anything, expectedSig, rpc.CommitmentFinalized, defaultConfirmationTimeout).
+			Return(nil).Once()
+
+		require.NoError(t, ops.SendTx(ctx, bridgeMock, batch))
+
+		submiterMock.AssertExpectations(t)
+	})
+
 	// The batch has to go out as a v1 (SIMD-0385) transaction: that is what
 	// raises the size limit from 1232 to 4096 bytes and lets a batch carry more
 	// bridgings. Passing an address lookup table would silently drop it back to

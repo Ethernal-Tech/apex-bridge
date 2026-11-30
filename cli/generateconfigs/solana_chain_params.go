@@ -120,6 +120,10 @@ func (p *solanaChainGenerateConfigsParams) validateFlags() error {
 		return fmt.Errorf("invalid %s: %s", treasuryAddressFlag, p.treasuryAddress)
 	}
 
+	if p.solanaConfirmationTimeout <= 0 {
+		return fmt.Errorf("invalid %s: %d", solanaConfirmationTimeoutFlag, p.solanaConfirmationTimeout)
+	}
+
 	var startSlot, startBlock uint64
 	if p.solanaTrackerStartBlock != "" {
 		_, err := fmt.Sscanf(p.solanaTrackerStartBlock, "%d:%d", &startSlot, &startBlock)
@@ -323,7 +327,7 @@ func (p *solanaChainGenerateConfigsParams) Execute(outputter common.OutputFormat
 
 	vcConfig.SolanaChains[p.chainIDString] = &oCore.SolanaChainConfig{
 		SolanaChainConfig: solanatx.SolanaChainConfig{
-			ConfirmationTimeout:   time.Duration(p.solanaConfirmationTimeout),
+			ConfirmationTimeout:   time.Duration(p.solanaConfirmationTimeout) * time.Millisecond,
 			TTLNumberInc:          p.solanaTTLNumberInc,
 			MinFeeForBridging:     new(big.Int).SetUint64(p.solanaMinFeeForBridging),
 			TxProviderEndpoint:    p.solanaChainNodeURL,
