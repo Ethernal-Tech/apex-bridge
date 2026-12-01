@@ -523,7 +523,7 @@ func newTestEVMOps(t *testing.T, gateway string, evmChainID uint64) (*EVMChainOp
 	return NewEVMChainOperations(raw, secretsMngr, dbMock, chainID, hclog.NewNullLogger())
 }
 
-// AD-1196: every generated EVM batch carries the configured chain id and the Gateway address.
+// every generated EVM batch carries the configured chain id and the Gateway address.
 func TestEthChain_GenerateBatchTransaction_DestinationFields(t *testing.T) {
 	ops, err := newTestEVMOps(t, testGatewayAddr, testEVMChainID)
 	require.NoError(t, err)

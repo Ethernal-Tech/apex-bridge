@@ -61,7 +61,7 @@ func goldenTx() *EVMSmartContractTransaction {
 	}
 }
 
-// AD-1196: the batch carries its destination (chainId, gateway); this vector is pinned in
+// the batch carries its destination (chainId, gateway); this vector is pinned in
 // apex-evm-gateway test/DestinationCheck.test.ts too, so Go and Solidity encode it identically.
 func TestEVMSmartContractTransaction_GoldenVector(t *testing.T) {
 	bytes, err := goldenTx().Pack()

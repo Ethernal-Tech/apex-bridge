@@ -43,7 +43,7 @@ func readEvmChainConfig(t *testing.T, p *evmChainGenerateConfigsParams) map[stri
 	return vc["ethChains"].(map[string]any)[p.chainIDString].(map[string]any)
 }
 
-// AD-1196: the batcher binds every EVM batch to this chain id, so it must be set explicitly.
+// the batcher binds every EVM batch to this chain id, so it must be set explicitly.
 func TestEvmChainParams_EVMChainID(t *testing.T) {
 	t.Parallel()
 
