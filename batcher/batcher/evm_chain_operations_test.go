@@ -49,6 +49,8 @@ func TestEthChain_GenerateBatchTransaction(t *testing.T) {
 	require.NoError(t, err)
 
 	chainSpecificJSONRaw, err := (cardanotx.BatcherEVMChainConfig{
+		GatewayAddress:         testGatewayAddr,
+		EVMChainID:             testEVMChainID,
 		TTLBlockNumberInc:      ttlBlockNumberInc,
 		BlockRoundingThreshold: 6,
 		NoBatchPeriodPercent:   0.1,
@@ -87,6 +89,8 @@ func TestEthChain_GenerateBatchTransaction(t *testing.T) {
 		require.NoError(t, err)
 
 		txs := newEVMSmartContractTransaction(batchNonceID, uint64(6)+ttlBlockNumberInc, confirmedTxs, big.NewInt(0))
+		txs.ChainID = new(big.Int).SetUint64(testEVMChainID)
+		txs.Gateway = common.HexToAddress(testGatewayAddr)
 
 		require.Equal(t, []eth.EVMSmartContractTransactionReceiver{
 			{
@@ -356,6 +360,8 @@ func Test_CreateValidatorSetChangeTxEVM(t *testing.T) {
 		ttlFormatter: testenv.GetTTLFormatter(0),
 		bridgeSC:     bsc,
 		logger:       hclog.NewNullLogger(),
+		gateway:      common.HexToAddress(testGatewayAddr),
+		evmChainID:   new(big.Int).SetUint64(testEVMChainID),
 	}
 
 	// 1. We have just started the validator set change process, send vsc tx batch
@@ -398,4 +404,103 @@ func Test_CreateValidatorSetChangeTxEVM(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, batch)
 	require.EqualValues(t, ValidatorSet, batch.BatchType)
+}
+
+const (
+	testGatewayAddr = "0x2222222222222222222222222222222222222222"
+	testEVMChainID  = uint64(9070)
+)
+
+func newTestEVMOps(t *testing.T, gateway string, evmChainID uint64) (*EVMChainOperations, error) {
+	t.Helper()
+
+	chainID := common.ChainIDStrNexus
+
+	secretsMngr, err := secretsHelper.CreateSecretsManager(&secrets.SecretsManagerConfig{
+		Path: filepath.Join(t.TempDir(), "stp"),
+		Type: secrets.Local,
+	})
+	require.NoError(t, err)
+
+	_, err = eth.CreateAndSaveBatcherEVMPrivateKey(secretsMngr, chainID, true)
+	require.NoError(t, err)
+
+	raw, err := cardanotx.BatcherEVMChainConfig{
+		GatewayAddress:         gateway,
+		EVMChainID:             evmChainID,
+		TTLBlockNumberInc:      5,
+		BlockRoundingThreshold: 6,
+		NoBatchPeriodPercent:   0.1,
+	}.Serialize()
+	require.NoError(t, err)
+
+	dbMock := eventTrackerStore.NewTestTrackerStore(t)
+	require.NoError(t, dbMock.InsertLastProcessedBlock(uint64(4)))
+
+	return NewEVMChainOperations(raw, secretsMngr, dbMock, chainID, hclog.NewNullLogger(), nil)
+}
+
+// every generated EVM batch carries the configured chain id and the Gateway address.
+func TestEthChain_GenerateBatchTransaction_DestinationFields(t *testing.T) {
+	ops, err := newTestEVMOps(t, testGatewayAddr, testEVMChainID)
+	require.NoError(t, err)
+
+	dt, err := ops.GenerateBatchTransaction(context.Background(), nil, common.ChainIDStrNexus, nil, 3)
+	require.NoError(t, err)
+
+	tx, err := eth.NewEVMSmartContractTransaction(dt.TxRaw)
+	require.NoError(t, err)
+	require.Equal(t, new(big.Int).SetUint64(testEVMChainID), tx.ChainID)
+	require.Equal(t, common.HexToAddress(testGatewayAddr), tx.Gateway)
+
+	hash, err := common.Keccak256(dt.TxRaw)
+	require.NoError(t, err)
+	require.Equal(t, hex.EncodeToString(hash), dt.TxHash)
+}
+
+// validator set change batches are bound to the same destination as normal batches.
+func TestEthChain_CreateValidatorSetChangeTx_DestinationFields(t *testing.T) {
+	db := &eventTrackerStoreMock{}
+	db.On("GetLastProcessedBlock", mock.Anything).Return(uint64(11))
+
+	bsc := &eth.BridgeSmartContractMock{}
+	bsc.On("GetCurrentValidatorSetID", mock.Anything).Return(big.NewInt(20))
+	bsc.On("GetBatchStatusAndType", mock.Anything, "nexus", uint64(19)).Return(mock.Anything, uint8(Normal), nil)
+
+	op := &EVMChainOperations{
+		config: &cardanotx.BatcherEVMChainConfig{
+			TTLBlockNumberInc:      1,
+			BlockRoundingThreshold: 100,
+			NoBatchPeriodPercent:   0.1,
+		},
+		db:           db,
+		ttlFormatter: testenv.GetTTLFormatter(0),
+		bridgeSC:     bsc,
+		logger:       hclog.NewNullLogger(),
+		gateway:      common.HexToAddress(testGatewayAddr),
+		evmChainID:   new(big.Int).SetUint64(testEVMChainID),
+	}
+
+	batch, err := op.CreateValidatorSetChangeTx(
+		context.TODO(), "nexus", 20, bsc, make(validatorobserver.ValidatorsPerChain, 0),
+	)
+	require.NoError(t, err)
+	require.EqualValues(t, ValidatorSet, batch.BatchType)
+
+	tx, err := eth.NewEVMValidatorSetChangeTransaction(batch.TxRaw)
+	require.NoError(t, err)
+	require.Equal(t, new(big.Int).SetUint64(testEVMChainID), tx.ChainID)
+	require.Equal(t, common.HexToAddress(testGatewayAddr), tx.Gateway)
+}
+
+func TestNewEVMChainOperations_RequiresGateway(t *testing.T) {
+	for _, gw := range []string{"", "0xzz", "0x0000000000000000000000000000000000000000"} {
+		_, err := newTestEVMOps(t, gw, testEVMChainID)
+		require.ErrorContains(t, err, "gatewayAddress", gw)
+	}
+}
+
+func TestNewEVMChainOperations_RequiresEVMChainID(t *testing.T) {
+	_, err := newTestEVMOps(t, testGatewayAddr, 0)
+	require.ErrorContains(t, err, "evmChainId")
 }
