@@ -20,7 +20,6 @@ import (
 	"github.com/Ethernal-Tech/cardano-infrastructure/indexer"
 	"github.com/Ethernal-Tech/cardano-infrastructure/sendtx"
 	"github.com/Ethernal-Tech/cardano-infrastructure/wallet"
-	solanawallet "github.com/Ethernal-Tech/solana-infrastructure/wallet"
 	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -1821,10 +1820,10 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			// validateReceiverSolana relies on directly
 			const solanaAddr = "So11111111111111111111111111111111111111112"
 
-			require.True(t, solanawallet.IsSolanaAddress(solanaAddr))
+			require.True(t, common.IsValidSolanaReceiverAddress(solanaAddr))
 
 			for variant, value := range metadataAddrWithNUL(solanaAddr) {
-				require.False(t, solanawallet.IsSolanaAddress(strings.Join(value, "")), variant)
+				require.False(t, common.IsValidSolanaReceiverAddress(strings.Join(value, "")), variant)
 			}
 		})
 	})

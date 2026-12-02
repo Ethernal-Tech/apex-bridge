@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/big"
 	"strings"
+	"time"
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/eth"
@@ -19,6 +20,10 @@ import (
 )
 
 const expiredBlockhashErrMsg = "Blockhash not found"
+
+// defaultConfirmationTimeout bounds the wait for a batch tx when the config does not set one.
+// A blockhash stays valid for ~150 blocks (about a minute), so a tx not seen by then is dropped.
+const defaultConfirmationTimeout = time.Minute
 
 var (
 	_ core.ChainOperations = (*SolanaChainOperations)(nil)
@@ -187,7 +192,13 @@ func (sco *SolanaChainOperations) SendTx(
 		return fmt.Errorf("failed to send tx: %w", err)
 	}
 
-	err = sco.txProvider.WaitForSignature(ctx, *txSignature, rpc.CommitmentFinalized, sco.config.ConfirmationTimeout)
+	// with no timeout configured WaitForSignature would poll once and give up on a tx that is still landing
+	confirmationTimeout := sco.config.ConfirmationTimeout
+	if confirmationTimeout <= 0 {
+		confirmationTimeout = defaultConfirmationTimeout
+	}
+
+	err = sco.txProvider.WaitForSignature(ctx, *txSignature, rpc.CommitmentFinalized, confirmationTimeout)
 	if err != nil {
 		return fmt.Errorf("failed to wait for signature: %w", err)
 	}

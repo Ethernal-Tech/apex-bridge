@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	solanawallet "github.com/Ethernal-Tech/solana-infrastructure/wallet"
+	"github.com/gagliardetto/solana-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -252,4 +254,19 @@ func TestLastN(t *testing.T) {
 			}
 		}
 	}
+}
+
+// the relayer refuses off-curve receivers, so the oracles must reject them too
+func TestIsValidSolanaReceiverAddress(t *testing.T) {
+	pda, _, err := solana.FindProgramAddress([][]byte{[]byte("vault")}, solana.SystemProgramID)
+	require.NoError(t, err)
+	require.False(t, pda.IsOnCurve())
+
+	// the check the oracles used before accepts a PDA, which is how the stuck batch got signed
+	require.True(t, solanawallet.IsSolanaAddress(pda.String()))
+
+	require.True(t, IsValidSolanaReceiverAddress(solana.NewWallet().PublicKey().String()))
+	require.False(t, IsValidSolanaReceiverAddress(pda.String()))
+	require.False(t, IsValidSolanaReceiverAddress("invalid_address"))
+	require.False(t, IsValidSolanaReceiverAddress(""))
 }

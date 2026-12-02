@@ -11,7 +11,6 @@ import (
 	oUtils "github.com/Ethernal-Tech/apex-bridge/oracle_common/utils"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_eth/core"
 	cardanowallet "github.com/Ethernal-Tech/cardano-infrastructure/wallet"
-	solanawallet "github.com/Ethernal-Tech/solana-infrastructure/wallet"
 	goEthCommon "github.com/ethereum/go-ethereum/common"
 	"github.com/hashicorp/go-hclog"
 )
@@ -331,7 +330,7 @@ func (p *BridgingRequestedProcessorSkylineImpl) validateReceiverSolana(
 	receiver *core.BridgingRequestEthMetadataTransaction,
 	tokenPair *common.TokenPair,
 ) error {
-	if !solanawallet.IsSolanaAddress(receiver.Address) {
+	if !common.IsValidSolanaReceiverAddress(receiver.Address) {
 		return fmt.Errorf(
 			"found an invalid receiver addr in metadata. metadata: %v, receiver: %v", ctx.metadata, receiver)
 	}

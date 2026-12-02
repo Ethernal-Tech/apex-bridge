@@ -8,7 +8,6 @@ import (
 	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	oUtils "github.com/Ethernal-Tech/apex-bridge/oracle_common/utils"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_solana/core"
-	solana "github.com/gagliardetto/solana-go"
 	"github.com/hashicorp/go-hclog"
 )
 
@@ -117,7 +116,7 @@ func (*RefundRequestProcessorSkylineImpl) validate(
 		return fmt.Errorf("unsupported chain id found in tx. chain id: %v", tx.OriginChainID)
 	}
 
-	if _, err := solana.PublicKeyFromBase58(metadata.SenderAddr); err != nil {
+	if !common.IsValidSolanaReceiverAddress(metadata.SenderAddr) {
 		return fmt.Errorf("invalid sender addr: %s", metadata.SenderAddr)
 	}
 
