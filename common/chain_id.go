@@ -26,6 +26,7 @@ const (
 	ChainIDStrScroll   = "scroll"
 	ChainIDStrUnichain = "unichain"
 	ChainIDStrSolana   = "solana"
+	ChainIDStrTempo    = "tempo"
 
 	// Used for tests only
 	ChainIDIntPrime    = ChainIDNum(1)
@@ -40,6 +41,7 @@ const (
 	ChainIDIntScroll   = ChainIDNum(10)
 	ChainIDIntUnichain = ChainIDNum(11)
 	ChainIDIntSolana   = ChainIDNum(12)
+	ChainIDIntTempo    = ChainIDNum(13)
 )
 
 type ChainIDConverter struct {

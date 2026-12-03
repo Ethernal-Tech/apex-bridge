@@ -158,6 +158,13 @@ var (
 			MinUtxoAmount:              MinUtxoAmountDefaultDfm,
 			MinColCoinsAllowedToBridge: LamportsToWei(big.NewInt(1)),
 		},
+		// Tempo currency is a USD stablecoin with 6 decimals, the same as dfm
+		ChainIDStrTempo: {
+			MinOperationFee:            big.NewInt(0),
+			MinFeeForBridging:          DfmToWei(big.NewInt(1_000_000)), // 1 USD
+			MinUtxoAmount:              MinUtxoAmountDefaultDfm,
+			MinColCoinsAllowedToBridge: DfmToWei(big.NewInt(1)),
+		},
 		"default": {
 			MinOperationFee:            MinOperationFeeDefault,
 			MinFeeForBridging:          MinFeeForBridgingDefault,

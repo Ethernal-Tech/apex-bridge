@@ -128,6 +128,33 @@ $ go run ./main.go register-chain \
         --bridge-addr 0x8F371EeFe210ad18a2Ce45d51B48E56aBa1a58A9        
 ```
 - instead of `--validator-data-dir` it is possible to set blade configuration file with `--validator-config /path/config.json`.
+- `--type` is the chain type: 0 Cardano, 1 EVM, 2 Solana. It defaults to 0, so pass it for every chain other than prime and vector (and nexus, whose type is set automatically).
+- a chain is registered only after **every** validator has run `register-chain` for it (not just a quorum).
+- `--token-supply` and `--wrapped-token-supply` are in internal 18-decimal units on every chain, and every validator must pass the same values.
+
+## Registering Tempo
+
+Tempo is an EVM chain (`"chainType": "evm"`) whose currency is a 6-decimal USD stablecoin. Add it to the chain IDs config with its own internal ID; this internal `chainIDNum` is not Tempo's EVM chain ID (4217 on mainnet, 42431 on the Moderato testnet, 1337 on the local node):
+
+```json
+{"chainID": "tempo", "chainIDNum": 13, "chainType": "evm"}
+```
+
+```shell
+$ go run ./main.go register-chain \
+        --chain-ids-config ./chainIDsConfig.json \
+        --chain tempo \
+        --type 1 \
+        --validator-data-dir /home/bbs/blade \
+        --token-supply 1000000000000000000 \
+        --wrapped-token-supply 0 \
+        --bridge-url http://localhost:12013 \
+        --bridge-addr 0xABEF000000000000000000000000000000000000
+```
+- `--type 1` (EVM) is required: without it Tempo would be registered as a Cardano chain.
+- `--token-supply` is the currency (stablecoin) amount locked in the Tempo NativeTokenWallet, in internal 18-decimal units: `1000000000000000000` is 1 USD.
+- `--wrapped-token-supply` stays `0` unless a token on Tempo is configured with `isWrappedCurrency`; then it must be non-zero, or every request to that token fails with NotEnoughFunds. A chain has at most one `isWrappedCurrency` token.
+- After all validators have registered the chain, cap the Tempo batch size with `bridge-admin update-chain-max-number-of-transactions --chain tempo --max-number-of-transactions 12` (see [Bridge admin commands](#bridge-admin-commands)); a Tempo `deposit` must stay under the 30M gas limit per transaction.
 
 # How to create multisig address
 ```shell
