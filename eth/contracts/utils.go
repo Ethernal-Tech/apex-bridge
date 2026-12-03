@@ -2,10 +2,12 @@ package ethcontracts
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	ethtxhelper "github.com/Ethernal-Tech/apex-bridge/eth/txhelper"
 	infracommon "github.com/Ethernal-Tech/cardano-infrastructure/common"
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	ethcommon "github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -93,8 +95,18 @@ func (ecu *ethContractUtils) Upgrade(
 	initializationData []byte,
 ) (*types.Transaction, ethtxhelper.TxDeployInfo, error) {
 	txInfo, err := infracommon.ExecuteWithRetry(ctx, func(ctx context.Context) (ethtxhelper.TxDeployInfo, error) {
+		estimatedGas, err := ecu.txHelper.GetClient().EstimateGas(ctx, ethereum.CallMsg{
+			From: ecu.wallet.GetAddress(),
+			Data: artifact.Bytecode,
+		})
+		if err != nil {
+			return ethtxhelper.TxDeployInfo{}, fmt.Errorf("error while EstimateGas for deploy: %w", err)
+		}
+
 		return ecu.txHelper.Deploy(
-			ctx, ecu.wallet, bind.TransactOpts{}, *artifact.Abi, artifact.Bytecode)
+			ctx, ecu.wallet, bind.TransactOpts{
+				GasLimit: uint64(float64(estimatedGas) * ecu.gasLimitMultipiler),
+			}, *artifact.Abi, artifact.Bytecode)
 	}, infracommon.WithRetryCount(ecu.numRetries), infracommon.WithRetryWaitTime(ecu.retriesWaitTime))
 	if err != nil {
 		return nil, txInfo, err
