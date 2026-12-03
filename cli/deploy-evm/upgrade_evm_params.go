@@ -211,6 +211,12 @@ func (ip *upgradeEVMParams) Execute(
 	txHashes := make([]string, len(contracts)*2)
 
 	for i, contractName := range contracts {
+		if i > 0 {
+			if err := ethcontracts.WaitWithContext(ctx, ethcontracts.UpgradeTxSendDelay); err != nil {
+				return nil, err
+			}
+		}
+
 		var initializationData []byte
 
 		if fn := updateFuncs[i]; fn != "" {
