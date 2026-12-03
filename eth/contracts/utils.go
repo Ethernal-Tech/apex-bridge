@@ -14,9 +14,6 @@ import (
 const (
 	defaultNumRetries      = 10
 	defaultRetriesWaitTime = time.Second * 4
-
-	// UpgradeTxSendDelay spaces out upgrade transactions so the RPC node is not flooded
-	UpgradeTxSendDelay = time.Second * 10
 )
 
 type IEthContractUtils interface {
@@ -103,10 +100,6 @@ func (ecu *ethContractUtils) Upgrade(
 		return nil, txInfo, err
 	}
 
-	if err := WaitWithContext(ctx, UpgradeTxSendDelay); err != nil {
-		return nil, txInfo, err
-	}
-
 	boundContract := bind.NewBoundContract(
 		proxyAddr, *artifact.Abi, ecu.txHelper.GetClient(), ecu.txHelper.GetClient(), ecu.txHelper.GetClient())
 
@@ -151,14 +144,4 @@ func (ecu *ethContractUtils) ExecuteMethod(
 				return boundContract.Transact(opts, method, args...)
 			})
 	}, infracommon.WithRetryCount(ecu.numRetries), infracommon.WithRetryWaitTime(ecu.retriesWaitTime))
-}
-
-// WaitWithContext blocks for the given duration or until the context is done
-func WaitWithContext(ctx context.Context, d time.Duration) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(d):
-		return nil
-	}
 }

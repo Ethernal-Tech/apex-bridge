@@ -190,14 +190,24 @@ func (ip *upgradeEVMParams) Execute(
 		return nil, fmt.Errorf("failed to create smart contracts admin wallet: %w", err)
 	}
 
+	client, err := newThrottledEthClient(ctx, ip.nodeURL, rpcRequestDelay)
+	if err != nil {
+		return nil, err
+	}
+
+	chainID, err := client.ChainID(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("error while getting ChainID: %w", err)
+	}
+
 	txHelper, err := ethtxhelper.NewEThTxHelper(
-		ethtxhelper.WithNodeURL(ip.nodeURL),
+		ethtxhelper.WithClient(client),
+		ethtxhelper.WithChainID(chainID),
 		ethtxhelper.WithDynamicTx(ip.dynamicTx),
 		ethtxhelper.WithDefaultGasLimit(ip.gasLimit),
 		ethtxhelper.WithNonceStrategyType(ethtxhelper.NonceInMemoryStrategy),
 		ethtxhelper.WithZeroGasPrice(strings.Contains(dir, apexBridgeSmartContracts)),
 		ethtxhelper.WithGasFeeMultiplier(defaultGasFeeMultiplier),
-		ethtxhelper.WithInitClientAndChainIDFn(ctx),
 	)
 	if err != nil {
 		return nil, err
@@ -211,12 +221,6 @@ func (ip *upgradeEVMParams) Execute(
 	txHashes := make([]string, len(contracts)*2)
 
 	for i, contractName := range contracts {
-		if i > 0 {
-			if err := ethcontracts.WaitWithContext(ctx, ethcontracts.UpgradeTxSendDelay); err != nil {
-				return nil, err
-			}
-		}
-
 		var initializationData []byte
 
 		if fn := updateFuncs[i]; fn != "" {
