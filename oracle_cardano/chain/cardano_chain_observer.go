@@ -180,6 +180,7 @@ func loadSyncerConfigs(
 		AddressCheck:           indexer.AddressCheckAll,
 		ConfirmationBlockCount: config.ConfirmationBlockCount,
 		AddressesOfInterest:    addressesOfInterest,
+		AllowDeepRollback:      true,
 	}
 	syncerConfig := &gouroboros.BlockSyncerConfig{
 		NetworkMagic:   config.NetworkMagic,
