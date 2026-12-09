@@ -343,6 +343,71 @@ func TestCardanoTxsProcessor(t *testing.T) {
 		require.True(t, processedTx.IsInvalid)
 	})
 
+	t.Run("Start - unprocessedTxs - transient validation err", func(t *testing.T) {
+		t.Cleanup(dbCleanup)
+
+		oracleDB, primeDB, vectorDB, err := createDbs()
+		require.NoError(t, err)
+
+		validTxProc := &core.CardanoTxSuccessProcessorMock{Type: "test"}
+		validTxProc.On("ValidateAndAddClaim", mock.Anything, mock.Anything, mock.Anything).
+			Return(fmt.Errorf("%w: rpc down", cCore.ErrTransientValidation))
+
+		bridgeDataFetcher := &core.CardanoBridgeDataFetcherMock{}
+		bridgeDataFetcher.On("GetBatchTransactions", mock.Anything, mock.Anything).Return([]eth.TxDataInfo{}, nil)
+
+		bridgeSubmitter := &core.BridgeSubmitterMock{}
+		bridgeSubmitter.On("Dispose").Return(nil)
+		bridgeSubmitter.On("SubmitClaims", mock.Anything, mock.Anything).Return(&types.Receipt{}, nil)
+
+		ctx, cancelFunc := context.WithCancel(context.Background())
+		proc, rec := newValidProcessor(
+			ctx,
+			appConfig, oracleDB,
+			validTxProc, nil, bridgeDataFetcher, bridgeSubmitter,
+			map[string]indexer.Database{common.ChainIDStrPrime: primeDB, common.ChainIDStrVector: vectorDB},
+			&common.BridgingRequestStateUpdaterMock{ReturnNil: true},
+		)
+
+		const originChainID = common.ChainIDStrPrime
+
+		txHash := indexer.Hash(common.NewHashFromHexString("0x89FF"))
+
+		metadata, err := common.SimulateRealMetadata(
+			common.MetadataEncodingTypeCbor, common.BaseMetadata{BridgingTxType: "test"})
+		require.NoError(t, err)
+
+		require.NoError(t, rec.NewUnprocessedTxs(originChainID, []*indexer.Tx{
+			{Hash: txHash, Metadata: metadata},
+		}))
+
+		go func() {
+			<-time.After(time.Millisecond * processingWaitTimeMs)
+			cancelFunc()
+		}()
+
+		proc.TickTime = 1
+		proc.Start()
+
+		// retried on every tick, without the back-off that ends in a refund after MaxSubmitTryCount
+		validateCalls := 0
+
+		for _, call := range validTxProc.Calls {
+			if call.Method == "ValidateAndAddClaim" {
+				validateCalls++
+			}
+		}
+
+		require.Greater(t, validateCalls, 1)
+
+		unprocessedTxs, _ := oracleDB.GetAllUnprocessedTxs(originChainID, 0)
+		require.Len(t, unprocessedTxs, 1)
+		require.Zero(t, unprocessedTxs[0].SubmitTryCount)
+
+		processedTx, _ := oracleDB.GetProcessedTx(cCore.DBTxID{ChainID: originChainID, DBKey: txHash[:]})
+		require.Nil(t, processedTx)
+	})
+
 	t.Run("Start - unprocessedTxs - submit claims failed", func(t *testing.T) {
 		t.Cleanup(dbCleanup)
 

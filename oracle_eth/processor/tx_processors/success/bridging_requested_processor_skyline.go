@@ -1,6 +1,7 @@
 package successtxprocessors
 
 import (
+	"errors"
 	"fmt"
 	"math/big"
 
@@ -22,6 +23,7 @@ type BridgingRequestedProcessorSkylineImpl struct {
 	logger                 hclog.Logger
 
 	cardanoChainInfos map[string]*oChain.CardanoChainInfo
+	receiverCheckers  oUtils.ReceiverCheckers
 }
 
 type receiverValidationCtxEthSrc struct {
@@ -33,9 +35,10 @@ type receiverValidationCtxEthSrc struct {
 
 func NewEthBridgingRequestedProcessorSkyline(
 	refundRequestProcessor core.EthTxSuccessRefundProcessor, logger hclog.Logger,
-	cardanoChainInfos map[string]*oChain.CardanoChainInfo,
+	cardanoChainInfos map[string]*oChain.CardanoChainInfo, receiverCheckers oUtils.ReceiverCheckers,
 ) *BridgingRequestedProcessorSkylineImpl {
 	return &BridgingRequestedProcessorSkylineImpl{
+		receiverCheckers:       receiverCheckers,
 		refundRequestProcessor: refundRequestProcessor,
 		cardanoChainInfos:      cardanoChainInfos,
 		logger:                 logger.Named("eth_bridging_requested_processor"),
@@ -68,9 +71,13 @@ func (p *BridgingRequestedProcessorSkylineImpl) ValidateAndAddClaim(
 	p.logger.Debug("Validating relevant tx", "txHash", tx.Hash, "metadata", metadata)
 
 	err = p.validate(tx, metadata, appConfig)
-	if err == nil {
+
+	switch {
+	case err == nil:
 		return p.addBridgingRequestClaim(claims, tx, metadata, appConfig)
-	} else {
+	case errors.Is(err, oCore.ErrTransientValidation):
+		return err
+	default:
 		return p.refundRequestProcessor.HandleBridgingProcessorError(
 			claims, tx, appConfig, err, "validation failed for tx")
 	}
@@ -266,7 +273,13 @@ func (p *BridgingRequestedProcessorSkylineImpl) validate(
 		return err
 	}
 
-	return nil
+	receivers := make([]oUtils.ReceiverToCheck, len(metadata.Transactions))
+	for i, receiver := range metadata.Transactions {
+		receivers[i] = oUtils.ReceiverToCheck{Address: receiver.Address, SourceTokenID: receiver.TokenID}
+	}
+
+	return p.receiverCheckers.Check(srcChain.Eth.ChainID, srcChain.Eth.DestinationChains,
+		metadata.DestinationChainID, destChainInfo.FeeAddress, receivers)
 }
 
 func (p *BridgingRequestedProcessorSkylineImpl) validateOperationAndReceiverLimits(

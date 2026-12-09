@@ -195,3 +195,27 @@ func TestEvmChainParams_Decimals(t *testing.T) {
 		})
 	}
 }
+
+func TestEvmChainParams_CheckReceivers(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		args     []string
+		expected bool
+	}{
+		{args: nil, expected: false},
+		{args: []string{"--" + evmCheckReceiversFlag}, expected: true},
+	} {
+		t.Run(fmt.Sprintf("%v", tc.args), func(t *testing.T) {
+			t.Parallel()
+
+			p := newEvmExecuteParams(t, tc.args...)
+
+			require.NoError(t, p.validateFlags())
+
+			_, err := p.Execute(nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.expected, readEvmChainConfig(t, p)["checkReceivers"])
+		})
+	}
+}

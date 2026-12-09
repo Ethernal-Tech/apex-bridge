@@ -1,18 +1,23 @@
 package successtxprocessors
 
 import (
+	"errors"
 	"math/big"
 	"testing"
 
 	brAddrManager "github.com/Ethernal-Tech/apex-bridge/bridging_addresses_manager"
 	cardanotx "github.com/Ethernal-Tech/apex-bridge/cardano"
 	"github.com/Ethernal-Tech/apex-bridge/common"
+	"github.com/Ethernal-Tech/apex-bridge/eth"
 	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
+	oUtils "github.com/Ethernal-Tech/apex-bridge/oracle_common/utils"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_solana/core"
 	solanatx "github.com/Ethernal-Tech/apex-bridge/solana"
 	"github.com/Ethernal-Tech/cardano-infrastructure/wallet"
+	goEthCommon "github.com/ethereum/go-ethereum/common"
 	"github.com/gagliardetto/solana-go"
 	"github.com/hashicorp/go-hclog"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -100,7 +105,7 @@ func TestBridgingRequestedProcessor(t *testing.T) {
 		return config
 	}
 
-	proc := NewSolanaBridgingRequestedProcessor(NewRefundDisabledProcessor(), hclog.NewNullLogger(), nil)
+	proc := NewSolanaBridgingRequestedProcessor(NewRefundDisabledProcessor(), hclog.NewNullLogger(), nil, nil)
 
 	t.Run("GetType", func(t *testing.T) {
 		require.Equal(t, common.BridgingTxTypeBridgingRequest, proc.GetType())
@@ -605,6 +610,64 @@ func TestBridgingRequestedProcessor(t *testing.T) {
 		claims, err = validateToSixDecimals(utxoMinValue + 1)
 		require.NoError(t, err)
 		require.Equal(t, 1, claims.Count())
+	})
+
+	t.Run("ValidateAndAddClaim receiver check on ETH destination", func(t *testing.T) {
+		// the solana currency is the nexus currency on nexus
+		validate := func(allowed bool, checkErr error) (*oCore.BridgeClaims, error) {
+			amount := common.LamportToWei(new(big.Int).SetUint64(utxoMinValue))
+
+			metadata, err := core.MarshalSolMetadata(core.BridgingRequestSolMetadata{
+				BridgingTxType:     common.BridgingTxTypeBridgingRequest,
+				DestinationChainID: common.ChainIDStrNexus,
+				SenderAddr:         "addr1",
+				Transactions: []core.BridgingRequestSolMetadataTransaction{
+					{Address: validEthTestAddr, Amount: amount, TokenID: solanaCurrencyID},
+				},
+				OperationFee: minOperationFee,
+				BridgingFee:  minFeeForBridging,
+			})
+			require.NoError(t, err)
+
+			gateway := &eth.EVMGatewaySmartContractMock{}
+			gateway.On("IsReceiverAllowed", mock.Anything, nexusCurrencyID, goEthCommon.HexToAddress(validEthTestAddr)).
+				Return(allowed, checkErr)
+
+			checkingProc := NewSolanaBridgingRequestedProcessor(NewRefundDisabledProcessor(), hclog.NewNullLogger(), nil,
+				oUtils.ReceiverCheckers{
+					common.ChainIDStrNexus: oUtils.NewReceiverChecker(common.ChainIDStrNexus, gateway, hclog.NewNullLogger()),
+				})
+
+			var txSig solana.Signature
+
+			copy(txSig[:], []byte("test_tx_sig_eth_dest_000004"))
+
+			claims := &oCore.BridgeClaims{}
+			err = checkingProc.ValidateAndAddClaim(claims, &core.SolanaTx{
+				Metadata:      metadata,
+				OriginChainID: common.ChainIDStrSolana,
+				TxSignature:   txSig,
+				Value:         new(big.Int).Add(amount, minFeeForBridging),
+			}, getAppConfig())
+
+			gateway.AssertExpectations(t)
+
+			return claims, err
+		}
+
+		claims, err := validate(true, nil)
+		require.NoError(t, err)
+		require.Equal(t, 1, claims.Count())
+
+		// refund is disabled here, so the validation error is returned
+		claims, err = validate(false, nil)
+		require.ErrorContains(t, err, "cannot be credited")
+		require.NotErrorIs(t, err, oCore.ErrTransientValidation)
+		require.Zero(t, claims.Count())
+
+		claims, err = validate(false, errors.New("connection refused"))
+		require.ErrorIs(t, err, oCore.ErrTransientValidation)
+		require.Zero(t, claims.Count())
 	})
 
 	t.Run("ValidateAndAddClaim multiple receivers valid", func(t *testing.T) {

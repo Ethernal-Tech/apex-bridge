@@ -37,3 +37,12 @@ func (m *EVMGatewaySmartContractMock) RegisterToken(
 
 	return nil, args.Error(1)
 }
+
+// IsReceiverAllowed implements IEVMGatewaySmartContract.
+func (m *EVMGatewaySmartContractMock) IsReceiverAllowed(
+	ctx context.Context, tokenID uint16, receiver common.Address,
+) (bool, error) {
+	args := m.Called(ctx, tokenID, receiver)
+
+	return args.Bool(0), args.Error(1)
+}

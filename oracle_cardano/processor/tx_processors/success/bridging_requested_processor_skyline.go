@@ -1,6 +1,7 @@
 package successtxprocessors
 
 import (
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
@@ -25,7 +26,8 @@ type BridgingRequestedProcessorSkylineImpl struct {
 	refundRequestProcessor core.CardanoTxSuccessRefundProcessor
 	logger                 hclog.Logger
 
-	chainInfos map[string]*cChain.CardanoChainInfo
+	chainInfos       map[string]*cChain.CardanoChainInfo
+	receiverCheckers cUtils.ReceiverCheckers
 }
 
 type receiverValidationCtxCardanoSrc struct {
@@ -38,11 +40,13 @@ type receiverValidationCtxCardanoSrc struct {
 func NewSkylineBridgingRequestedProcessor(
 	refundRequestProcessor core.CardanoTxSuccessRefundProcessor,
 	logger hclog.Logger, chainInfos map[string]*cChain.CardanoChainInfo,
+	receiverCheckers cUtils.ReceiverCheckers,
 ) *BridgingRequestedProcessorSkylineImpl {
 	return &BridgingRequestedProcessorSkylineImpl{
 		refundRequestProcessor: refundRequestProcessor,
 		logger:                 logger.Named("bridging_requested_processor"),
 		chainInfos:             chainInfos,
+		receiverCheckers:       receiverCheckers,
 	}
 }
 
@@ -76,9 +80,13 @@ func (p *BridgingRequestedProcessorSkylineImpl) ValidateAndAddClaim(
 	p.logger.Debug("Validating relevant tx", "txHash", tx.Hash, "metadata", metadata)
 
 	err = p.validate(tx, metadata, appConfig)
-	if err == nil {
+
+	switch {
+	case err == nil:
 		return p.addBridgingRequestClaim(claims, tx, metadata, appConfig)
-	} else {
+	case errors.Is(err, cCore.ErrTransientValidation):
+		return err
+	default:
 		return p.refundRequestProcessor.HandleBridgingProcessorError(
 			claims, tx, appConfig, err, "validation failed for tx")
 	}
@@ -281,7 +289,15 @@ func (p *BridgingRequestedProcessorSkylineImpl) validate(
 		return err
 	}
 
-	return nil
+	receivers := make([]cUtils.ReceiverToCheck, len(metadata.Transactions))
+	for i, receiver := range metadata.Transactions {
+		receivers[i] = cUtils.ReceiverToCheck{
+			Address: strings.Join(receiver.Address, ""), SourceTokenID: receiver.TokenID,
+		}
+	}
+
+	return p.receiverCheckers.Check(srcChain.Cardano.ChainID, srcChain.Cardano.DestinationChains,
+		metadata.DestinationChainID, destChainInfo.FeeAddress, receivers)
 }
 
 func (p *BridgingRequestedProcessorSkylineImpl) preValidate(

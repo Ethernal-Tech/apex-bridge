@@ -41,7 +41,8 @@ type CardanoChainConfigUtxo struct {
 // EthChainConfig is the oracle config of an EVM chain. Decimals are the decimals of the chain's
 // currency and tokens (0 means 18). MinFeeForBridging, MinOperationFee, MinColCoinsAllowedToBridge
 // and FeeAddrBridgingAmount are in the chain's own units; convert them with ToInternal before
-// comparing them with internal 18-decimal amounts.
+// comparing them with internal 18-decimal amounts. With CheckReceivers, the oracles ask
+// the chain's Gateway whether each receiver can be credited and refunds requests it cannot.
 type EthChainConfig struct {
 	ChainID                               string                       `json:"-"`
 	BridgingAddresses                     EthBridgingAddresses         `json:"-"`
@@ -58,6 +59,7 @@ type EthChainConfig struct {
 	DynamicTx                             bool                         `json:"dynamicTx"`
 	TestMode                              uint8                        `json:"testMode"`
 	Decimals                              uint8                        `json:"decimals,omitempty"`
+	CheckReceivers                        bool                         `json:"checkReceivers"`
 	MinFeeForBridging                     *big.Int                     `json:"minFeeForBridging"`
 	MinOperationFee                       *big.Int                     `json:"minOperationFee"`
 	MinColCoinsAllowedToBridge            *big.Int                     `json:"minColCoinsAllowedToBridge"`
