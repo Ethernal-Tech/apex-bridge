@@ -71,7 +71,8 @@ func (tc *TempoChain) FeeTokenBalance(
 	}
 
 	if token == (ethcommon.Address{}) {
-		return token, nil, 0, fmt.Errorf("account %s has no fee token set", account)
+		return token, nil, 0, fmt.Errorf(
+			"account %s has no fee token set, run bridge-admin set-relayer-fee-token", account)
 	}
 
 	balance, err = callOne[*big.Int](ctx, tc, token, "balanceOf", account)

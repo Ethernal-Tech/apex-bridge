@@ -84,8 +84,8 @@ func (ecu *ethContractUtils) DeployWithProxy(
 	// the proxy constructor calls initialize on the implementation, so its gas can be estimated
 	// only once the implementation is on chain
 	if ecu.deployGasLimit == 0 {
-		if _, err := ecu.txHelper.WaitForReceipt(ctx, tx.Hash); err != nil {
-			return proxyTx, tx, fmt.Errorf("failed to wait for implementation %s: %w", tx.Hash, err)
+		if err := ecu.waitForImplementation(ctx, tx.Hash); err != nil {
+			return proxyTx, tx, err
 		}
 	}
 
@@ -105,17 +105,37 @@ func (ecu *ethContractUtils) Upgrade(
 		return nil, txInfo, err
 	}
 
+	method, args := "upgradeTo", []any{txInfo.Address}
+	if _, exists := artifact.Abi.Methods["upgradeTo"]; !exists || len(initializationData) > 0 {
+		method, args = "upgradeToAndCall", []any{txInfo.Address, initializationData}
+	}
+
+	// the upgrade checks the new implementation, so its gas can be estimated only once it is on chain
+	if ecu.deployGasLimit == 0 {
+		if err := ecu.waitForImplementation(ctx, txInfo.Hash); err != nil {
+			return nil, txInfo, err
+		}
+	}
+
 	boundContract := bind.NewBoundContract(
 		proxyAddr, *artifact.Abi, ecu.txHelper.GetClient(), ecu.txHelper.GetClient(), ecu.txHelper.GetClient())
 
 	tx, err := infracommon.ExecuteWithRetry(ctx, func(ctx context.Context) (*types.Transaction, error) {
-		return ecu.txHelper.SendTx(ctx, ecu.wallet, bind.TransactOpts{},
-			func(opts *bind.TransactOpts) (*types.Transaction, error) {
-				if _, exists := artifact.Abi.Methods["upgradeTo"]; !exists || len(initializationData) > 0 {
-					return boundContract.Transact(opts, "upgradeToAndCall", txInfo.Address, initializationData)
-				}
+		gasLimit := ecu.deployGasLimit
 
-				return boundContract.Transact(opts, "upgradeTo", txInfo.Address)
+		if gasLimit == 0 {
+			estimatedGas, _, err := ecu.txHelper.EstimateGas(
+				ctx, ecu.wallet.GetAddress(), proxyAddr, nil, ecu.gasLimitMultipiler, artifact.Abi, method, args...)
+			if err != nil {
+				return nil, err
+			}
+
+			gasLimit = estimatedGas
+		}
+
+		return ecu.txHelper.SendTx(ctx, ecu.wallet, bind.TransactOpts{GasLimit: gasLimit},
+			func(opts *bind.TransactOpts) (*types.Transaction, error) {
+				return boundContract.Transact(opts, method, args...)
 			})
 	}, infracommon.WithRetryCount(ecu.numRetries), infracommon.WithRetryWaitTime(ecu.retriesWaitTime))
 	if err != nil {
@@ -177,4 +197,17 @@ func (ecu *ethContractUtils) deploy(
 		return ecu.txHelper.Deploy(
 			ctx, ecu.wallet, bind.TransactOpts{GasLimit: gasLimit}, *artifact.Abi, artifact.Bytecode, params...)
 	}, infracommon.WithRetryCount(ecu.numRetries), infracommon.WithRetryWaitTime(ecu.retriesWaitTime))
+}
+
+func (ecu *ethContractUtils) waitForImplementation(ctx context.Context, txHash string) error {
+	receipt, err := ecu.txHelper.WaitForReceipt(ctx, txHash)
+	if err != nil {
+		return fmt.Errorf("failed to wait for implementation %s: %w", txHash, err)
+	}
+
+	if receipt.Status != types.ReceiptStatusSuccessful {
+		return fmt.Errorf("implementation deployment %s failed", txHash)
+	}
+
+	return nil
 }

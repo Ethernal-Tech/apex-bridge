@@ -21,10 +21,11 @@ import (
 
 // fakeDeployNode accepts deployments, estimates every one at 100,000 gas and records the calls in order
 type fakeDeployNode struct {
-	t       *testing.T
-	lock    sync.Mutex
-	methods []string
-	sentTxs []*types.Transaction
+	t             *testing.T
+	lock          sync.Mutex
+	methods       []string
+	sentTxs       []*types.Transaction
+	failedReceipt bool
 }
 
 func (n *fakeDeployNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -64,6 +65,11 @@ func (n *fakeDeployNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		require.NoError(n.t, json.Unmarshal(req.Params[0], &hash))
 
+		status := "0x1"
+		if n.failedReceipt {
+			status = "0x0"
+		}
+
 		resp["result"] = map[string]any{
 			"transactionHash":   hash,
 			"transactionIndex":  "0x0",
@@ -71,7 +77,7 @@ func (n *fakeDeployNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"blockNumber":       "0x10",
 			"cumulativeGasUsed": "0x5208",
 			"gasUsed":           "0x5208",
-			"status":            "0x1",
+			"status":            status,
 			"logs":              []any{},
 			"logsBloom":         hexutil.Bytes(make([]byte, 256)),
 		}
@@ -152,6 +158,78 @@ func TestEthContractUtils_DeployWithProxy(t *testing.T) {
 	})
 }
 
+func newTestContractUtils(t *testing.T, node *fakeDeployNode, deployGasLimit uint64) IEthContractUtils {
+	t.Helper()
+
+	server := httptest.NewServer(node)
+
+	t.Cleanup(server.Close)
+
+	txHelper, err := ethtxhelper.NewEThTxHelper(ethtxhelper.WithNodeURL(server.URL))
+	require.NoError(t, err)
+
+	wallet, err := ethtxhelper.GenerateNewEthTxWallet()
+	require.NoError(t, err)
+
+	return NewEthContractUtils(txHelper, wallet, 1.1, deployGasLimit)
+}
+
+func (n *fakeDeployNode) sendCalls() []string {
+	var calls []string
+
+	for _, method := range n.methods {
+		if method == "eth_estimateGas" || method == "eth_sendRawTransaction" || method == "eth_getTransactionReceipt" {
+			calls = append(calls, method)
+		}
+	}
+
+	return calls
+}
+
+func TestEthContractUtils_Upgrade(t *testing.T) {
+	implementation := newTestArtifact(t, `[{"type":"function","name":"upgradeToAndCall","stateMutability":"payable",
+		"inputs":[{"name":"newImplementation","type":"address"},{"name":"data","type":"bytes"}],"outputs":[]}]`)
+	proxyAddr := ethcommon.HexToAddress("0xabc")
+
+	t.Run("estimates the upgrade once the implementation is on chain", func(t *testing.T) {
+		node := &fakeDeployNode{t: t}
+
+		_, _, err := newTestContractUtils(t, node, 0).Upgrade(context.Background(), implementation, proxyAddr, nil)
+		require.NoError(t, err)
+		require.Len(t, node.sentTxs, 2)
+		require.Equal(t, proxyAddr, *node.sentTxs[1].To())
+		require.Equal(t, uint64(110_000), node.sentTxs[1].Gas())
+		require.Equal(t, []string{
+			"eth_estimateGas", "eth_sendRawTransaction", // implementation
+			"eth_getTransactionReceipt",                 // implementation on chain
+			"eth_estimateGas", "eth_sendRawTransaction", // upgradeToAndCall
+		}, node.sendCalls())
+	})
+
+	t.Run("fixed gas limit", func(t *testing.T) {
+		node := &fakeDeployNode{t: t}
+
+		_, _, err := newTestContractUtils(t, node, 7_000_000).Upgrade(
+			context.Background(), implementation, proxyAddr, nil)
+		require.NoError(t, err)
+		require.Equal(t, uint64(7_000_000), node.sentTxs[1].Gas())
+		require.NotContains(t, node.methods, "eth_estimateGas")
+	})
+}
+
+func TestEthContractUtils_FailedImplementation(t *testing.T) {
+	implementation := newTestArtifact(t, `[{"type":"function","name":"initialize","stateMutability":"nonpayable",
+		"inputs":[],"outputs":[]}]`)
+	proxy := newTestArtifact(t, `[{"type":"constructor","stateMutability":"payable",
+		"inputs":[{"name":"implementation","type":"address"},{"name":"_data","type":"bytes"}]}]`)
+
+	node := &fakeDeployNode{t: t, failedReceipt: true}
+
+	_, _, err := newTestContractUtils(t, node, 0).DeployWithProxy(context.Background(), implementation, proxy)
+	require.ErrorContains(t, err, "implementation deployment")
+	require.Len(t, node.sentTxs, 1) // the proxy is not sent
+}
+
 func TestRunGit(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
@@ -166,4 +244,10 @@ func TestRunGit(t *testing.T) {
 	// git reports the switch on stderr, which must not count as a failure
 	require.NoError(t, runGit(dir, "checkout", "main"))
 	require.ErrorContains(t, runGit(dir, "checkout", "feat/does-not-exist"), "git checkout feat/does-not-exist failed")
+
+	// a tag detaches HEAD, which CloneAndBuildContracts uses to skip the pull
+	require.NoError(t, runGit(dir, "tag", "v1"))
+	require.NoError(t, runGit(dir, "symbolic-ref", "-q", "HEAD"))
+	require.NoError(t, runGit(dir, "checkout", "--quiet", "v1"))
+	require.Error(t, runGit(dir, "symbolic-ref", "-q", "HEAD"))
 }

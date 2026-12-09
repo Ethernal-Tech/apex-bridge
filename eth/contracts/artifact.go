@@ -128,8 +128,11 @@ func CloneAndBuildContracts(
 		return "", err
 	}
 
-	if err := runGit(dir, "pull", "origin", branchName); err != nil {
-		return "", err
+	// a tag or a commit leaves HEAD detached, and there is no branch to pull
+	if runGit(dir, "symbolic-ref", "-q", "HEAD") == nil {
+		if err := runGit(dir, "pull", "origin", branchName); err != nil {
+			return "", err
+		}
 	}
 
 	_, err := common.ExecuteCLICommand("npm", []string{"install"}, dir)
