@@ -25,6 +25,9 @@ var (
 	deployCardanoScriptParamsData        = &deployCardanoScriptParams{}
 	registerGatewayTokenParamsData       = &registerGatewayTokenParams{}
 	setRelayerFeeTokenParamsData         = &setRelayerFeeTokenParams{}
+	gatewayPauseParamsData               = &gatewayParams{action: gatewayActionPause}
+	gatewayUnpauseParamsData             = &gatewayParams{action: gatewayActionUnpause}
+	gatewayFundParamsData                = &gatewayParams{action: gatewayActionFund}
 	getTreasuryAddressParamsData         = &getTreasuryAddressParams{}
 	setTreasuryAddressParamsData         = &setTreasuryAddressParams{}
 )
@@ -168,6 +171,13 @@ func GetBridgeAdminCommand() *cobra.Command {
 		Run: common.GetCliRunCommand(setRelayerFeeTokenParamsData),
 	}
 
+	gatewayPauseCmd := newGatewayCommand(
+		"gateway-pause", "pause the gateway: stops withdraw and deposit (owner only)", gatewayPauseParamsData)
+	gatewayUnpauseCmd := newGatewayCommand(
+		"gateway-unpause", "unpause the gateway (owner only)", gatewayUnpauseParamsData)
+	gatewayFundCmd := newGatewayCommand(
+		"gateway-fund", "add currency token liquidity to the gateway hot wallet (approve and fund)", gatewayFundParamsData)
+
 	treasuryAddressCmd := NewTreasuryAddressCommand()
 
 	getChainTokenQuantityParamsData.RegisterFlags(getChainTokenQuantityCmd)
@@ -212,8 +222,26 @@ func GetBridgeAdminCommand() *cobra.Command {
 		deployCardanoScriptCmd,
 		registerGatewayTokenCmd,
 		setRelayerFeeTokenCmd,
+		gatewayPauseCmd,
+		gatewayUnpauseCmd,
+		gatewayFundCmd,
 		treasuryAddressCmd,
 	)
+
+	return cmd
+}
+
+func newGatewayCommand(use, short string, params *gatewayParams) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   use,
+		Short: short,
+		PreRunE: func(_ *cobra.Command, _ []string) error {
+			return params.ValidateFlags()
+		},
+		Run: common.GetCliRunCommand(params),
+	}
+
+	params.RegisterFlags(cmd)
 
 	return cmd
 }

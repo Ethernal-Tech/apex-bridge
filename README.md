@@ -527,7 +527,33 @@ $ apex-bridge deploy-evm \
 - instead of `--key` and `--bridge-key` it is possible to set key secret manager configuration file with `--key-config /path/config.json`.
 - `--key` for bridge SC is the key of `ProxyContractsAdmin`, and for nexus is the key of owner/initial deployer
 - `BRIDGE_ADMIN_WALLET_PRIVATE_KEY` is the wallet used with `--blade-admin` when starting blade
-- optional `gas-limit` flag if 5_242_880 of gas is not enough for transaction
+- optional `--gas-limit` flag sets a fixed gas limit for every transaction; by default the gas is estimated per transaction (× 1.1)
+
+Tempo (no native coin, currency is a 6-decimal TIP-20 stablecoin) uses the Tempo branch of the gateway contracts:
+```shell
+$ apex-bridge deploy-evm \
+        --chain-ids-config ./chainIDsConfig.json \
+        --url TEMPO_NODE_URL \
+        --key TEMPO_GATEWAY_OWNER_PRIVATE_KEY \
+        --dir /tmp \
+        --clone \
+        --branch feat/tempo-gateway \
+        --chain tempo \
+        --dynamic-tx \
+        --currency-token 0x20c0000000000000000000006a37da5c996874be \
+        --decimals 6 \
+        --min-fee 1000000 \
+        --min-bridging-amount 1000000 \
+        --min-token-bridging-amount 1000000 \
+        --min-operation-fee 0 \
+        --currency-token-id 1 \
+        --bridge-url http://127.0.0.1:12013 \
+        --bridge-addr 0xABEF000000000000000000000000000000000000 \
+        --bridge-key BRIDGE_ADMIN_WALLET_PRIVATE_KEY
+```
+- `--currency-token` is required by the Tempo contracts and rejected by the others
+- with `--decimals` other than 18 all amounts are in the chain's units, and `--min-fee` must be set explicitly
+- a failed `git checkout` or `git pull` of `--branch` stops the deployment
 
 Example with explicit bls keys:
 ```shell
@@ -544,7 +570,7 @@ $ apex-bridge deploy-evm \
 - optional `--min-fee`, min-fee value can be specified for the Gateway contract
 - optional `--clone` which should be used with `--repo REPOSITORY_URL` and `--branch BRANCH_NAME` flags
 - optional `--min-bridging-amount` - for the Gateway contract, new min-bridging-amount can be defined
-- optional `gas-limit` flag if 5_242_880 of gas is not enough for transaction
+- optional `--gas-limit` flag sets a fixed gas limit; by default the gas is estimated per transaction
 - instead of `--key` it is possible to set key secret manager configuration file with `--key-config /path/config.json`.
 
 # How to upgrade bridge/gateway contracts
@@ -558,7 +584,7 @@ $ apex-bridge deploy-evm upgrade \
         --contract Admin:0xABEF000000000000000000000000000000000006
 ```
 - optional `--dynamic-tx`
-- optional `--gas-limit` flag if 5_242_880 of gas is not enough for transaction
+- optional `--gas-limit` flag sets a fixed gas limit; by default the gas is estimated per transaction
 - optional `--clone` which should be used with `--repo REPOSITORY_URL` and `--branch BRANCH_NAME` flags
 - optional `--contract` can contain additional function call `--contract Admin:0xABEF000000000000000000000000000000000006:functionName:fnArg1;fnArg2`
 - `--key` for bridge SC is the key of `ProxyContractsAdmin`, and for nexus is the key of owner/initial deployer
@@ -652,7 +678,40 @@ $ apex-bridge bridge-admin set-min-amounts \
         --min-operation-fee 100 
 ```
 - all amounts should be entered in wei decimals
+- for a chain with other than 18 decimals (Tempo: 6) pass `--decimals`; amounts are then in the chain's units and `--min-fee` must be set explicitly
 - instead of `--key` it is possible to set key secret manager configuration file with `--key-config /path/config.json`.
+
+Gateway kill switch and liquidity on Tempo:
+```shell
+$ apex-bridge bridge-admin gateway-pause \
+        --url TEMPO_NODE_URL \
+        --key TEMPO_GATEWAY_OWNER_PRIVATE_KEY \
+        --contract-addr TEMPO_GATEWAY_ADDRESS
+
+$ apex-bridge bridge-admin gateway-unpause \
+        --url TEMPO_NODE_URL \
+        --key TEMPO_GATEWAY_OWNER_PRIVATE_KEY \
+        --contract-addr TEMPO_GATEWAY_ADDRESS
+
+$ apex-bridge bridge-admin gateway-fund \
+        --url TEMPO_NODE_URL \
+        --key FUNDING_ACCOUNT_PRIVATE_KEY \
+        --contract-addr TEMPO_GATEWAY_ADDRESS \
+        --amount 1000000000
+```
+- `gateway-pause` stops `withdraw` and `deposit`; only the Gateway owner can pause and unpause
+- `gateway-fund` adds currency token liquidity to the hot wallet (approve, then `fund`), the counterpart of sending native coin to the Gateway on other EVM chains; any account can fund, and it works while paused. `--amount` is in the token's units
+- instead of `--key` it is possible to set key secret manager configuration file with `--key-config /path/config.json`.
+
+Relayer fee token on Tempo (gas is paid in a TIP-20 token chosen by the account), once per relayer after funding its address with the token:
+```shell
+$ apex-bridge bridge-admin set-relayer-fee-token \
+        --chain tempo \
+        --node-url TEMPO_NODE_URL \
+        --relayer-data-dir /path/to/relayer/secrets \
+        --fee-token 0x20c0000000000000000000006a37da5c996874be
+```
+- the transaction is signed with the relayer's key from its secrets manager; instead of `--relayer-data-dir` it is possible to use `--relayer-config /path/config.json`
 
 ```shell
 $ apex-bridge bridge-admin treasury-addr set \

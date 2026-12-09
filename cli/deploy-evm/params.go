@@ -22,7 +22,6 @@ import (
 
 const (
 	defaultGasFeeMultiplier   = 200 // 170%
-	defaultGasLimitValue      = uint64(5_242_880)
 	defaultGasLimitMultiplier = float64(1.1)
 
 	ercProxyContractName = "ERC1967Proxy"
@@ -49,6 +48,8 @@ const (
 	chainIDsConfigFlag         = "chain-ids-config"
 
 	treasuryAddressFlag = "treasury-addr"
+	currencyTokenFlag   = "currency-token"
+	decimalsFlag        = "decimals"
 
 	evmNodeURLFlagDesc      = "evm node url"
 	evmSCDirFlagDesc        = "the directory where the repository will be cloned, or the directory where the compiled evm smart contracts (JSON files) are located." //nolint:lll
@@ -58,7 +59,7 @@ const (
 	evmDynamicTxFlagDesc    = "dynamic tx"
 	evmCloneEvmRepoFlagDesc = "clone evm gateway repository and build smart contracts"
 	evmBranchNameFlagDesc   = "branch to use if the evm gateway repository is cloned"
-	gasLimitFlagDesc        = "gas limit for transaction"
+	gasLimitFlagDesc        = "gas limit for every transaction. 0 estimates it per transaction"
 
 	bridgeNodeURLFlagDesc    = "bridge node url"
 	bridgeSCAddrFlagDesc     = "bridge smart contract address"
@@ -75,6 +76,8 @@ const (
 	chainIDsConfigFlagDesc         = "path to the chain IDs config file"
 
 	treasuryAddressFlagDesc = "evm treasury address"
+	currencyTokenFlagDesc   = "address of the ERC20 currency token, for a chain without a native coin (tempo). required when the gateway contracts take one" //nolint:lll
+	decimalsFlagDesc        = "decimals of the chain currency (6 for tempo). with other than 18, --min-fee must be set in the chain's units"                 //nolint:lll
 
 	defaultEVMChainID = common.ChainIDStrNexus
 
@@ -120,6 +123,8 @@ type deployEVMParams struct {
 	minOperationFeeString        string
 
 	treasuryAddressStr string
+	currencyTokenStr   string
+	decimals           uint8
 
 	minFeeAmount           *big.Int
 	minBridgingAmount      *big.Int
@@ -127,6 +132,7 @@ type deployEVMParams struct {
 	minOperationFee        *big.Int
 
 	treasuryAddress ethcommon.Address
+	currencyToken   ethcommon.Address
 
 	currencyTokenID uint16
 
@@ -185,6 +191,24 @@ func (ip *deployEVMParams) validateFlags() error {
 	}
 
 	ip.treasuryAddress = ethcommon.HexToAddress(ip.treasuryAddressStr)
+
+	if ip.currencyTokenStr != "" {
+		if !ethcommon.IsHexAddress(ip.currencyTokenStr) {
+			return fmt.Errorf("invalid address: --%s", currencyTokenFlag)
+		}
+
+		ip.currencyToken = ethcommon.HexToAddress(ip.currencyTokenStr)
+	}
+
+	if ip.decimals == 0 || ip.decimals > common.WeiDecimals {
+		return fmt.Errorf("--%s must be between 1 and %d", decimalsFlag, common.WeiDecimals)
+	}
+
+	// the default min fee is an 18-decimal amount; the other defaults are valid in any decimals
+	if ip.decimals != common.WeiDecimals && ip.minFeeString == common.MinFeeForBridgingDefault.String() {
+		return fmt.Errorf("--%s must be set in the chain's units when --%s is %d",
+			minFeeAmountFlag, decimalsFlag, ip.decimals)
+	}
 
 	feeAmount, ok := new(big.Int).SetString(ip.minFeeString, 0)
 	if !ok {
@@ -306,6 +330,20 @@ func (ip *deployEVMParams) setFlags(cmd *cobra.Command) {
 	)
 
 	cmd.Flags().StringVar(
+		&ip.currencyTokenStr,
+		currencyTokenFlag,
+		"",
+		currencyTokenFlagDesc,
+	)
+
+	cmd.Flags().Uint8Var(
+		&ip.decimals,
+		decimalsFlag,
+		common.WeiDecimals,
+		decimalsFlagDesc,
+	)
+
+	cmd.Flags().StringVar(
 		&ip.minFeeString,
 		minFeeAmountFlag,
 		common.MinFeeForBridgingDefault.String(),
@@ -362,7 +400,7 @@ func (ip *deployEVMParams) setFlags(cmd *cobra.Command) {
 	cmd.Flags().Uint64Var(
 		&ip.gasLimit,
 		gasLimitFlag,
-		defaultGasLimitValue,
+		0,
 		gasLimitFlagDesc,
 	)
 
@@ -416,6 +454,10 @@ func (ip *deployEVMParams) Execute(
 		return nil, err
 	}
 
+	if err := ip.validateCurrencyToken(artifacts[NativeTokenWallet]); err != nil {
+		return nil, err
+	}
+
 	wallet, err := eth.GetEthWalletForBladeAdmin(true, ip.evmPrivateKey, ip.privateKeyConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create smart contracts admin wallet: %w", err)
@@ -447,7 +489,7 @@ func (ip *deployEVMParams) Execute(
 	_, _ = outputter.Write([]byte("Deploying the smart contracts has started..."))
 	outputter.WriteOutput()
 
-	ethContractUtils := ethcontracts.NewEthContractUtils(txHelper, wallet, defaultGasLimitMultiplier)
+	ethContractUtils := ethcontracts.NewEthContractUtils(txHelper, wallet, defaultGasLimitMultiplier, ip.gasLimit)
 	contracts := make([]contractInfo, len(contractNames)*2)
 	txHashes := make([]string, len(contractNames)*2)
 	addresses := make(map[string]ethcommon.Address, len(contractNames))
@@ -690,12 +732,37 @@ func (ip *deployEVMParams) getInitParams(
 			MyTokenTestSymbol,
 			nativeTokenWallet,
 		}, nil
+	case strings.ToLower(NativeTokenWallet):
+		if ip.currencyTokenStr != "" {
+			return []any{ip.currencyToken}, nil
+		}
+
+		return nil, nil
 	case
 		strings.ToLower(NativeTokenPredicate),
-		strings.ToLower(NativeTokenWallet),
 		strings.ToLower(Validators):
 		return nil, nil
 	default:
 		return nil, fmt.Errorf("unknown contract: %s", contractName)
 	}
+}
+
+// validateCurrencyToken checks the currency token against the NativeTokenWallet being deployed:
+// the Tempo branch of the gateway contracts takes one in initialize, the others do not.
+func (ip *deployEVMParams) validateCurrencyToken(nativeTokenWallet *ethcontracts.Artifact) error {
+	initialize, exists := nativeTokenWallet.Abi.Methods["initialize"]
+	if !exists {
+		return fmt.Errorf("%s has no initialize function", NativeTokenWallet)
+	}
+
+	takesCurrencyToken := len(initialize.Inputs) == 1
+
+	switch {
+	case takesCurrencyToken && ip.currencyTokenStr == "":
+		return fmt.Errorf("--%s is required: %s takes a currency token", currencyTokenFlag, NativeTokenWallet)
+	case !takesCurrencyToken && ip.currencyTokenStr != "":
+		return fmt.Errorf("--%s is not supported: %s takes no currency token", currencyTokenFlag, NativeTokenWallet)
+	}
+
+	return nil
 }

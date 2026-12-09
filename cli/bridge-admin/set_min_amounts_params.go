@@ -20,6 +20,7 @@ const (
 	nodeFlag                   = "url"
 	evmPrivateKeyFlag          = "key"
 	contractAddressFlag        = "contract-addr"
+	decimalsFlag               = "decimals"
 	minFeeAmountFlag           = "min-fee"
 	minBridgingAmountFlag      = "min-bridging-amount"
 	minTokenBridgingAmountFlag = "min-token-bridging-amount" //nolint:gosec
@@ -28,6 +29,7 @@ const (
 	nodeFlagDesc                   = "evm node url"
 	evmPrivateKeyFlagDesc          = "private key for evm chain"
 	contractAddressFlagDesc        = "address of the Gateway contract"
+	decimalsFlagDesc               = "decimals of the chain currency (6 for tempo). with other than 18, --min-fee must be set in the chain's units" //nolint:lll
 	minFeeAmountFlagDesc           = "minimal fee amount"
 	minBridgingAmountFlagDesc      = "minimal amount to bridge"
 	minTokenBridgingAmountFlagDesc = "minimal amount to bridge tokens"
@@ -39,6 +41,7 @@ type setMinAmountsParams struct {
 	privateKey       string
 	privateKeyConfig string
 	contractAddress  string
+	decimals         uint8
 
 	minFeeString                 string
 	minBridgingAmountString      string
@@ -62,6 +65,16 @@ func (ip *setMinAmountsParams) ValidateFlags() error {
 
 	if !ethcommon.IsHexAddress(ip.contractAddress) {
 		return fmt.Errorf("invalid --%s flag", bridgeSCAddrFlag)
+	}
+
+	if ip.decimals == 0 || ip.decimals > common.WeiDecimals {
+		return fmt.Errorf("--%s must be between 1 and %d", decimalsFlag, common.WeiDecimals)
+	}
+
+	// the default min fee is an 18-decimal amount; the other defaults are valid in any decimals
+	if ip.decimals != common.WeiDecimals && ip.minFeeString == common.MinFeeForBridgingDefault.String() {
+		return fmt.Errorf("--%s must be set in the chain's units when --%s is %d",
+			minFeeAmountFlag, decimalsFlag, ip.decimals)
 	}
 
 	feeAmount, ok := new(big.Int).SetString(ip.minFeeString, 0)
@@ -135,6 +148,13 @@ func (ip *setMinAmountsParams) RegisterFlags(cmd *cobra.Command) {
 		contractAddressFlag,
 		"",
 		contractAddressFlagDesc,
+	)
+
+	cmd.Flags().Uint8Var(
+		&ip.decimals,
+		decimalsFlag,
+		common.WeiDecimals,
+		decimalsFlagDesc,
 	)
 
 	cmd.Flags().StringVar(

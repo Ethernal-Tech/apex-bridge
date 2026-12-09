@@ -2,10 +2,12 @@ package ethcontracts
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	ethtxhelper "github.com/Ethernal-Tech/apex-bridge/eth/txhelper"
 	infracommon "github.com/Ethernal-Tech/cardano-infrastructure/common"
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	ethcommon "github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -42,17 +44,22 @@ type ethContractUtils struct {
 	txHelper           ethtxhelper.IEthTxHelper
 	wallet             ethtxhelper.IEthTxWallet
 	gasLimitMultipiler float64
+	deployGasLimit     uint64
 	numRetries         int
 	retriesWaitTime    time.Duration
 }
 
+// NewEthContractUtils creates contract utils. A zero deployGasLimit estimates the gas of every deployment
+// and multiplies it by gasLimitMultiplies; contract sizes differ too much between chains for one fixed limit.
 func NewEthContractUtils(
 	txHelper ethtxhelper.IEthTxHelper, wallet ethtxhelper.IEthTxWallet, gasLimitMultiplies float64,
+	deployGasLimit uint64,
 ) IEthContractUtils {
 	return &ethContractUtils{
 		txHelper:           txHelper,
 		wallet:             wallet,
 		gasLimitMultipiler: gasLimitMultiplies,
+		deployGasLimit:     deployGasLimit,
 		numRetries:         defaultNumRetries,
 		retriesWaitTime:    defaultRetriesWaitTime,
 	}
@@ -64,10 +71,7 @@ func (ecu *ethContractUtils) DeployWithProxy(
 	proxyArtifact *Artifact,
 	initParams ...interface{},
 ) (proxyTx ethtxhelper.TxDeployInfo, tx ethtxhelper.TxDeployInfo, err error) {
-	tx, err = infracommon.ExecuteWithRetry(ctx, func(ctx context.Context) (ethtxhelper.TxDeployInfo, error) {
-		return ecu.txHelper.Deploy(
-			ctx, ecu.wallet, bind.TransactOpts{}, *artifact.Abi, artifact.Bytecode)
-	}, infracommon.WithRetryCount(ecu.numRetries), infracommon.WithRetryWaitTime(ecu.retriesWaitTime))
+	tx, err = ecu.deploy(ctx, artifact)
 	if err != nil {
 		return proxyTx, tx, err
 	}
@@ -77,11 +81,15 @@ func (ecu *ethContractUtils) DeployWithProxy(
 		return proxyTx, tx, err
 	}
 
-	proxyTx, err = infracommon.ExecuteWithRetry(ctx, func(ctx context.Context) (ethtxhelper.TxDeployInfo, error) {
-		return ecu.txHelper.Deploy(
-			ctx, ecu.wallet, bind.TransactOpts{}, *proxyArtifact.Abi, proxyArtifact.Bytecode,
-			tx.Address, initializationData)
-	}, infracommon.WithRetryCount(ecu.numRetries), infracommon.WithRetryWaitTime(ecu.retriesWaitTime))
+	// the proxy constructor calls initialize on the implementation, so its gas can be estimated
+	// only once the implementation is on chain
+	if ecu.deployGasLimit == 0 {
+		if _, err := ecu.txHelper.WaitForReceipt(ctx, tx.Hash); err != nil {
+			return proxyTx, tx, fmt.Errorf("failed to wait for implementation %s: %w", tx.Hash, err)
+		}
+	}
+
+	proxyTx, err = ecu.deploy(ctx, proxyArtifact, tx.Address, initializationData)
 
 	return proxyTx, tx, err
 }
@@ -92,10 +100,7 @@ func (ecu *ethContractUtils) Upgrade(
 	proxyAddr ethcommon.Address,
 	initializationData []byte,
 ) (*types.Transaction, ethtxhelper.TxDeployInfo, error) {
-	txInfo, err := infracommon.ExecuteWithRetry(ctx, func(ctx context.Context) (ethtxhelper.TxDeployInfo, error) {
-		return ecu.txHelper.Deploy(
-			ctx, ecu.wallet, bind.TransactOpts{}, *artifact.Abi, artifact.Bytecode)
-	}, infracommon.WithRetryCount(ecu.numRetries), infracommon.WithRetryWaitTime(ecu.retriesWaitTime))
+	txInfo, err := ecu.deploy(ctx, artifact)
 	if err != nil {
 		return nil, txInfo, err
 	}
@@ -143,5 +148,33 @@ func (ecu *ethContractUtils) ExecuteMethod(
 
 				return boundContract.Transact(opts, method, args...)
 			})
+	}, infracommon.WithRetryCount(ecu.numRetries), infracommon.WithRetryWaitTime(ecu.retriesWaitTime))
+}
+
+func (ecu *ethContractUtils) deploy(
+	ctx context.Context, artifact *Artifact, params ...any,
+) (ethtxhelper.TxDeployInfo, error) {
+	return infracommon.ExecuteWithRetry(ctx, func(ctx context.Context) (ethtxhelper.TxDeployInfo, error) {
+		gasLimit := ecu.deployGasLimit
+
+		if gasLimit == 0 {
+			constructorArgs, err := artifact.Abi.Pack("", params...)
+			if err != nil {
+				return ethtxhelper.TxDeployInfo{}, fmt.Errorf("failed to pack constructor arguments: %w", err)
+			}
+
+			estimatedGas, err := ecu.txHelper.GetClient().EstimateGas(ctx, ethereum.CallMsg{
+				From: ecu.wallet.GetAddress(),
+				Data: append(append([]byte{}, artifact.Bytecode...), constructorArgs...),
+			})
+			if err != nil {
+				return ethtxhelper.TxDeployInfo{}, fmt.Errorf("failed to estimate deployment gas: %w", err)
+			}
+
+			gasLimit = uint64(float64(estimatedGas) * ecu.gasLimitMultipiler)
+		}
+
+		return ecu.txHelper.Deploy(
+			ctx, ecu.wallet, bind.TransactOpts{GasLimit: gasLimit}, *artifact.Abi, artifact.Bytecode, params...)
 	}, infracommon.WithRetryCount(ecu.numRetries), infracommon.WithRetryWaitTime(ecu.retriesWaitTime))
 }

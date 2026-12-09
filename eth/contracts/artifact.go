@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -122,9 +123,14 @@ func CloneAndBuildContracts(
 
 	dir = filepath.Join(dir, repositoryName)
 
-	// do not listen for errors on following commands
-	_, _ = common.ExecuteCLICommand("git", []string{"checkout", branchName}, dir)
-	_, _ = common.ExecuteCLICommand("git", []string{"pull", "origin"}, dir)
+	// a failed checkout or pull would silently build whatever is checked out
+	if err := runGit(dir, "checkout", branchName); err != nil {
+		return "", err
+	}
+
+	if err := runGit(dir, "pull", "origin", branchName); err != nil {
+		return "", err
+	}
 
 	_, err := common.ExecuteCLICommand("npm", []string{"install"}, dir)
 	if err != nil && !strings.Contains(strings.ToLower(err.Error()), npmInstallDeprecatedErr) {
@@ -139,6 +145,18 @@ func CloneAndBuildContracts(
 	}
 
 	return filepath.Join(dir, artifactsDirName), nil
+}
+
+// runGit runs a git command and fails only on a non-zero exit code: git also writes progress to stderr
+func runGit(dir string, args ...string) error {
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git %s failed: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(output)))
+	}
+
+	return nil
 }
 
 // CompileContract compiles contract with solcjs and then loads artifact. DeployedBytecode will be nil
