@@ -35,6 +35,7 @@ const (
 	tokenContractAddrSrcFlag          = "src-token-contract-addr" //nolint:gosec
 	tokenContractAddrDstFlag          = "dst-token-contract-addr" //nolint:gosec
 	nativeTokenWalletContractAddrFlag = "native-token-wallet-contract-addr"
+	srcCurrencyTokenFlag              = "src-currency-token" //nolint:gosec
 	solanaURLFlag                     = "solana-url"
 	solanaProgramIDFlag               = "program-id"
 	rpcURLDstFlag                     = "rpc-url-dst"
@@ -46,6 +47,7 @@ const (
 	tokenContractAddrSrcFlagDesc          = "contract address of the source token (EVM source chains only)"
 	tokenContractAddrDstFlagDesc          = "contract address of the destination token (EVM destination chains only)"
 	nativeTokenWalletContractAddrFlagDesc = "address of native token wallet contract"
+	srcCurrencyTokenFlagDesc              = "the source evm chain has no native coin: the fees and the currency are paid in the gateway's currency token (tempo)" //nolint:lll,gosec
 	solanaURLFlagDesc                     = "solana rpc url"
 	solanaProgramIDFlagDesc               = "source skyline solana program id"
 	rpcURLDstFlagDesc                     = "destination evm chain rpc url (EVM source chains only)"
@@ -85,6 +87,11 @@ type sendSkylineTxParams struct {
 	rpcURLDst                        string
 	tokenContractAddrSrc             string
 	tokenContractAddrDst             string
+	srcCurrencyToken                 bool
+	// decimals of the asset sent from an evm source chain and of the token watched on an evm
+	// destination chain, read from their token contracts
+	srcDecimals uint8
+	dstDecimals uint8
 
 	solanaWallet           *solanawallet.Wallet
 	solanaProgramPublicKey solana.PublicKey
@@ -696,6 +703,12 @@ func addEvmSkylineFlags(cmd *cobra.Command, p *sendSkylineTxParams) {
 		"",
 		rpcURLDstFlagDesc,
 	)
+	cmd.Flags().BoolVar(
+		&p.srcCurrencyToken,
+		srcCurrencyTokenFlag,
+		false,
+		srcCurrencyTokenFlagDesc,
+	)
 
 	cmd.MarkFlagsMutuallyExclusive(ogmiosURLDstFlag, solanaURLFlag, rpcURLDstFlag)
 }
@@ -739,6 +752,11 @@ func (p *sendSkylineTxParams) Execute(
 	outputter common.OutputFormatter,
 ) (common.ICommandResult, error) {
 	ctx := context.Background()
+
+	// read before sending, so a failure cannot happen once the funds are in flight
+	if err := p.loadDstDecimals(ctx); err != nil {
+		return nil, err
+	}
 
 	switch p.txType {
 	case common.ChainTypeEVMStr:
@@ -975,50 +993,47 @@ func (p *sendSkylineTxParams) executeEvm(ctx context.Context, outputter common.O
 		return nil, err
 	}
 
-	if p.tokenContractAddrSrc != "" {
-		_, _ = outputter.Write([]byte("submitting approve tx..."))
-		outputter.WriteOutput()
-
-		parsed, err := abi.JSON(strings.NewReader(approveERC20ABI))
-		if err != nil {
-			return nil, err
-		}
-
-		client := txHelper.GetClient()
-
-		erc20Contract := bind.NewBoundContract(
-			common.HexToAddress(p.tokenContractAddrSrc),
-			parsed,
-			client,
-			client,
-			client,
-		)
-
-		tx, err := infracommon.ExecuteWithRetry(ctx, func(ctx context.Context) (*types.Transaction, error) {
-			return txHelper.SendTx(ctx, wallet, bind.TransactOpts{},
-				func(opts *bind.TransactOpts) (*types.Transaction, error) {
-					return erc20Contract.Transact(
-						opts, "approve", ethcommon.HexToAddress(p.nativeTokenWalletContractAddress), totalTokenAmount)
-				})
-		})
-		if err != nil {
-			return nil, err
-		}
-
-		_, _ = outputter.Write([]byte(fmt.Sprintf("approve transaction has been submitted: %s", tx.Hash())))
-		outputter.WriteOutput()
-
-		receipt, err := txHelper.WaitForReceipt(ctx, tx.Hash().String())
-		if err != nil {
-			return nil, err
-		} else if receipt.Status != types.ReceiptStatusSuccessful {
-			return nil, fmt.Errorf("approve transaction receipt status is unsuccessful, receipt: %+v", receipt)
-		}
-	}
-
 	contract, err := contractbinding.NewGateway(contractAddress, txHelper.GetClient())
 	if err != nil {
 		return nil, err
+	}
+
+	p.srcDecimals = common.WeiDecimals
+
+	if p.tokenContractAddrSrc != "" {
+		tokenContractAddr := common.HexToAddress(p.tokenContractAddrSrc)
+
+		if p.srcDecimals, err = getERC20Decimals(ctx, txHelper.GetClient(), tokenContractAddr); err != nil {
+			return nil, err
+		}
+
+		if err := approveERC20(ctx, txHelper, wallet, outputter, tokenContractAddr,
+			common.HexToAddress(p.nativeTokenWalletContractAddress), totalTokenAmount); err != nil {
+			return nil, err
+		}
+	}
+
+	// value transfers are not allowed on a chain without a native coin: the Gateway pulls the
+	// fees and the currency with transferFrom instead
+	txValue := totalAmount
+
+	if p.srcCurrencyToken {
+		currencyToken, err := contract.CurrencyToken(&bind.CallOpts{Context: ctx})
+		if err != nil {
+			return nil, fmt.Errorf("failed to read the gateway currency token: %w", err)
+		}
+
+		if p.tokenContractAddrSrc == "" {
+			if p.srcDecimals, err = getERC20Decimals(ctx, txHelper.GetClient(), currencyToken); err != nil {
+				return nil, err
+			}
+		}
+
+		if err := approveERC20(ctx, txHelper, wallet, outputter, currencyToken, contractAddress, totalAmount); err != nil {
+			return nil, err
+		}
+
+		txValue = nil
 	}
 
 	_, _ = outputter.Write([]byte("Estimating gas..."))
@@ -1030,7 +1045,7 @@ func (p *sendSkylineTxParams) executeEvm(ctx context.Context, outputter common.O
 	}
 
 	estimatedGas, _, err := txHelper.EstimateGas(
-		ctx, wallet.GetAddress(), contractAddress, totalAmount, gasLimitMultiplier,
+		ctx, wallet.GetAddress(), contractAddress, txValue, gasLimitMultiplier,
 		abi, "withdraw", chainID, receivers, p.feeAmount, p.operationFeeAmount)
 	if err != nil {
 		return nil, err
@@ -1042,7 +1057,7 @@ func (p *sendSkylineTxParams) executeEvm(ctx context.Context, outputter common.O
 	tx, err := txHelper.SendTx(ctx, wallet,
 		bind.TransactOpts{
 			GasLimit: estimatedGas,
-			Value:    totalAmount,
+			Value:    txValue,
 		},
 		func(txOpts *bind.TransactOpts) (*types.Transaction, error) {
 			return contract.Withdraw(
@@ -1126,7 +1141,9 @@ func (p *sendSkylineTxParams) receiversInDfm() []*receiverAmount {
 	case common.ChainTypeSolanaStr:
 		return convertReceiversAmounts(p.receiversParsed, common.LamportsToDfm)
 	case common.ChainTypeEVMStr:
-		return convertReceiversAmounts(p.receiversParsed, common.WeiToDfm)
+		return convertReceiversAmounts(p.receiversParsed, func(amount *big.Int) *big.Int {
+			return chainAmountToDfm(amount, p.srcDecimals)
+		})
 	default: // Cardano — already in DFM
 		return p.receiversParsed
 	}
@@ -1145,19 +1162,16 @@ func (p *sendSkylineTxParams) waitForSkylineDestinationTx(ctx context.Context) (
 	}
 
 	if p.chainIDConverter.IsEVMChainID(p.chainIDDst) {
-		rpcURLDst := p.rpcURL
-		if p.txType == common.ChainTypeEVMStr {
-			rpcURLDst = p.rpcURLDst
-		}
-
-		if rpcURLDst != "" {
+		if rpcURLDst := p.evmRPCURLDst(); rpcURLDst != "" {
 			txHelper, err := getTxHelper(rpcURLDst)
 			if err != nil {
 				return false, err
 			}
 
 			return true, waitForEvmSkylineTx(ctx, txHelper.GetClient(), p.tokenContractAddrDst,
-				convertReceiversAmounts(receiversDfm, common.DfmToWei))
+				convertReceiversAmounts(receiversDfm, func(amount *big.Int) *big.Int {
+					return dfmToChainAmount(amount, p.dstDecimals)
+				}))
 		}
 
 		return false, nil
@@ -1169,6 +1183,45 @@ func (p *sendSkylineTxParams) waitForSkylineDestinationTx(ctx context.Context) (
 	}
 
 	return false, nil
+}
+
+// evmRPCURLDst returns the rpc url of an evm destination chain, empty when there is none to wait on
+func (p *sendSkylineTxParams) evmRPCURLDst() string {
+	if p.txType == common.ChainTypeEVMStr {
+		return p.rpcURLDst
+	}
+
+	return p.rpcURL
+}
+
+// loadDstDecimals reads the decimals of the token watched on an evm destination chain. An evm
+// destination currency is paid in wei, unless --dst-token-contract-addr names the token to watch
+// (on tempo the currency token).
+func (p *sendSkylineTxParams) loadDstDecimals(ctx context.Context) error {
+	p.dstDecimals = common.WeiDecimals
+
+	if !p.chainIDConverter.IsEVMChainID(p.chainIDDst) || p.tokenContractAddrDst == "" || p.evmRPCURLDst() == "" {
+		return nil
+	}
+
+	txHelper, err := getTxHelper(p.evmRPCURLDst())
+	if err != nil {
+		return err
+	}
+
+	p.dstDecimals, err = getERC20Decimals(ctx, txHelper.GetClient(), common.HexToAddress(p.tokenContractAddrDst))
+
+	return err
+}
+
+// chainAmountToDfm converts an amount in a chain's units to dfm (6 decimals), rounding down
+func chainAmountToDfm(amount *big.Int, decimals uint8) *big.Int {
+	return common.WeiToDfm(common.ChainAmountToInternal(amount, decimals))
+}
+
+// dfmToChainAmount converts a dfm amount (6 decimals) to a chain's units, rounding down
+func dfmToChainAmount(amount *big.Int, decimals uint8) *big.Int {
+	return common.InternalToChainAmount(common.DfmToWei(amount), decimals)
 }
 
 func convertReceiversAmounts(
@@ -1292,4 +1345,74 @@ func toSkylineGatewayStruct(receivers []*receiverAmount, tokenID uint16) (
 	}
 
 	return gatewayOutputs, total
+}
+
+const decimalsERC20ABI = `[{"inputs":[],"name":"decimals","outputs":[{"internalType":"uint8","name":"","type":"uint8"}],
+"stateMutability":"view","type":"function"}]`
+
+func getERC20Decimals(
+	ctx context.Context, client *ethclient.Client, tokenContractAddr ethcommon.Address,
+) (uint8, error) {
+	parsedABI, err := abi.JSON(strings.NewReader(decimalsERC20ABI))
+	if err != nil {
+		return 0, fmt.Errorf("failed to parse abi. err: %w", err)
+	}
+
+	contract := bind.NewBoundContract(tokenContractAddr, parsedABI, client, client, client)
+
+	var out []interface{}
+
+	if err := contract.Call(&bind.CallOpts{Context: ctx}, &out, "decimals"); err != nil {
+		return 0, fmt.Errorf("failed to read decimals of %s. err: %w", tokenContractAddr, err)
+	}
+
+	decimals, ok := out[0].(uint8)
+	if !ok {
+		return 0, fmt.Errorf("failed to convert erc20 decimals result to uint8")
+	}
+
+	if decimals > common.WeiDecimals {
+		return 0, fmt.Errorf("token %s has %d decimals, more than the %d the bridge supports",
+			tokenContractAddr, decimals, common.WeiDecimals)
+	}
+
+	return decimals, nil
+}
+
+func approveERC20(
+	ctx context.Context, txHelper ethtxhelper.IEthTxHelper, wallet ethtxhelper.IEthTxWallet,
+	outputter common.OutputFormatter, tokenContractAddr, spender ethcommon.Address, amount *big.Int,
+) error {
+	_, _ = outputter.Write([]byte("submitting approve tx..."))
+	outputter.WriteOutput()
+
+	parsed, err := abi.JSON(strings.NewReader(approveERC20ABI))
+	if err != nil {
+		return err
+	}
+
+	client := txHelper.GetClient()
+	erc20Contract := bind.NewBoundContract(tokenContractAddr, parsed, client, client, client)
+
+	tx, err := infracommon.ExecuteWithRetry(ctx, func(ctx context.Context) (*types.Transaction, error) {
+		return txHelper.SendTx(ctx, wallet, bind.TransactOpts{},
+			func(opts *bind.TransactOpts) (*types.Transaction, error) {
+				return erc20Contract.Transact(opts, "approve", spender, amount)
+			})
+	})
+	if err != nil {
+		return err
+	}
+
+	_, _ = outputter.Write([]byte(fmt.Sprintf("approve transaction has been submitted: %s", tx.Hash())))
+	outputter.WriteOutput()
+
+	receipt, err := txHelper.WaitForReceipt(ctx, tx.Hash().String())
+	if err != nil {
+		return err
+	} else if receipt.Status != types.ReceiptStatusSuccessful {
+		return fmt.Errorf("approve transaction receipt status is unsuccessful, receipt: %+v", receipt)
+	}
+
+	return nil
 }

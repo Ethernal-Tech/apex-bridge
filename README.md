@@ -483,6 +483,8 @@ $ apex-bridge sendtx skyline evm \
 - there is an optional `--stake-key` flag
 - optional `--cardano-cli-binary-name`
 - optional `--src-token-contract-addr` is used when source token is ERC-20 on an EVM source chain.
+- `--src-currency-token` is required on a source chain without a native coin (Tempo): the transaction is sent with value 0 and the Gateway is approved to pull the fee, the operation fee and the currency amount from the sender's currency token. Amounts are in the chain's units (6 decimals on Tempo).
+- when the destination is Tempo, pass the currency token as `--dst-token-contract-addr` to wait for the payout; its decimals are read from the token.
 
 # Example of sending a skyline transaction from the solana to the nexus
 ```shell
