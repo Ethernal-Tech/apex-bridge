@@ -18,14 +18,17 @@ import (
 )
 
 var (
-	_ core.ChainOperations = (*EVMChainOperations)(nil)
-	_ core.BalanceReporter = (*EVMChainOperations)(nil)
+	_ core.ChainOperations       = (*EVMChainOperations)(nil)
+	_ core.BalanceReporter       = (*EVMChainOperations)(nil)
+	_ core.GatewayWalletReporter = (*EVMChainOperations)(nil)
 )
 
 type EVMChainOperations struct {
 	config           *cardanotx.RelayerEVMChainConfig
 	evmSmartContract eth.IEVMGatewaySmartContract
 	txHelper         *eth.EthHelperWrapper
+	tempoChain       *eth.TempoChain
+	gatewayAddr      ethcommon.Address
 	walletAddr       ethcommon.Address
 	chainID          string
 	logger           hclog.Logger
@@ -81,11 +84,22 @@ func NewEVMChainOperations(
 		return nil, err
 	}
 
+	var tempoChain *eth.TempoChain
+
+	if config.FeeTokenGas {
+		tempoChain, err = eth.NewTempoChain(txHelper)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	return &EVMChainOperations{
 		config:           config,
 		chainID:          chainID,
 		evmSmartContract: evmSmartContract,
 		txHelper:         txHelper,
+		tempoChain:       tempoChain,
+		gatewayAddr:      ethcommon.HexToAddress(gatewayAddress),
 		walletAddr:       wallet.GetAddress(),
 		logger:           logger,
 	}, nil
@@ -119,8 +133,17 @@ func (cco *EVMChainOperations) GetRelayerAddress() string {
 }
 
 // GetRelayerBalance implements core.BalanceReporter.
-// It returns the balance in wei.
+// It returns the balance in wei. On a chain that charges gas in a fee token it is the balance of that token.
 func (cco *EVMChainOperations) GetRelayerBalance(ctx context.Context) (*big.Int, error) {
+	if cco.tempoChain != nil {
+		_, balance, decimals, err := cco.tempoChain.FeeTokenBalance(ctx, cco.walletAddr)
+		if err != nil {
+			return nil, err
+		}
+
+		return common.ChainAmountToInternal(balance, decimals), nil
+	}
+
 	ethTxHelper, err := cco.txHelper.GetEthHelper()
 	if err != nil {
 		return nil, fmt.Errorf("error while GetEthHelper: %w", err)
@@ -132,4 +155,14 @@ func (cco *EVMChainOperations) GetRelayerBalance(ctx context.Context) (*big.Int,
 	}
 
 	return balance, nil
+}
+
+// ReportsGatewayWallet implements core.GatewayWalletReporter.
+func (cco *EVMChainOperations) ReportsGatewayWallet() bool {
+	return cco.tempoChain != nil
+}
+
+// IsGatewayWalletAuthorized implements core.GatewayWalletReporter.
+func (cco *EVMChainOperations) IsGatewayWalletAuthorized(ctx context.Context) (bool, error) {
+	return cco.tempoChain.IsGatewayWalletAuthorized(ctx, cco.gatewayAddr)
 }

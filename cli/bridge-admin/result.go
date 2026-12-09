@@ -7,6 +7,7 @@ import (
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/contractbinding"
+	ethcommon "github.com/ethereum/go-ethereum/common"
 )
 
 type chainTokenQuantity struct {
@@ -80,6 +81,27 @@ func (r registerGatewayTokenResult) GetOutput() string {
 			fmt.Sprintf("tokenName|%s", r.tokenRegisteredEvent.Name),
 			fmt.Sprintf("tokenSymbol|%s", r.tokenRegisteredEvent.Symbol),
 			fmt.Sprintf("externallyOwned|%v", r.tokenRegisteredEvent.IsLockUnlockToken),
+		}))
+
+	return buffer.String()
+}
+
+type setRelayerFeeTokenResult struct {
+	relayer  ethcommon.Address
+	feeToken ethcommon.Address
+	txHash   ethcommon.Hash
+	balance  string
+}
+
+func (r setRelayerFeeTokenResult) GetOutput() string {
+	var buffer bytes.Buffer
+
+	buffer.WriteString(common.FormatKV(
+		[]string{
+			fmt.Sprintf("relayer|%s", r.relayer),
+			fmt.Sprintf("feeToken|%s", r.feeToken),
+			fmt.Sprintf("balance|%s", r.balance),
+			fmt.Sprintf("txHash|%s", r.txHash),
 		}))
 
 	return buffer.String()

@@ -34,6 +34,7 @@ const (
 	evmSyncBatchSizeFlag               = "evm-sync-batch-size"
 	evmDecimalsFlag                    = "evm-decimals"
 	evmCheckReceiversFlag              = "evm-check-receivers"
+	evmRelayerFeeTokenGasFlag          = "evm-relayer-fee-token-gas" //nolint:gosec
 
 	evmChainNodeURLFlagDesc                = "evm chain node URL"
 	evmChainIDFlagDesc                     = "numeric EVM chain id (eth_chainId); every batch is bound to it"
@@ -50,7 +51,8 @@ const (
 	evmPollIntervalFlagDesc                = "interval to poll for new transactions in milliseconds"
 	evmSyncBatchSizeFlagDesc               = "number of blocks per batch when syncing the evm chain"
 	evmDecimalsFlagDesc                    = "decimals of the evm chain currency and tokens (6 for Tempo). With other than 18, the fee and minimum flags must be set in the chain's units" //nolint:lll
-	evmCheckReceiversFlagDesc              = "refund requests whose receivers the chain's gateway cannot credit (blocked by a token policy, or the gateway is paused)"                     //nolint:lll
+	evmRelayerFeeTokenGasFlagDesc          = "chain charges gas in the relayer's fee token (tempo)"
+	evmCheckReceiversFlagDesc              = "refund requests whose receivers the chain's gateway cannot credit (blocked by a token policy, or the gateway is paused)" //nolint:lll
 
 	defaultEvmBlockConfirmationCount    = 1
 	defaultEvmSyncBatchSize             = 20
@@ -86,6 +88,7 @@ type evmChainGenerateConfigsParams struct {
 	evmPollIntervalMiliseconds     uint64
 	evmDecimals                    uint8
 	evmCheckReceivers              bool
+	evmRelayerFeeTokenGas          bool
 
 	evmRelayerGasFeeMultiplier uint64
 	emptyBlocksThreshold       uint
@@ -261,6 +264,13 @@ func (p *evmChainGenerateConfigsParams) setFlags(cmd *cobra.Command) {
 		evmCheckReceiversFlagDesc,
 	)
 
+	cmd.Flags().BoolVar(
+		&p.evmRelayerFeeTokenGas,
+		evmRelayerFeeTokenGasFlag,
+		false,
+		evmRelayerFeeTokenGasFlagDesc,
+	)
+
 	cmd.Flags().UintVar(
 		&p.emptyBlocksThreshold,
 		emptyBlocksThresholdFlag,
@@ -397,6 +407,7 @@ func (p *evmChainGenerateConfigsParams) Execute(outputter common.OutputFormatter
 		ConfigPath:       cleanPath(p.relayerConfigPath),
 		DynamicTx:        true,
 		GasFeeMultiplier: p.evmRelayerGasFeeMultiplier,
+		FeeTokenGas:      p.evmRelayerFeeTokenGas,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal chain specific config to json: %w", err)

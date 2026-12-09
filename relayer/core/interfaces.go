@@ -27,6 +27,13 @@ type BalanceReporter interface {
 	GetRelayerBalance(ctx context.Context) (*big.Int, error)
 }
 
+// GatewayWalletReporter is optionally implemented by ChainOperations whose chain lets a token issuer
+// stop the Gateway's wallet from sending the currency token.
+type GatewayWalletReporter interface {
+	ReportsGatewayWallet() bool
+	IsGatewayWalletAuthorized(ctx context.Context) (bool, error)
+}
+
 type BatchIDDB interface {
 	AddLastSubmittedBatchID(chainID string, batchID *big.Int) error
 	GetLastSubmittedBatchID(chainID string) (*big.Int, error)

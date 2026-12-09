@@ -2,10 +2,13 @@ package relayer
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -14,6 +17,9 @@ import (
 	"github.com/Ethernal-Tech/bn256"
 	"github.com/Ethernal-Tech/cardano-infrastructure/secrets"
 	secretsHelper "github.com/Ethernal-Tech/cardano-infrastructure/secrets/helper"
+	ethcommon "github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/require"
 )
@@ -52,6 +58,34 @@ func TestEVMChainOperations(t *testing.T) {
 
 		require.Equal(t, chainID, ops.chainID)
 		require.Equal(t, nodeURL, ops.config.NodeURL)
+		require.False(t, ops.ReportsGatewayWallet())
+	})
+
+	t.Run("fee token chain reports the fee token balance in wei", func(t *testing.T) {
+		wallet, err := eth.CreateAndSaveRelayerEVMPrivateKey(secretsMngr, chainID, true)
+		require.NoError(t, err)
+
+		token := ethcommon.HexToAddress("0x20c0000000000000000000006a37da5c996874be")
+		nodeURL := newFeeTokenNode(t, map[string][]byte{
+			"userTokens": ethcommon.LeftPadBytes(token.Bytes(), 32),
+			"balanceOf":  ethcommon.LeftPadBytes(big.NewInt(2_500_000).Bytes(), 32),
+			"decimals":   ethcommon.LeftPadBytes([]byte{6}, 32),
+		})
+
+		configRaw := json.RawMessage([]byte(fmt.Sprintf(`{
+			"dataDir": "%s",
+			"nodeUrl": "%s",
+			"feeTokenGas": true
+		}`, secretsDir, nodeURL)))
+
+		ops, err := NewEVMChainOperations(configRaw, chainID, "0x0ff", hclog.NewNullLogger())
+		require.NoError(t, err)
+		require.Equal(t, wallet.GetAddress(), ops.walletAddr)
+		require.True(t, ops.ReportsGatewayWallet())
+
+		balance, err := ops.GetRelayerBalance(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, "2500000000000000000", balance.String()) // 2.5 tokens
 	})
 
 	t.Run("SendTx", func(t *testing.T) {
@@ -102,4 +136,53 @@ func TestEVMChainOperations(t *testing.T) {
 
 		scMock.AssertExpectations(t)
 	})
+}
+
+// newFeeTokenNode answers eth_chainId and the eth_calls named in results by their selector.
+func newFeeTokenNode(t *testing.T, results map[string][]byte) string {
+	t.Helper()
+
+	selectors := map[string]string{
+		"userTokens": "userTokens(address)",
+		"balanceOf":  "balanceOf(address)",
+		"decimals":   "decimals()",
+	}
+	bySelector := map[string][]byte{}
+
+	for name, output := range results {
+		bySelector[hex.EncodeToString(crypto.Keccak256([]byte(selectors[name]))[:4])] = output
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage   `json:"id"`
+			Method string            `json:"method"`
+			Params []json.RawMessage `json:"params"`
+		}
+
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+
+		resp := map[string]any{"jsonrpc": "2.0", "id": req.ID}
+
+		switch req.Method {
+		case "eth_chainId":
+			resp["result"] = "0xa5bf"
+		case "eth_call":
+			var msg struct {
+				Input hexutil.Bytes `json:"input"`
+			}
+
+			require.NoError(t, json.Unmarshal(req.Params[0], &msg))
+
+			resp["result"] = hexutil.Bytes(bySelector[hex.EncodeToString(msg.Input[:4])])
+		default:
+			resp["error"] = map[string]any{"code": -32000, "message": "unsupported"}
+		}
+
+		require.NoError(t, json.NewEncoder(w).Encode(resp))
+	}))
+
+	t.Cleanup(server.Close)
+
+	return server.URL
 }

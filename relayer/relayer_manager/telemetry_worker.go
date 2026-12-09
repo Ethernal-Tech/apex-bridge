@@ -12,12 +12,15 @@ import (
 )
 
 // TelemetryWorker periodically reports the balance of the accounts the relayer
-// submits batches with, for every chain whose operations can report it
+// submits batches with, for every chain whose operations can report it, and whether
+// the Gateway's wallet can still send the currency token where an issuer can stop it
 type TelemetryWorker struct {
-	reporters      map[string]core.BalanceReporter
-	waitTime       time.Duration
-	latestBalances map[string]*big.Int
-	logger         hclog.Logger
+	reporters        map[string]core.BalanceReporter
+	walletReporters  map[string]core.GatewayWalletReporter
+	waitTime         time.Duration
+	latestBalances   map[string]*big.Int
+	latestAuthorized map[string]bool
+	logger           hclog.Logger
 }
 
 func NewTelemetryWorker(
@@ -26,8 +29,13 @@ func NewTelemetryWorker(
 	logger hclog.Logger,
 ) *TelemetryWorker {
 	reporters := make(map[string]core.BalanceReporter, len(operations))
+	walletReporters := make(map[string]core.GatewayWalletReporter)
 
 	for chainID, ops := range operations {
+		if walletReporter, ok := ops.(core.GatewayWalletReporter); ok && walletReporter.ReportsGatewayWallet() {
+			walletReporters[chainID] = walletReporter
+		}
+
 		reporter, ok := ops.(core.BalanceReporter)
 		if !ok {
 			logger.Debug("Chain can not report the relayer balance", "chain", chainID)
@@ -41,10 +49,12 @@ func NewTelemetryWorker(
 	}
 
 	return &TelemetryWorker{
-		reporters:      reporters,
-		waitTime:       waitTime,
-		latestBalances: map[string]*big.Int{},
-		logger:         logger,
+		reporters:        reporters,
+		walletReporters:  walletReporters,
+		waitTime:         waitTime,
+		latestBalances:   map[string]*big.Int{},
+		latestAuthorized: map[string]bool{},
+		logger:           logger,
 	}
 }
 
@@ -72,6 +82,26 @@ func (tw *TelemetryWorker) execute(ctx context.Context) {
 			tw.latestBalances[chainID] = balance
 
 			telemetry.UpdateRelayerBalance(chainID, common.WeiToDfm(balance).Uint64())
+		}
+	}
+
+	for chainID, reporter := range tw.walletReporters {
+		authorized, err := reporter.IsGatewayWalletAuthorized(ctx)
+		if err != nil {
+			tw.logger.Warn("failed to check the gateway wallet", "chain", chainID, "err", err)
+
+			continue
+		}
+
+		if cache, exists := tw.latestAuthorized[chainID]; !exists || cache != authorized {
+			tw.latestAuthorized[chainID] = authorized
+
+			telemetry.UpdateRelayerGatewayWalletAuthorized(chainID, authorized)
+
+			if !authorized {
+				tw.logger.Error("Gateway wallet can not send the currency token, deposits paying it out will fail",
+					"chain", chainID)
+			}
 		}
 	}
 }

@@ -234,6 +234,9 @@ type RelayerEVMChainConfig struct {
 	GasFeeCap        uint64 `json:"gasFeeCap"`
 	GasTipCap        uint64 `json:"gasTipCap"`
 	GasFeeMultiplier uint64 `json:"gasFeeMultiplier"`
+	// FeeTokenGas marks a chain that has no native token and charges gas in the TIP-20 token
+	// chosen by the account's fee token preference (Tempo)
+	FeeTokenGas bool `json:"feeTokenGas"`
 }
 
 func NewRelayerEVMChainConfig(rawMessage json.RawMessage) (*RelayerEVMChainConfig, error) {

@@ -24,6 +24,7 @@ var (
 	stakeDeregistrationParamsData        = &stakeDeregParams{}
 	deployCardanoScriptParamsData        = &deployCardanoScriptParams{}
 	registerGatewayTokenParamsData       = &registerGatewayTokenParams{}
+	setRelayerFeeTokenParamsData         = &setRelayerFeeTokenParams{}
 	getTreasuryAddressParamsData         = &getTreasuryAddressParams{}
 	setTreasuryAddressParamsData         = &setTreasuryAddressParams{}
 )
@@ -158,6 +159,15 @@ func GetBridgeAdminCommand() *cobra.Command {
 		Run: common.GetCliRunCommand(registerGatewayTokenParamsData),
 	}
 
+	setRelayerFeeTokenCmd := &cobra.Command{
+		Use:   "set-relayer-fee-token",
+		Short: "set the token the relayer pays gas with on a chain without a native token (tempo)",
+		PreRunE: func(_ *cobra.Command, _ []string) error {
+			return setRelayerFeeTokenParamsData.ValidateFlags()
+		},
+		Run: common.GetCliRunCommand(setRelayerFeeTokenParamsData),
+	}
+
 	treasuryAddressCmd := NewTreasuryAddressCommand()
 
 	getChainTokenQuantityParamsData.RegisterFlags(getChainTokenQuantityCmd)
@@ -176,6 +186,7 @@ func GetBridgeAdminCommand() *cobra.Command {
 	stakeDeregistrationParamsData.RegisterFlags(deregisterStakeCmd)
 	deployCardanoScriptParamsData.RegisterFlags(deployCardanoScriptCmd)
 	registerGatewayTokenParamsData.RegisterFlags(registerGatewayTokenCmd)
+	setRelayerFeeTokenParamsData.RegisterFlags(setRelayerFeeTokenCmd)
 
 	bridgingAddressesBalancesCmd.AddCommand(bridgingAddressesBalancesSkylineCmd)
 
@@ -200,6 +211,7 @@ func GetBridgeAdminCommand() *cobra.Command {
 		deregisterStakeCmd,
 		deployCardanoScriptCmd,
 		registerGatewayTokenCmd,
+		setRelayerFeeTokenCmd,
 		treasuryAddressCmd,
 	)
 
