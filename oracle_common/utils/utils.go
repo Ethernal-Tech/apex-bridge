@@ -192,12 +192,12 @@ func GetDestChainInfo(
 
 		return &DestChainInfo{
 			FeeAddress:                 common.EthZeroAddr,
-			FeeAddrBridgingWei:         ethDestConfig.FeeAddrBridgingAmount,
+			FeeAddrBridgingWei:         ethDestConfig.ToInternal(ethDestConfig.FeeAddrBridgingAmount),
 			CurrencyTokenID:            currencyDestID,
-			MinColCoinsAllowedToBridge: ethDestConfig.MinColCoinsAllowedToBridge,
+			MinColCoinsAllowedToBridge: ethDestConfig.ToInternal(ethDestConfig.MinColCoinsAllowedToBridge),
 		}, nil
 	default:
-		return nil, fmt.Errorf("destination chain not registered ovde: %s", destChainID)
+		return nil, fmt.Errorf("destination chain not registered: %s", destChainID)
 	}
 }
 

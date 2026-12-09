@@ -38,6 +38,10 @@ type CardanoChainConfigUtxo struct {
 	Slot uint64 `json:"slot"`
 } // @name CardanoChainConfigUtxo
 
+// EthChainConfig is the oracle config of an EVM chain. Decimals are the decimals of the chain's
+// currency and tokens (0 means 18). MinFeeForBridging, MinOperationFee, MinColCoinsAllowedToBridge
+// and FeeAddrBridgingAmount are in the chain's own units; convert them with ToInternal before
+// comparing them with internal 18-decimal amounts.
 type EthChainConfig struct {
 	ChainID                               string                       `json:"-"`
 	BridgingAddresses                     EthBridgingAddresses         `json:"-"`
@@ -53,6 +57,7 @@ type EthChainConfig struct {
 	NoBatchPeriodPercent                  float64                      `json:"noBatchPeriodPercent"`
 	DynamicTx                             bool                         `json:"dynamicTx"`
 	TestMode                              uint8                        `json:"testMode"`
+	Decimals                              uint8                        `json:"decimals,omitempty"`
 	MinFeeForBridging                     *big.Int                     `json:"minFeeForBridging"`
 	MinOperationFee                       *big.Int                     `json:"minOperationFee"`
 	MinColCoinsAllowedToBridge            *big.Int                     `json:"minColCoinsAllowedToBridge"`
@@ -205,6 +210,20 @@ func (config CardanoChainConfig) CreateTxProvider() (cardanowallet.ITxProvider, 
 	}
 
 	return nil, errors.New("neither a blockfrost nor a ogmios nor a socket path is specified")
+}
+
+// GetDecimals returns the decimals of the chain's amounts (18 when not configured).
+func (config EthChainConfig) GetDecimals() uint8 {
+	if config.Decimals == 0 {
+		return common.WeiDecimals
+	}
+
+	return config.Decimals
+}
+
+// ToInternal converts an amount in the chain's own units to internal 18-decimal units.
+func (config EthChainConfig) ToInternal(amount *big.Int) *big.Int {
+	return common.ChainAmountToInternal(amount, config.GetDecimals())
 }
 
 func (config EthChainConfig) GetCurrencyID() (uint16, error) {

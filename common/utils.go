@@ -214,6 +214,27 @@ func WeiToDfmCeil(wei *big.Int) *big.Int {
 	return dfm
 }
 
+// ChainAmountToInternal converts an amount in a chain's own units (decimals) to the bridge's
+// internal 18-decimal units. The conversion is always exact. decimals must be at most 18.
+// A nil amount (an optional config value that is not set) stays nil.
+func ChainAmountToInternal(amount *big.Int, decimals uint8) *big.Int {
+	if amount == nil {
+		return nil
+	}
+
+	return new(big.Int).Mul(amount, internalUnitsFactor(decimals))
+}
+
+// InternalToChainAmount converts an amount in the bridge's internal 18-decimal units to a chain's
+// own units (decimals), rounding down like WeiToDfm. decimals must be at most 18.
+func InternalToChainAmount(amount *big.Int, decimals uint8) *big.Int {
+	return new(big.Int).Quo(amount, internalUnitsFactor(decimals))
+}
+
+func internalUnitsFactor(decimals uint8) *big.Int {
+	return new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(WeiDecimals)-int64(decimals)), nil)
+}
+
 func LamportToWei(lamport *big.Int) *big.Int {
 	wei := new(big.Int).Set(lamport)
 	base := big.NewInt(10)

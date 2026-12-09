@@ -552,3 +552,85 @@ func TestNewEVMChainOperations_RequiresEVMChainID(t *testing.T) {
 	_, err := newTestEVMOps(t, testGatewayAddr, 0)
 	require.ErrorContains(t, err, "evmChainId")
 }
+
+// Confirmed transactions hold internal 18-decimal amounts; a batch for a chain with fewer decimals
+// must carry them in the chain's own units, and the refund fee from the config is in those units too.
+func TestEthChain_newEVMSmartContractTransactionDecimals(t *testing.T) {
+	const decimals = 6
+
+	currencyID := uint16(1)
+	tokenID := uint16(3)
+
+	batcherConfig := cardanotx.BatcherEVMChainConfig{
+		Decimals: decimals,
+		Tokens: map[uint16]common.Token{
+			currencyID: {ChainSpecific: "lovelace"},
+			tokenID:    {ChainSpecific: "dd"},
+		},
+	}
+
+	// 2 units refund fee in the chain's units
+	minFeeForBridging := common.ChainAmountToInternal(big.NewInt(2), decimals)
+
+	t.Run("amounts converted to chain units", func(t *testing.T) {
+		confirmedTxs := []eth.ConfirmedTransaction{
+			{
+				Receivers: []eth.BridgeReceiver{
+					{
+						Amount:             common.DfmToWei(big.NewInt(1_000_000)),
+						AmountWrapped:      common.DfmToWei(big.NewInt(30)),
+						DestinationAddress: "0xff",
+						TokenId:            tokenID,
+					},
+					{
+						Amount:             common.DfmToWei(big.NewInt(5)),
+						AmountWrapped:      big.NewInt(0),
+						DestinationAddress: common.EthZeroAddr,
+					},
+				},
+			},
+			{
+				TransactionType: uint8(common.RefundConfirmedTxType),
+				Receivers: []eth.BridgeReceiver{
+					{
+						Amount:             common.DfmToWei(big.NewInt(10)),
+						AmountWrapped:      big.NewInt(0),
+						DestinationAddress: "0xfa",
+					},
+				},
+			},
+		}
+
+		result, err := newEVMSmartContractTransaction(&batcherConfig, 1, 100, confirmedTxs, minFeeForBridging)
+		require.NoError(t, err)
+
+		// fee: 5 to the fee address + 2 refund fee
+		require.Equal(t, big.NewInt(7), result.FeeAmount)
+		require.Equal(t, []eth.EVMSmartContractTransactionReceiver{
+			{Address: common.HexToAddress("0xfa"), Amount: big.NewInt(8), TokenID: currencyID},
+			{Address: common.HexToAddress("0xff"), Amount: big.NewInt(1_000_000), TokenID: currencyID},
+			{Address: common.HexToAddress("0xff"), Amount: big.NewInt(30), TokenID: tokenID},
+		}, result.Receivers)
+	})
+
+	t.Run("amounts with more decimals are rounded down", func(t *testing.T) {
+		confirmedTxs := []eth.ConfirmedTransaction{
+			{
+				Receivers: []eth.BridgeReceiver{
+					{
+						// 1.0000019 units
+						Amount:             big.NewInt(1_000_001_900_000_000_000),
+						AmountWrapped:      big.NewInt(0),
+						DestinationAddress: "0xff",
+					},
+				},
+			},
+		}
+
+		result, err := newEVMSmartContractTransaction(&batcherConfig, 1, 100, confirmedTxs, minFeeForBridging)
+		require.NoError(t, err)
+		require.Equal(t, []eth.EVMSmartContractTransactionReceiver{
+			{Address: common.HexToAddress("0xff"), Amount: big.NewInt(1_000_001), TokenID: currencyID},
+		}, result.Receivers)
+	})
+}

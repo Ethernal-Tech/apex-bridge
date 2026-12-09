@@ -171,7 +171,8 @@ type BatcherEVMChainConfig struct {
 	BlockRoundingThreshold uint64                       `json:"blockRoundingThreshold"`
 	NoBatchPeriodPercent   float64                      `json:"noBatchPeriodPercent"`
 	TestMode               uint8                        `json:"testMode,omitempty"` // only test mode (`-tags testenv`)
-	MinFeeForBridging      *big.Int                     `json:"minFeeForBridging"`
+	Decimals               uint8                        `json:"decimals,omitempty"` // 0 means 18
+	MinFeeForBridging      *big.Int                     `json:"minFeeForBridging"`  // in the chain's own units
 	DestinationChains      map[string]common.TokenPairs `json:"destChains"`
 	Tokens                 map[uint16]common.Token      `json:"tokens"`
 }
@@ -202,6 +203,15 @@ func (config BatcherEVMChainConfig) GetCurrencyID() (uint16, error) {
 	}
 
 	return 0, fmt.Errorf("currency id not found")
+}
+
+// GetDecimals returns the decimals of the chain's amounts (18 when not configured).
+func (config BatcherEVMChainConfig) GetDecimals() uint8 {
+	if config.Decimals == 0 {
+		return common.WeiDecimals
+	}
+
+	return config.Decimals
 }
 
 func (config BatcherEVMChainConfig) GetWrappedTokenID() (uint16, error) {

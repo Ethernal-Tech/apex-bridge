@@ -153,7 +153,8 @@ func (r *EthTxsReceiverImpl) logToTx(originChainID string, log *ethgo.Log) (*cor
 
 	logEventType := log.Topics[0]
 
-	metadata, innerActionTxHash, txValue, err := r.processLog(log, parsedLog, logEventType)
+	metadata, innerActionTxHash, txValue, err := r.processLog(
+		r.appConfig.EthChains[originChainID], log, parsedLog, logEventType)
 	if err != nil {
 		return nil, fmt.Errorf("failed to process log. err: %w", err)
 	}
@@ -175,7 +176,11 @@ func (r *EthTxsReceiverImpl) logToTx(originChainID string, log *ethgo.Log) (*cor
 	}, nil
 }
 
-func (r *EthTxsReceiverImpl) processLog(log *ethgo.Log, parsedLog types.Log, logEventType ethgo.Hash) (
+// processLog decodes a Gateway event. Amounts in the event are in the chain's own units and are
+// converted to internal 18-decimal units here.
+func (r *EthTxsReceiverImpl) processLog(
+	chainConfig *oCore.EthChainConfig, log *ethgo.Log, parsedLog types.Log, logEventType ethgo.Hash,
+) (
 	[]byte, ethgo.Hash, *big.Int, error,
 ) {
 	var (
@@ -245,7 +250,7 @@ func (r *EthTxsReceiverImpl) processLog(log *ethgo.Log, parsedLog types.Log, log
 		txs := make([]core.BridgingRequestEthMetadataTransaction, len(withdraw.Receivers))
 		for idx, tx := range withdraw.Receivers {
 			txs[idx] = core.BridgingRequestEthMetadataTransaction{
-				Amount:  tx.Amount,
+				Amount:  chainConfig.ToInternal(tx.Amount),
 				Address: tx.Receiver,
 				TokenID: tx.TokenId,
 			}
@@ -256,8 +261,8 @@ func (r *EthTxsReceiverImpl) processLog(log *ethgo.Log, parsedLog types.Log, log
 			DestinationChainID: r.appConfig.ChainIDConverter.ToChainIDStr(withdraw.DestinationChainId),
 			SenderAddr:         withdraw.Sender.String(),
 			Transactions:       txs,
-			BridgingFee:        withdraw.Fee,
-			OperationFee:       withdraw.OperationFee,
+			BridgingFee:        chainConfig.ToInternal(withdraw.Fee),
+			OperationFee:       chainConfig.ToInternal(withdraw.OperationFee),
 		}
 
 		metadata, err = core.MarshalEthMetadata(bridgingRequestMetadata)
@@ -267,7 +272,7 @@ func (r *EthTxsReceiverImpl) processLog(log *ethgo.Log, parsedLog types.Log, log
 			return nil, ethgo.Hash{}, nil, err
 		}
 
-		txValue = withdraw.Value
+		txValue = chainConfig.ToInternal(withdraw.Value)
 	case fundedEventSig:
 		funded, err := gatewayContract.GatewayFilterer.ParseFundsDeposited(parsedLog)
 		if err != nil {
@@ -276,7 +281,7 @@ func (r *EthTxsReceiverImpl) processLog(log *ethgo.Log, parsedLog types.Log, log
 			return nil, ethgo.Hash{}, nil, err
 		}
 
-		txValue = funded.Value
+		txValue = chainConfig.ToInternal(funded.Value)
 
 	default:
 		r.logger.Error("unknown event type in log", "log", log)

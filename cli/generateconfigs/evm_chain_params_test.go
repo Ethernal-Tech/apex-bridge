@@ -124,3 +124,74 @@ func TestEvmChainParams_NoBatchPeriodPercent(t *testing.T) {
 		})
 	}
 }
+
+func TestEvmChainParams_Decimals(t *testing.T) {
+	t.Parallel()
+
+	t.Run("default is written as 18", func(t *testing.T) {
+		t.Parallel()
+
+		p := newEvmExecuteParams(t)
+
+		require.NoError(t, p.validateFlags())
+
+		_, err := p.Execute(nil)
+		require.NoError(t, err)
+		require.Equal(t, float64(18), readEvmChainConfig(t, p)["decimals"])
+	})
+
+	t.Run("six decimals with amounts in chain units", func(t *testing.T) {
+		t.Parallel()
+
+		p := newEvmExecuteParams(t,
+			"--"+evmDecimalsFlag, "6",
+			"--"+evmChainMinFeeForBridgingFlag, "1000000",
+			"--"+evmChainFeeAddrBridgingFlag, "1000000",
+		)
+
+		require.NoError(t, p.validateFlags())
+
+		_, err := p.Execute(nil)
+		require.NoError(t, err)
+
+		config := readEvmChainConfig(t, p)
+		require.Equal(t, float64(6), config["decimals"])
+		require.Equal(t, float64(1000000), config["minFeeForBridging"])
+		require.Equal(t, float64(1000000), config["feeAddressBridgingAmount"])
+	})
+
+	for _, value := range []string{"0", "19"} {
+		t.Run("out of range "+value, func(t *testing.T) {
+			t.Parallel()
+
+			p := newEvmExecuteParams(t, "--"+evmDecimalsFlag, value)
+
+			require.ErrorContains(t, p.validateFlags(), evmDecimalsFlag)
+		})
+	}
+
+	for _, flag := range []string{evmChainMinFeeForBridgingFlag, evmChainFeeAddrBridgingFlag} {
+		t.Run("six decimals with default "+flag, func(t *testing.T) {
+			t.Parallel()
+
+			args := []string{
+				"--" + evmDecimalsFlag, "6",
+				"--" + evmChainMinFeeForBridgingFlag, "1000000",
+				"--" + evmChainFeeAddrBridgingFlag, "1000000",
+			}
+
+			// drop the flag so it keeps its 18-decimal default
+			for i := 0; i < len(args); i += 2 {
+				if args[i] == "--"+flag {
+					args = append(args[:i], args[i+2:]...)
+
+					break
+				}
+			}
+
+			p := newEvmExecuteParams(t, args...)
+
+			require.ErrorContains(t, p.validateFlags(), "must be set in the chain's units")
+		})
+	}
+}

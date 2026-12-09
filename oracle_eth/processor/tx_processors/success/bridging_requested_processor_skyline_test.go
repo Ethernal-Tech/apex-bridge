@@ -1640,6 +1640,138 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 		require.Equal(t, feeAddrBridgingAmountEvm, claims.BridgingRequestClaims[0].Receivers[1].Amount)
 	})
 
+	// six decimal chains keep their config values in chain units, which are the same scale as dfm
+	setSixDecimals := func(config *oCore.EthChainConfig) {
+		config.Decimals = 6
+		config.MinFeeForBridging = big.NewInt(minFeeForBridging)
+		config.MinOperationFee = big.NewInt(minOperationFee)
+		config.FeeAddrBridgingAmount = big.NewInt(1000006)
+		config.MinColCoinsAllowedToBridge = big.NewInt(minColCoinsAllowedToBridge)
+	}
+
+	newEvmDestTx := func(receiverAmount *big.Int) *core.EthTx {
+		receivers := []core.BridgingRequestEthMetadataTransaction{
+			{
+				Address: evmZeroAddr,
+				Amount:  common.DfmToWei(big.NewInt(minFeeForBridging)),
+				TokenID: nexusCurrencyID,
+			},
+			{
+				Address: validEvmAddress,
+				Amount:  receiverAmount,
+				TokenID: nexusCurrencyID,
+			},
+		}
+
+		metadata, err := core.MarshalEthMetadata(core.BridgingRequestEthMetadata{
+			BridgingTxType:     common.BridgingTxTypeBridgingRequest,
+			DestinationChainID: common.ChainIDStrPolygon,
+			SenderAddr:         "addr1",
+			Transactions:       receivers,
+			BridgingFee:        common.DfmToWei(big.NewInt(100)),
+			OperationFee:       common.DfmToWei(big.NewInt(minOperationFee)),
+		})
+		require.NoError(t, err)
+
+		value := new(big.Int).Add(receiverAmount, common.DfmToWei(big.NewInt(minFeeForBridging+100)))
+
+		return &core.EthTx{
+			Hash:          [32]byte(common.NewHashFromHexString("0x2244FF")),
+			Metadata:      metadata,
+			OriginChainID: common.ChainIDStrNexus,
+			Value:         value,
+		}
+	}
+
+	t.Run("ValidateAndAddClaim valid - six decimal evm destination", func(t *testing.T) {
+		ethTx := newEvmDestTx(common.DfmToWei(big.NewInt(utxoMinValue)))
+
+		appConfig := getAppConfig(false)
+		setSixDecimals(appConfig.EthChains[common.ChainIDStrPolygon])
+
+		refundRequestProcessorMock := &core.EthTxSuccessRefundProcessorMock{}
+		refundRequestProcessorMock.On(
+			"HandleBridgingProcessorPreValidate", ethTx, appConfig).Return(nil)
+
+		proc := NewEthBridgingRequestedProcessorSkyline(refundRequestProcessorMock, hclog.NewNullLogger(), getChainInfos())
+
+		claims := &oCore.BridgeClaims{}
+		err := proc.ValidateAndAddClaim(claims, ethTx, appConfig)
+		require.NoError(t, err)
+		require.Len(t, claims.BridgingRequestClaims, 1)
+		require.Len(t, claims.BridgingRequestClaims[0].Receivers, 2)
+		require.Equal(t, common.DfmToWei(big.NewInt(utxoMinValue)),
+			claims.BridgingRequestClaims[0].Receivers[0].AmountWrapped)
+		require.Equal(t, common.DfmToWei(big.NewInt(1000006)), claims.BridgingRequestClaims[0].Receivers[1].Amount)
+	})
+
+	// the batcher rounds the amount down, as it does for cardano destinations
+	t.Run("ValidateAndAddClaim valid - six decimal evm destination amount with more decimals", func(t *testing.T) {
+		receiverAmount := new(big.Int).Add(common.DfmToWei(big.NewInt(utxoMinValue)), big.NewInt(1))
+		ethTx := newEvmDestTx(receiverAmount)
+
+		appConfig := getAppConfig(false)
+		setSixDecimals(appConfig.EthChains[common.ChainIDStrPolygon])
+
+		refundRequestProcessorMock := &core.EthTxSuccessRefundProcessorMock{}
+		refundRequestProcessorMock.On(
+			"HandleBridgingProcessorPreValidate", ethTx, appConfig).Return(nil)
+
+		proc := NewEthBridgingRequestedProcessorSkyline(refundRequestProcessorMock, hclog.NewNullLogger(), getChainInfos())
+
+		claims := &oCore.BridgeClaims{}
+		err := proc.ValidateAndAddClaim(claims, ethTx, appConfig)
+		require.NoError(t, err)
+		require.Len(t, claims.BridgingRequestClaims, 1)
+		require.Equal(t, receiverAmount, claims.BridgingRequestClaims[0].Receivers[0].AmountWrapped)
+	})
+
+	t.Run("ValidateAndAddClaim valid - six decimal evm source", func(t *testing.T) {
+		ethTx := newEvmDestTx(common.DfmToWei(big.NewInt(utxoMinValue)))
+
+		appConfig := getAppConfig(false)
+		setSixDecimals(appConfig.EthChains[common.ChainIDStrNexus])
+
+		refundRequestProcessorMock := &core.EthTxSuccessRefundProcessorMock{}
+		refundRequestProcessorMock.On(
+			"HandleBridgingProcessorPreValidate", ethTx, appConfig).Return(nil)
+
+		proc := NewEthBridgingRequestedProcessorSkyline(refundRequestProcessorMock, hclog.NewNullLogger(), getChainInfos())
+
+		claims := &oCore.BridgeClaims{}
+		err := proc.ValidateAndAddClaim(claims, ethTx, appConfig)
+		require.NoError(t, err)
+		require.Len(t, claims.BridgingRequestClaims, 1)
+	})
+
+	t.Run("ValidateAndAddClaim six decimal evm source fee below minimum", func(t *testing.T) {
+		ethTx := newEvmDestTx(common.DfmToWei(big.NewInt(utxoMinValue)))
+
+		metadata, err := core.UnmarshalEthMetadata[core.BridgingRequestEthMetadata](ethTx.Metadata)
+		require.NoError(t, err)
+
+		// total fee one wei below the minimum, which is set in chain units
+		metadata.Transactions[0].Amount = new(big.Int).Sub(metadata.Transactions[0].Amount, big.NewInt(1))
+		ethTx.Value = new(big.Int).Sub(ethTx.Value, new(big.Int).Add(metadata.BridgingFee, big.NewInt(1)))
+		metadata.BridgingFee = big.NewInt(0)
+		ethTx.Metadata, err = core.MarshalEthMetadata(*metadata)
+		require.NoError(t, err)
+
+		appConfig := getAppConfig(false)
+		setSixDecimals(appConfig.EthChains[common.ChainIDStrNexus])
+
+		refundRequestProcessorMock := &core.EthTxSuccessRefundProcessorMock{}
+		refundRequestProcessorMock.On(
+			"HandleBridgingProcessorPreValidate", ethTx, appConfig).Return(nil)
+
+		proc := NewEthBridgingRequestedProcessorSkyline(refundRequestProcessorMock, hclog.NewNullLogger(), getChainInfos())
+
+		claims := &oCore.BridgeClaims{}
+		err = proc.ValidateAndAddClaim(claims, ethTx, appConfig)
+		require.ErrorContains(t, err, "less than minimum")
+		require.Zero(t, claims.Count())
+	})
+
 	t.Run("ValidateAndAddClaim valid - evm receiver and usdt", func(t *testing.T) {
 		const destinationChainID = common.ChainIDStrPolygon
 

@@ -244,7 +244,8 @@ func (p *BridgingRequestedProcessorSkylineImpl) validate(
 			SolanaDestConfig:  destChain.Solana,
 			DestFeeAddress:    destChainInfo.FeeAddress,
 			BridgingSettings:  &appConfig.BridgingSettings,
-			MinColCoinsAllowedToBridge: oUtils.MaxBigInt(srcChain.Eth.MinColCoinsAllowedToBridge,
+			MinColCoinsAllowedToBridge: oUtils.MaxBigInt(
+				srcChain.Eth.ToInternal(srcChain.Eth.MinColCoinsAllowedToBridge),
 				destChainInfo.MinColCoinsAllowedToBridge),
 
 			AmountsSums:    make(map[uint16]*big.Int),
@@ -273,7 +274,7 @@ func (p *BridgingRequestedProcessorSkylineImpl) validateOperationAndReceiverLimi
 	ethSrcConfig *oCore.EthChainConfig,
 	appConfig *oCore.AppConfig,
 ) error {
-	if metadata.OperationFee.Cmp(ethSrcConfig.MinOperationFee) < 0 {
+	if metadata.OperationFee.Cmp(ethSrcConfig.ToInternal(ethSrcConfig.MinOperationFee)) < 0 {
 		return fmt.Errorf("operation fee in metadata is less than minimum: %v", metadata)
 	}
 
@@ -434,7 +435,8 @@ func (p *BridgingRequestedProcessorSkylineImpl) validateTokenAmounts(
 	metadata.BridgingFee.Add(metadata.BridgingFee, receiverCtx.feeSum)
 	nativeCurrencySum.Add(nativeCurrencySum, metadata.BridgingFee)
 
-	if metadata.BridgingFee.Cmp(receiverCtx.ethSrcConfig.MinFeeForBridging) < 0 {
+	ethSrcConfig := receiverCtx.ethSrcConfig
+	if metadata.BridgingFee.Cmp(ethSrcConfig.ToInternal(ethSrcConfig.MinFeeForBridging)) < 0 {
 		return fmt.Errorf("bridging fee in metadata is less than minimum: %v", metadata)
 	}
 

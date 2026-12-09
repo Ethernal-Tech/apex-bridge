@@ -559,6 +559,54 @@ func TestBridgingRequestedProcessor(t *testing.T) {
 			appConfig.ChainIDConverter.ToChainIDStr(claims.BridgingRequestClaims[0].DestinationChainId))
 	})
 
+	t.Run("ValidateAndAddClaim six decimal ETH destination", func(t *testing.T) {
+		validateToSixDecimals := func(lamports uint64) (*oCore.BridgeClaims, error) {
+			amount := common.LamportToWei(new(big.Int).SetUint64(lamports))
+
+			metadata, err := core.MarshalSolMetadata(core.BridgingRequestSolMetadata{
+				BridgingTxType:     common.BridgingTxTypeBridgingRequest,
+				DestinationChainID: common.ChainIDStrNexus,
+				SenderAddr:         "addr1",
+				Transactions: []core.BridgingRequestSolMetadataTransaction{
+					{Address: validEthTestAddr, Amount: amount, TokenID: solanaCurrencyID},
+				},
+				OperationFee: minOperationFee,
+				BridgingFee:  minFeeForBridging,
+			})
+			require.NoError(t, err)
+
+			appConfig := getAppConfig()
+			nexusConfig := appConfig.EthChains[common.ChainIDStrNexus]
+			nexusConfig.Decimals = 6
+			// the same values as above, in six decimal units
+			nexusConfig.MinColCoinsAllowedToBridge = new(big.Int).SetUint64(minColCoinsToBridge / 1000)
+			nexusConfig.FeeAddrBridgingAmount = new(big.Int).SetUint64(feeAddrBridgingAmt / 1000)
+
+			var txSig solana.Signature
+
+			copy(txSig[:], []byte("test_tx_sig_eth_dest_000003"))
+
+			claims := &oCore.BridgeClaims{}
+			err = proc.ValidateAndAddClaim(claims, &core.SolanaTx{
+				Metadata:      metadata,
+				OriginChainID: common.ChainIDStrSolana,
+				TxSignature:   txSig,
+				Value:         new(big.Int).Add(amount, minFeeForBridging),
+			}, appConfig)
+
+			return claims, err
+		}
+
+		claims, err := validateToSixDecimals(utxoMinValue)
+		require.NoError(t, err)
+		require.Equal(t, 1, claims.Count())
+
+		// one lamport is 10^9 wei, less than a six decimal unit; the batcher rounds it down
+		claims, err = validateToSixDecimals(utxoMinValue + 1)
+		require.NoError(t, err)
+		require.Equal(t, 1, claims.Count())
+	})
+
 	t.Run("ValidateAndAddClaim multiple receivers valid", func(t *testing.T) {
 		amount := common.DfmToWei(new(big.Int).SetUint64(utxoMinValue))
 

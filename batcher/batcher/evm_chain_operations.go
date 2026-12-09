@@ -98,7 +98,7 @@ func (cco *EVMChainOperations) GenerateBatchTransaction(
 		batchNonceID,
 		cco.ttlFormatter(blockRounded+cco.config.TTLBlockNumberInc, batchNonceID),
 		confirmedTransactions,
-		cco.config.MinFeeForBridging)
+		common.ChainAmountToInternal(cco.config.MinFeeForBridging, cco.config.GetDecimals()))
 	if err != nil {
 		return nil, err
 	}
@@ -185,6 +185,9 @@ func (cco *EVMChainOperations) Submit(
 	return err
 }
 
+// newEVMSmartContractTransaction builds the batch from confirmed transactions, whose amounts are in
+// internal 18-decimal units, as is minFeeForBridging. The returned amounts are in the chain's own units,
+// rounded down like the Cardano batch amounts.
 func newEVMSmartContractTransaction(
 	config *cardano.BatcherEVMChainConfig,
 	batchNonceID uint64,
@@ -288,6 +291,14 @@ func newEVMSmartContractTransaction(
 	for _, v := range sourceAddrTxMap {
 		receivers = append(receivers, v...)
 	}
+
+	decimals := config.GetDecimals()
+
+	for i := range receivers {
+		receivers[i].Amount = common.InternalToChainAmount(receivers[i].Amount, decimals)
+	}
+
+	feeAmount = common.InternalToChainAmount(feeAmount, decimals)
 
 	// every batcher should have same order
 	sort.SliceStable(receivers, func(i, j int) bool {
