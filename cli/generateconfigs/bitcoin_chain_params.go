@@ -20,6 +20,8 @@ import (
 const (
 	btcNodeURLFlag               = "btc-node-url"
 	btcNodeAuthFlag              = "btc-node-auth"
+	btcNodeAuthFileFlag          = "btc-node-auth-file"
+	btcAllowNetworkChangeFlag    = "btc-allow-network-change"
 	btcNetworkFlag               = "btc-network"
 	btcConfirmationsFlag         = "btc-confirmations"
 	btcMaxFeeRateFlag            = "btc-max-fee-rate"
@@ -41,27 +43,37 @@ const (
 	chainIDsConfigFlag           = "chain-ids-config"
 
 	btcCookiePrefix = "cookie:"
+	btcEnvPrefix    = "env:"
+
+	// btcMinFeeAddrBridgingAmount is the dust limit of a P2TR output (330 sats); the fee address is
+	// P2TR, so a smaller bridging amount could never be paid out to it.
+	btcMinFeeAddrBridgingAmount = uint64(330)
 
 	btcNodeURLFlagDesc  = "(mandatory) bitcoin node JSON-RPC url (http(s)://host:port)"
-	btcNodeAuthFlagDesc = "bitcoin node auth: user:password, or cookie:<path to the node .cookie file>; " +
-		"stored in plain text in the generated config"
+	btcNodeAuthFlagDesc = "bitcoin node auth: cookie:<path to the node .cookie file> (recommended), " +
+		"env:<VARIABLE holding user:password or cookie:<path>>, or user:password. " +
+		"user:password on the command line ends up in shell history; the generated config file holds it in plain text"
+	btcNodeAuthFileFlagDesc = "path to a file holding the node auth (user:password or cookie:<path>), " +
+		"alternative to --" + btcNodeAuthFlag
+	btcAllowNetworkChangeFlagDesc = "allow --" + chainIDsConfigFlag + " to change the bitcoinNetwork of an " +
+		"existing chain entry (the network fixes every address of the chain)"
 	btcNetworkFlagDesc       = "(mandatory) bitcoin network: mainnet, testnet4, signet or regtest"
-	btcConfirmationsFlagDesc = "confirmations after which a bitcoin deposit/payout is final (mainnet needs at least 6)" //nolint:lll
+	btcConfirmationsFlagDesc = "confirmations after which a bitcoin deposit/payout is final (mainnet needs at least 6; 0 = default 6)" //nolint:lll
 	btcMaxFeeRateFlagDesc    = "(mandatory) spending cap of the batch fee rate in sat/kvB (1000 = 1 sat/vB); " +
 		"the cap after the multipliers must stay within 10000000"
 	btcMaxBoostFeeRateFlagDesc = "highest target fee rate of a CPFP boost in sat/kvB (default: value of --" +
 		btcMaxFeeRateFlag + ")"
 	btcMaxBoostFeeSatsFlagDesc         = "(mandatory) most satoshis a single CPFP boost may pay"
 	btcMinFeeForBridgingFlagDesc       = "minimal bridging fee for the bitcoin chain in satoshis"
-	btcFeeAddrBridgingAmountFlagDesc   = "fee address bridging amount for the bitcoin chain in satoshis"
-	btcBatchMultiplierFlagDesc         = "batch fee rate multiplier in percent"
-	btcCancelMultiplierFlagDesc        = "cancel fee rate multiplier in percent (not below the batch multiplier)"
-	btcBoostAfterBlocksFlagDesc        = "blocks after which the relayer boosts an unconfirmed batch with a CPFP child"
-	btcCancelAfterBlocksFlagDesc       = "blocks after which an unconfirmed batch can be cancelled"
-	btcFeeWindowFlagDesc               = "number of blocks the base fee rate (fixed percentile P75) is taken over"
+	btcFeeAddrBridgingAmountFlagDesc   = "fee address bridging amount for the bitcoin chain in satoshis, at least 330 (P2TR dust limit)" //nolint:lll
+	btcBatchMultiplierFlagDesc         = "batch fee rate multiplier in percent (0 = default 120)"
+	btcCancelMultiplierFlagDesc        = "cancel fee rate multiplier in percent, not below the batch multiplier (0 = default 175)"      //nolint:lll
+	btcBoostAfterBlocksFlagDesc        = "blocks after which the relayer boosts an unconfirmed batch with a CPFP child (0 = default 3)" //nolint:lll
+	btcCancelAfterBlocksFlagDesc       = "blocks after which an unconfirmed batch can be cancelled (0 = default 6)"
+	btcFeeWindowFlagDesc               = "number of blocks the base fee rate (fixed percentile P75) is taken over (0 = default 1)" //nolint:lll
 	btcMaxInputsPerBatchFlagDesc       = "most bridging inputs of a batch (0 = only the transaction size limit)"
 	btcMinBridgingInputsFlagDesc       = "a batch consolidates up to this many bridging UTXOs (0 = off)"
-	btcMaxFeeUtxoCountFlagDesc         = "most fee inputs a batch may spend"
+	btcMaxFeeUtxoCountFlagDesc         = "most fee inputs a batch may spend (0 = default 1)"
 	btcAnchorHeightFlagDesc            = "block height the indexer starts from (needs --" + btcAnchorHashFlag + ")"
 	btcAnchorHashFlagDesc              = "hash of the block the indexer starts from (needs --" + btcAnchorHeightFlag + ")"
 	chainIDNumFlagDesc                 = "numeric chain id for the chain ids entry (default 13 for chain id bitcoin)"
@@ -74,9 +86,10 @@ type bitcoinChainGenerateConfigsParams struct {
 	chainIDString string
 	chainIDNum    uint8
 
-	nodeURL  string
-	nodeAuth string
-	network  string
+	nodeURL      string
+	nodeAuth     string
+	nodeAuthFile string
+	network      string
 
 	confirmations         uint
 	maxFeeRate            int64
@@ -105,15 +118,48 @@ type bitcoinChainGenerateConfigsParams struct {
 	outputValidatorComponentsFileName string
 	outputRelayerFileName             string
 	chainIDsConfig                    string
+	allowNetworkChange                bool
 
 	dbsPath           string
 	relayerDataDir    string
 	relayerConfigPath string
 
 	chainConfig *bitcointx.BitcoinChainConfig
+	// chainIDsFile is the chain ids config to write (nil without --chain-ids-config), loaded and
+	// checked in validateFlags so that nothing is written when it conflicts.
+	chainIDsFile *common.ChainIDsConfigFile
 }
 
-// parseBitcoinNodeAuth reads --btc-node-auth. The value is never echoed in an error.
+// resolveNodeAuth returns the auth string of --btc-node-auth (a literal, or env:<VAR>) or of
+// --btc-node-auth-file. Values are never echoed in an error.
+func (p *bitcoinChainGenerateConfigsParams) resolveNodeAuth() (string, error) {
+	if p.nodeAuth != "" && p.nodeAuthFile != "" {
+		return "", fmt.Errorf("specify only one of --%s or --%s", btcNodeAuthFlag, btcNodeAuthFileFlag)
+	}
+
+	switch {
+	case p.nodeAuthFile != "":
+		content, err := os.ReadFile(filepath.Clean(p.nodeAuthFile))
+		if err != nil {
+			return "", fmt.Errorf("--%s: %w", btcNodeAuthFileFlag, err)
+		}
+
+		return strings.TrimSpace(string(content)), nil
+	case strings.HasPrefix(p.nodeAuth, btcEnvPrefix):
+		name := strings.TrimPrefix(p.nodeAuth, btcEnvPrefix)
+
+		value := strings.TrimSpace(os.Getenv(name))
+		if name == "" || value == "" {
+			return "", fmt.Errorf("--%s: environment variable %q is empty or not set", btcNodeAuthFlag, name)
+		}
+
+		return value, nil
+	default:
+		return p.nodeAuth, nil
+	}
+}
+
+// parseBitcoinNodeAuth reads the auth string. The value is never echoed in an error.
 func parseBitcoinNodeAuth(auth string) (user, password, cookieFile string, err error) {
 	switch {
 	case auth == "":
@@ -145,7 +191,12 @@ func (p *bitcoinChainGenerateConfigsParams) validateFlags() error {
 		return fmt.Errorf("invalid %s: %w", btcNetworkFlag, err)
 	}
 
-	user, password, cookieFile, err := parseBitcoinNodeAuth(p.nodeAuth)
+	auth, err := p.resolveNodeAuth()
+	if err != nil {
+		return err
+	}
+
+	user, password, cookieFile, err := parseBitcoinNodeAuth(auth)
 	if err != nil {
 		return err
 	}
@@ -194,8 +245,19 @@ func (p *bitcoinChainGenerateConfigsParams) validateFlags() error {
 		return fmt.Errorf("invalid %s for network %s", treasuryAddressFlag, network)
 	}
 
+	if p.feeAddrBridgingAmount < btcMinFeeAddrBridgingAmount {
+		return fmt.Errorf("invalid %s: below the P2TR dust limit of %d sats",
+			btcFeeAddrBridgingAmountFlag, btcMinFeeAddrBridgingAmount)
+	}
+
+	p.chainIDsFile = nil
+
 	if p.chainIDsConfig != "" {
 		if err := p.resolveChainIDNum(); err != nil {
+			return err
+		}
+
+		if err := p.prepareChainIDs(network); err != nil {
 			return err
 		}
 	}
@@ -222,6 +284,8 @@ func (p *bitcoinChainGenerateConfigsParams) setFlags(cmd *cobra.Command) {
 	cmd.Flags().Uint8Var(&p.chainIDNum, chainIDNumFlag, 0, chainIDNumFlagDesc)
 	cmd.Flags().StringVar(&p.nodeURL, btcNodeURLFlag, "", btcNodeURLFlagDesc)
 	cmd.Flags().StringVar(&p.nodeAuth, btcNodeAuthFlag, "", btcNodeAuthFlagDesc)
+	cmd.Flags().StringVar(&p.nodeAuthFile, btcNodeAuthFileFlag, "", btcNodeAuthFileFlagDesc)
+	cmd.Flags().BoolVar(&p.allowNetworkChange, btcAllowNetworkChangeFlag, false, btcAllowNetworkChangeFlagDesc)
 	cmd.Flags().StringVar(&p.network, btcNetworkFlag, "", btcNetworkFlagDesc)
 	cmd.Flags().UintVar(&p.confirmations, btcConfirmationsFlag, bitcointx.DefaultConfirmationBlockCount,
 		btcConfirmationsFlagDesc)
@@ -266,7 +330,11 @@ func (p *bitcoinChainGenerateConfigsParams) setFlags(cmd *cobra.Command) {
 	_ = cmd.MarkFlagRequired(btcMaxBoostFeeSatsFlag)
 
 	cmd.MarkFlagsMutuallyExclusive(relayerDataDirFlag, relayerConfigPathFlag)
+	cmd.MarkFlagsMutuallyExclusive(btcNodeAuthFlag, btcNodeAuthFileFlag)
 }
+
+// configFileMode is the mode of the generated configs: they can hold the node credentials.
+const configFileMode = os.FileMode(0o600)
 
 func (p *bitcoinChainGenerateConfigsParams) Execute(_ common.OutputFormatter) (common.ICommandResult, error) {
 	if p.chainConfig == nil {
@@ -279,10 +347,17 @@ func (p *bitcoinChainGenerateConfigsParams) Execute(_ common.OutputFormatter) (c
 	}
 
 	vcConfigPath := filepath.Join(outputDirPath, p.outputValidatorComponentsFileName)
+	rConfigPath := filepath.Join(outputDirPath, p.outputRelayerFileName)
 
+	// load everything first, so that a missing or broken file leaves every file untouched
 	vcConfig, err := common.LoadJSON[vcCore.AppConfig](vcConfigPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load validator components config json: %w", err)
+	}
+
+	rConfig, err := common.LoadJSON[rCore.RelayerManagerConfiguration](rConfigPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load relayer config json: %w", err)
 	}
 
 	if vcConfig.BitcoinChains == nil {
@@ -302,17 +377,6 @@ func (p *bitcoinChainGenerateConfigsParams) Execute(_ common.OutputFormatter) (c
 
 	vcConfig.Bridge.SubmitConfig.EmptyBlocksThreshold[p.chainIDString] = p.emptyBlocksThreshold
 
-	if err := common.SaveJSON(vcConfigPath, vcConfig, true); err != nil {
-		return nil, fmt.Errorf("failed to update validator components config json: %w", err)
-	}
-
-	rConfigPath := filepath.Join(outputDirPath, p.outputRelayerFileName)
-
-	rConfig, err := common.LoadJSON[rCore.RelayerManagerConfiguration](rConfigPath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load relayer config json: %w", err)
-	}
-
 	chainSpecificJSONRaw, err := p.chainConfig.Serialize()
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal chain specific config to json: %w", err)
@@ -331,12 +395,17 @@ func (p *bitcoinChainGenerateConfigsParams) Execute(_ common.OutputFormatter) (c
 		RelayerConfigPath: cleanPath(p.relayerConfigPath),
 	}
 
-	if err := common.SaveJSON(rConfigPath, rConfig, true); err != nil {
+	// both files carry the node credentials: owner only, replaced atomically
+	if err := common.SaveJSONAtomic(vcConfigPath, vcConfig, true, configFileMode); err != nil {
+		return nil, fmt.Errorf("failed to update validator components config json: %w", err)
+	}
+
+	if err := common.SaveJSONAtomic(rConfigPath, rConfig, true, configFileMode); err != nil {
 		return nil, fmt.Errorf("failed to update relayer config json: %w", err)
 	}
 
-	if p.chainIDsConfig != "" {
-		if err := p.upsertChainIDsEntry(); err != nil {
+	if p.chainIDsFile != nil {
+		if err := p.saveChainIDs(); err != nil {
 			return nil, err
 		}
 	}
@@ -347,9 +416,11 @@ func (p *bitcoinChainGenerateConfigsParams) Execute(_ common.OutputFormatter) (c
 	}, nil
 }
 
-// upsertChainIDsEntry adds the chain to the chain ids config (created when missing), or updates
-// its network. The numeric id of an existing entry must not change, and no other chain may use it.
-func (p *bitcoinChainGenerateConfigsParams) upsertChainIDsEntry() error {
+// prepareChainIDs loads the chain ids config (an absent file starts an empty one) and puts the
+// bitcoin entry in it, without writing. It refuses what would silently break other components:
+// another chain with the same number, a changed number, an entry of another chain type, and a
+// changed network (unless --btc-allow-network-change).
+func (p *bitcoinChainGenerateConfigsParams) prepareChainIDs(network btccommon.Network) error {
 	path := filepath.Clean(p.chainIDsConfig)
 	file := &common.ChainIDsConfigFile{}
 
@@ -365,16 +436,27 @@ func (p *bitcoinChainGenerateConfigsParams) upsertChainIDsEntry() error {
 		ChainID:        p.chainIDString,
 		ChainIDNum:     p.chainIDNum,
 		ChainType:      common.ChainTypeBitcoinStr,
-		BitcoinNetwork: p.chainConfig.Network,
+		BitcoinNetwork: network.String(),
 	}
 	found := false
 
 	for i, existing := range file.ChainIDConfig {
 		switch {
 		case existing.ChainID == entry.ChainID:
+			if existing.ChainType != common.ChainTypeBitcoinStr {
+				return fmt.Errorf("chain %s is a %q chain in the chain ids config, not a bitcoin chain",
+					entry.ChainID, existing.ChainType)
+			}
+
 			if existing.ChainIDNum != entry.ChainIDNum {
 				return fmt.Errorf("chain %s already has chain id num %d in the chain ids config",
 					entry.ChainID, existing.ChainIDNum)
+			}
+
+			if existing.BitcoinNetwork != entry.BitcoinNetwork && !p.allowNetworkChange {
+				return fmt.Errorf("chain %s already has bitcoinNetwork %q in the chain ids config; "+
+					"changing it to %q needs --%s", entry.ChainID, existing.BitcoinNetwork,
+					entry.BitcoinNetwork, btcAllowNetworkChangeFlag)
 			}
 
 			file.ChainIDConfig[i] = entry
@@ -388,7 +470,21 @@ func (p *bitcoinChainGenerateConfigsParams) upsertChainIDsEntry() error {
 		file.ChainIDConfig = append(file.ChainIDConfig, entry)
 	}
 
-	if err := common.SaveJSON(path, file, true); err != nil {
+	p.chainIDsFile = file
+
+	return nil
+}
+
+// saveChainIDs writes the prepared chain ids config atomically, keeping the mode of an existing file.
+func (p *bitcoinChainGenerateConfigsParams) saveChainIDs() error {
+	path := filepath.Clean(p.chainIDsConfig)
+	mode := os.FileMode(0o600)
+
+	if info, err := os.Stat(path); err == nil {
+		mode = info.Mode().Perm()
+	}
+
+	if err := common.SaveJSONAtomic(path, p.chainIDsFile, true, mode); err != nil {
 		return fmt.Errorf("failed to update chain ids config: %w", err)
 	}
 

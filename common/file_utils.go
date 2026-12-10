@@ -92,6 +92,51 @@ func SaveJSON[TObj any](path string, obj TObj, pretty bool) error {
 	return nil
 }
 
+// SaveJSONAtomic writes the JSON to a temporary file next to path and renames it over path, so a
+// reader never sees a half written file and a failed write keeps the old content. The file gets
+// exactly the given mode (the temp file is created 0600 and never wider than mode while it holds
+// data). Use it for files that carry credentials.
+func SaveJSONAtomic[TObj any](path string, obj TObj, pretty bool, mode os.FileMode) (err error) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("failed to create temporary file for %v. error: %w", path, err)
+	}
+
+	defer func() {
+		if err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmp.Name())
+		}
+	}()
+
+	encoder := json.NewEncoder(tmp)
+	if pretty {
+		encoder.SetIndent("", "    ")
+	}
+
+	if err = encoder.Encode(&obj); err != nil {
+		return fmt.Errorf("failed to encode %v. error: %w", path, err)
+	}
+
+	if err = tmp.Chmod(mode); err != nil {
+		return fmt.Errorf("failed to set the mode of %v. error: %w", path, err)
+	}
+
+	if err = tmp.Sync(); err != nil {
+		return fmt.Errorf("failed to sync %v. error: %w", path, err)
+	}
+
+	if err = tmp.Close(); err != nil {
+		return fmt.Errorf("failed to close %v. error: %w", path, err)
+	}
+
+	if err = os.Rename(tmp.Name(), path); err != nil {
+		return fmt.Errorf("failed to replace %v. error: %w", path, err)
+	}
+
+	return nil
+}
+
 // LoadChainIDsConfig loads the chain ids config like LoadConfig and validates it (a bitcoin chain
 // must name a supported network). Every place that reads the chain ids file must use it.
 func LoadChainIDsConfig(configPath string, configPrefix string) (*ChainIDsConfigFile, error) {
