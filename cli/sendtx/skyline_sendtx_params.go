@@ -236,33 +236,43 @@ func (p *sendSkylineTxParams) validateCommonFlags() error {
 		return fmt.Errorf("--%s unsupported chain ID %s", dstChainIDFlag, p.chainIDDst)
 	}
 
-	srcChainConfig := common.GetChainConfig(p.chainIDSrc)
-	minFeeForBridging, minOperationFee :=
-		srcChainConfig.MinFeeForBridging, srcChainConfig.MinOperationFee
+	// with a currency token the fees are in its units, so they are checked once its decimals are read
+	if !p.srcCurrencyToken {
+		specifiedBridgingFee, specifiedOperationFee := big.NewInt(0), big.NewInt(0)
 
-	specifiedBridgingFee, specifiedOperationFee := big.NewInt(0), big.NewInt(0)
+		switch p.txType {
+		case common.ChainTypeEVMStr:
+			specifiedBridgingFee = p.feeAmount
+			specifiedOperationFee = p.operationFeeAmount
+		case common.ChainTypeCardanoStr:
+			specifiedBridgingFee = common.DfmToWei(p.feeAmount)
+			specifiedOperationFee = common.DfmToWei(p.operationFeeAmount)
+		case common.ChainTypeSolanaStr:
+			specifiedBridgingFee = common.LamportsToWei(p.feeAmount)
+			specifiedOperationFee = common.LamportsToWei(p.operationFeeAmount)
+		}
 
-	switch p.txType {
-	case common.ChainTypeEVMStr:
-		specifiedBridgingFee = p.feeAmount
-		specifiedOperationFee = p.operationFeeAmount
-	case common.ChainTypeCardanoStr:
-		specifiedBridgingFee = common.DfmToWei(p.feeAmount)
-		specifiedOperationFee = common.DfmToWei(p.operationFeeAmount)
-	case common.ChainTypeSolanaStr:
-		specifiedBridgingFee = common.LamportsToWei(p.feeAmount)
-		specifiedOperationFee = common.LamportsToWei(p.operationFeeAmount)
-	}
-
-	if specifiedBridgingFee.Cmp(minFeeForBridging) == -1 {
-		return fmt.Errorf("--%s invalid amount: %s", feeAmountFlag, specifiedBridgingFee.String())
-	}
-
-	if specifiedOperationFee.Cmp(minOperationFee) == -1 {
-		return fmt.Errorf("--%s invalid amount: %s", operationFeeFlag, specifiedOperationFee.String())
+		if err := p.validateMinFees(specifiedBridgingFee, specifiedOperationFee); err != nil {
+			return err
+		}
 	}
 
 	return p.validateDestinationURLFlags()
+}
+
+// validateMinFees checks the fees, in wei, against the source chain minimums
+func (p *sendSkylineTxParams) validateMinFees(bridgingFee, operationFee *big.Int) error {
+	srcChainConfig := common.GetChainConfig(p.chainIDSrc)
+
+	if bridgingFee.Cmp(srcChainConfig.MinFeeForBridging) == -1 {
+		return fmt.Errorf("--%s invalid amount: %s", feeAmountFlag, bridgingFee.String())
+	}
+
+	if operationFee.Cmp(srcChainConfig.MinOperationFee) == -1 {
+		return fmt.Errorf("--%s invalid amount: %s", operationFeeFlag, operationFee.String())
+	}
+
+	return nil
 }
 
 func (p *sendSkylineTxParams) validateDestinationURLFlags() error {
@@ -388,7 +398,7 @@ func (p *sendSkylineTxParams) validateEvmFlags() error {
 		return fmt.Errorf("--%s not specified", gatewayAddressFlag)
 	}
 
-	if !common.IsValidAddress(common.ChainIDStrNexus, p.gatewayAddress, p.chainIDConverter) {
+	if !common.IsValidAddress(p.chainIDSrc, p.gatewayAddress, p.chainIDConverter) {
 		return fmt.Errorf("invalid address for flag --%s", gatewayAddressFlag)
 	}
 
@@ -398,7 +408,7 @@ func (p *sendSkylineTxParams) validateEvmFlags() error {
 	}
 
 	if p.nativeTokenWalletContractAddress != "" &&
-		!common.IsValidAddress(common.ChainIDStrNexus, p.nativeTokenWalletContractAddress, p.chainIDConverter) {
+		!common.IsValidAddress(p.chainIDSrc, p.nativeTokenWalletContractAddress, p.chainIDConverter) {
 		return fmt.Errorf("invalid address for flag --%s", nativeTokenWalletContractAddrFlag)
 	}
 
@@ -1023,10 +1033,21 @@ func (p *sendSkylineTxParams) executeEvm(ctx context.Context, outputter common.O
 			return nil, fmt.Errorf("failed to read the gateway currency token: %w", err)
 		}
 
+		currencyDecimals, err := getERC20Decimals(ctx, txHelper.GetClient(), currencyToken)
+		if err != nil {
+			return nil, err
+		}
+
 		if p.tokenContractAddrSrc == "" {
-			if p.srcDecimals, err = getERC20Decimals(ctx, txHelper.GetClient(), currencyToken); err != nil {
-				return nil, err
-			}
+			p.srcDecimals = currencyDecimals
+		}
+
+		// the fees are in the currency token's units, known only now
+		if err := p.validateMinFees(
+			common.ChainAmountToInternal(p.feeAmount, currencyDecimals),
+			common.ChainAmountToInternal(p.operationFeeAmount, currencyDecimals),
+		); err != nil {
+			return nil, err
 		}
 
 		if err := approveERC20(ctx, txHelper, wallet, outputter, currencyToken, contractAddress, totalAmount); err != nil {

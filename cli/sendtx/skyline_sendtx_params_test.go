@@ -43,3 +43,23 @@ func TestChainAmountToDfm(t *testing.T) {
 	require.Equal(t, big.NewInt(1_500_000), chainAmountToDfm(big.NewInt(1_500_000), 6))
 	require.Equal(t, big.NewInt(1_500_000), chainAmountToDfm(big.NewInt(15), 1))
 }
+
+func TestSendSkylineTxParams_ValidateMinFees(t *testing.T) {
+	p := &sendSkylineTxParams{chainIDSrc: common.ChainIDStrTempo}
+
+	// tempo fees are in 6 decimal currency token units: 1 USD passes once converted to wei
+	require.NoError(t, p.validateMinFees(common.ChainAmountToInternal(big.NewInt(1_000_000), 6), big.NewInt(0)))
+	require.ErrorContains(t,
+		p.validateMinFees(common.ChainAmountToInternal(big.NewInt(999_999), 6), big.NewInt(0)), feeAmountFlag)
+}
+
+func TestSendSkylineTxParams_ValidateEvmFlagsWithoutNexus(t *testing.T) {
+	p := &sendSkylineTxParams{
+		chainIDSrc:       common.ChainIDStrTempo,
+		rpcURL:           "http://localhost:8545",
+		gatewayAddress:   "0x1111111111111111111111111111111111111111",
+		chainIDConverter: &common.ChainIDConverter{EvmChains: []string{common.ChainIDStrTempo}},
+	}
+
+	require.NoError(t, p.validateEvmFlags())
+}
