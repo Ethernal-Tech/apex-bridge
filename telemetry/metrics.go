@@ -58,6 +58,12 @@ func UpdateBatcherBatchSubmitFailed(chain string, id uint64) {
 	metrics.SetGauge([]string{batcherMetricsPrefix, "batch_submit_failed", chain}, float32(id))
 }
 
+// UpdateBatcherFeePoolInsufficient records the batch id for which the fee address of a Bitcoin
+// chain could not pay the network fee (the batcher waits for a top up).
+func UpdateBatcherFeePoolInsufficient(chain string, id uint64) {
+	metrics.SetGauge([]string{batcherMetricsPrefix, "fee_pool_insufficient", chain}, float32(id))
+}
+
 func UpdateIndexersBlockCounter(chain string, cnt int) {
 	metrics.IncrCounter([]string{indexersMetricsPrefix, "block_counter", chain}, float32(cnt))
 }
