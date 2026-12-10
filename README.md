@@ -74,21 +74,44 @@ $ go run ./main.go wallet-create --chain nexus --validator-data-dir /home/bbs/ca
 $ go run ./main.go wallet-create --chain solana --validator-data-dir /home/bbs/cardano --type batcher-solana --show-pk
 ```
 
-Bitcoin (BIP340 keys; the private keys are never printed, so `--show-pk` is refused). `batcher-bitcoin` creates the
-multisig (payment) and fee keys, `relayer-bitcoin` the relayer boost key and prints the P2TR address to fund. The
-network comes from `--btc-network` or from `--chain-ids-config` (`bitcoinNetwork` of the chain):
+- instead of using `--validator-data-dir`, it is possible to set the blade configuration file with 
+`--validator-config path_to_config/config.json`
+
+
+# Bitcoin: wallets, registration and config
+
+Bitcoin keys are BIP340 (x-only) keys; private keys are never printed, so `--show-pk` is refused. `batcher-bitcoin`
+creates the multisig (payment) and the fee key, `relayer-bitcoin` creates the relayer boost key and prints the P2TR
+address to fund (it never holds bridge funds). The network comes from `--btc-network` or from `--chain-ids-config`
+(`bitcoinNetwork` of the chain):
 
 ```shell
 $ go run ./main.go wallet-create --chain bitcoin --validator-data-dir /home/bbs/cardano --type batcher-bitcoin
 $ go run ./main.go wallet-create --chain bitcoin --validator-data-dir /home/bbs/cardano --type relayer-bitcoin --btc-network regtest
 ```
 
-Register it with `register-chain --chain bitcoin --type 3` (the payment key goes to key[0], the fee key to key[1], each with a
-BIP340 proof of possession), and generate its config with `generate-configs bitcoin-chain` (`--btc-node-url`,
-`--btc-network`, `--btc-max-fee-rate` and `--btc-max-boost-fee-sats` are required; `--btc-node-auth user:password` or
-`cookie:<path>`; `--chain-ids-config` adds the chain entry with its `bitcoinNetwork`).
-- instead of using `--validator-data-dir`, it is possible to set the blade configuration file with 
-`--validator-config path_to_config/config.json`
+**Replacing keys (`--force`).** Rotate the old key out of the validator set on Blade first: replacing the key alone
+breaks batch signing for the chain. `--force` is refused unless `--confirm-rotate <old x-only public key>` matches the
+stored key (for `batcher-bitcoin` the multisig key). The old secret is copied to `<name>_rotated_<unix time>` before it
+is replaced, and the replaced public keys are printed. A `relayer-bitcoin` key may hold boost funds: move them before
+rotating.
+
+```shell
+$ go run ./main.go wallet-create --chain bitcoin --validator-data-dir /home/bbs/cardano --type batcher-bitcoin \
+    --force --confirm-rotate <old multisig x-only key>
+```
+
+Register the chain with `register-chain --chain bitcoin --type 3` (the payment key goes to key[0], the fee key to
+key[1], each with a BIP340 proof of possession), and generate its config with `generate-configs bitcoin-chain`
+(`--btc-node-url`, `--btc-network`, `--btc-max-fee-rate` and `--btc-max-boost-fee-sats` are required;
+`--chain-ids-config` adds the chain entry with its `bitcoinNetwork`; changing the network of an existing entry needs
+`--btc-allow-network-change`).
+
+**Node credentials.** Use the node's cookie file: `--btc-node-auth cookie:/path/to/.cookie`. `user:password` given on the
+command line ends up in shell history; pass it as `--btc-node-auth env:VARIABLE` or with `--btc-node-auth-file <path>`
+instead. Whatever the source, a `user:password` is written in plain text into the generated configs, so
+`generate-configs bitcoin-chain` writes the validator components and relayer configs with mode 0600 (replacing the
+files atomically).
 
 # How to generate ecdsa keys for evm relayer(s)
 ```shell
