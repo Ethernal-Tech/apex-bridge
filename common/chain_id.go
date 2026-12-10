@@ -1,6 +1,10 @@
 package common
 
-import "slices"
+import (
+	"slices"
+
+	btccommon "github.com/Ethernal-Tech/bitcoin-infrastructure/common"
+)
 
 type ChainIDNum = uint8
 
@@ -8,10 +12,13 @@ const (
 	ChainTypeCardano = iota
 	ChainTypeEVM
 	ChainTypeSolana
+	// ChainTypeBitcoin must match ChainTypesLib.BITCOIN in apex-bridge-smartcontracts.
+	ChainTypeBitcoin
 
 	ChainTypeCardanoStr = "cardano"
 	ChainTypeEVMStr     = "evm"
 	ChainTypeSolanaStr  = "solana"
+	ChainTypeBitcoinStr = "bitcoin"
 
 	// Used for tests only
 	ChainIDStrPrime    = "prime"
@@ -26,6 +33,7 @@ const (
 	ChainIDStrScroll   = "scroll"
 	ChainIDStrUnichain = "unichain"
 	ChainIDStrSolana   = "solana"
+	ChainIDStrBitcoin  = "bitcoin"
 
 	// Used for tests only
 	ChainIDIntPrime    = ChainIDNum(1)
@@ -40,6 +48,7 @@ const (
 	ChainIDIntScroll   = ChainIDNum(10)
 	ChainIDIntUnichain = ChainIDNum(11)
 	ChainIDIntSolana   = ChainIDNum(12)
+	ChainIDIntBitcoin  = ChainIDNum(13)
 )
 
 type ChainIDConverter struct {
@@ -47,6 +56,9 @@ type ChainIDConverter struct {
 	IntToStr      map[ChainIDNum]string
 	CardanoChains []string
 	EvmChains     []string
+	BitcoinChains []string
+	// BitcoinNetworks maps a Bitcoin chain id to its network (address prefixes).
+	BitcoinNetworks map[string]btccommon.Network
 }
 
 func (c *ChainIDConverter) ToChainIDNum(chainIDStr string) ChainIDNum {
@@ -73,4 +85,11 @@ func (c *ChainIDConverter) IsEVMChainID(chainIDStr string) bool {
 
 func (c *ChainIDConverter) IsSolanaChainID(chainIDStr string) bool {
 	return ChainIDStrSolana == chainIDStr
+}
+
+// IsBitcoinChainID reports whether chainIDStr is registered with chain type "bitcoin".
+// Unlike IsSolanaChainID it is driven by the chain id configuration, not a fixed id string,
+// so one deployment can register several Bitcoin networks under their own ids.
+func (c *ChainIDConverter) IsBitcoinChainID(chainIDStr string) bool {
+	return slices.Contains(c.BitcoinChains, chainIDStr)
 }

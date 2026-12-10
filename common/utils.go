@@ -19,11 +19,14 @@ import (
 	"time"
 	"unsafe"
 
+	btccommon "github.com/Ethernal-Tech/bitcoin-infrastructure/common"
 	infracommon "github.com/Ethernal-Tech/cardano-infrastructure/common"
 	"github.com/Ethernal-Tech/cardano-infrastructure/indexer"
 	"github.com/Ethernal-Tech/cardano-infrastructure/indexer/gouroboros"
 	cardanowallet "github.com/Ethernal-Tech/cardano-infrastructure/wallet"
 	solanawallet "github.com/Ethernal-Tech/solana-infrastructure/wallet"
+	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	ethcommon "github.com/ethereum/go-ethereum/common"
 	"github.com/gagliardetto/solana-go"
 	"github.com/sethvargo/go-retry"
@@ -141,6 +144,20 @@ func Keccak256(v ...[]byte) ([]byte, error) {
 	return h.Sum(nil), nil
 }
 
+// BitcoinTxHashBytesToString returns the txid of a Bitcoin transaction in the display order used by
+// Bitcoin Core, block explorers and RPC: the byte-reversed form of the double SHA-256 that is kept
+// in the wire (internal) order. TxHashBytesToString cannot be used for it, because a txid has the
+// same length as a Cardano hash and the two cannot be told apart by length. It returns an empty
+// string for input that is not 32 bytes.
+func BitcoinTxHashBytesToString(hash []byte) string {
+	h, err := chainhash.NewHash(hash)
+	if err != nil {
+		return ""
+	}
+
+	return h.String()
+}
+
 func TxHashBytesToString(hash []byte) string {
 	if len(hash) > HashSize {
 		sig := solana.SignatureFromBytes(hash)
@@ -219,6 +236,101 @@ func LamportToWei(lamport *big.Int) *big.Int {
 	base := big.NewInt(10)
 
 	return wei.Mul(wei, base.Exp(base, big.NewInt(WeiDecimals-LamportDecimals), nil))
+}
+
+const (
+	// SatsDecimals is the number of decimals of a satoshi amount (1 BTC = 10^8 sats).
+	SatsDecimals = 8
+	// MaxBitcoinSupplySats is the largest amount of satoshis that can exist (21 million BTC);
+	// bigger amounts are refused by the converters.
+	MaxBitcoinSupplySats = int64(21_000_000) * 100_000_000
+	// SatsPerDfm is the number of satoshis in one Cardano DFM (8 - 6 decimals).
+	SatsPerDfm = int64(100)
+)
+
+var (
+	// ErrSatsOutOfRange is returned for a negative amount or one above MaxBitcoinSupplySats.
+	ErrSatsOutOfRange = errors.New("bitcoin amount out of range")
+	// ErrWeiNotWholeSats is returned by WeiToSats for an amount that is not a multiple of 10^10 wei.
+	ErrWeiNotWholeSats = errors.New("wei amount is not a whole number of satoshis")
+)
+
+var (
+	satsToWeiFactor = new(big.Int).Exp(big.NewInt(10), big.NewInt(WeiDecimals-SatsDecimals), nil)
+	maxSatsBig      = big.NewInt(MaxBitcoinSupplySats)
+)
+
+// SatsToWei converts satoshis (8 decimals) to the 18-decimal amount used on the bridge chain
+// (multiplication by 10^10). It returns ErrSatsOutOfRange for a negative amount or one above
+// MaxBitcoinSupplySats. The argument is not modified.
+func SatsToWei(sats *big.Int) (*big.Int, error) {
+	if sats == nil || sats.Sign() < 0 || sats.Cmp(maxSatsBig) > 0 {
+		return nil, ErrSatsOutOfRange
+	}
+
+	return new(big.Int).Mul(sats, satsToWeiFactor), nil
+}
+
+// WeiToSats converts an 18-decimal amount to satoshis (division by 10^10). An amount that is not a
+// multiple of 10^10 wei is REJECTED with ErrWeiNotWholeSats instead of being floored, so that no
+// value is silently dropped on the Bitcoin side; callers that want to round must do so
+// explicitly. A negative amount or a result above MaxBitcoinSupplySats gives ErrSatsOutOfRange.
+// The argument is not modified.
+func WeiToSats(wei *big.Int) (*big.Int, error) {
+	if wei == nil || wei.Sign() < 0 {
+		return nil, ErrSatsOutOfRange
+	}
+
+	sats, rem := new(big.Int).QuoRem(wei, satsToWeiFactor, new(big.Int))
+	if rem.Sign() != 0 {
+		return nil, ErrWeiNotWholeSats
+	}
+
+	if sats.Cmp(maxSatsBig) > 0 {
+		return nil, ErrSatsOutOfRange
+	}
+
+	return sats, nil
+}
+
+// SplitSatsForDfm splits a Bitcoin amount that is bridged to a 6-decimal (DFM) chain such as
+// Cardano. Only multiples of SatsPerDfm (100 sats) can be represented there, so the amount is
+// split into the bridgeable part and a remainder in [0, 99] that is not paid out; the caller adds
+// the remainder to the bridging fee. bridged + remainder == sats always holds. A negative or
+// nil amount gives ErrSatsOutOfRange.
+func SplitSatsForDfm(sats *big.Int) (bridged, remainder *big.Int, err error) {
+	if sats == nil || sats.Sign() < 0 || sats.Cmp(maxSatsBig) > 0 {
+		return nil, nil, ErrSatsOutOfRange
+	}
+
+	remainder = new(big.Int).Mod(sats, big.NewInt(SatsPerDfm))
+	bridged = new(big.Int).Sub(sats, remainder)
+
+	return bridged, remainder, nil
+}
+
+// IsValidBitcoinAddress reports whether addr can receive a payout on the given network: bech32
+// P2WPKH/P2WSH, bech32m P2TR and base58 P2PKH/P2SH. An address of another network, an
+// unsupported type (bare pubkey, future witness versions, pay-to-anchor) or a bad checksum is
+// rejected.
+func IsValidBitcoinAddress(addr string, network btccommon.Network) bool {
+	params, err := network.Params()
+	if err != nil {
+		return false
+	}
+
+	decoded, err := address.DecodeAddress(addr, params)
+	if err != nil || !decoded.IsForNet(params) {
+		return false
+	}
+
+	switch decoded.(type) {
+	case *address.AddressPubKeyHash, *address.AddressScriptHash,
+		*address.AddressWitnessPubKeyHash, *address.AddressWitnessScriptHash, *address.AddressTaproot:
+		return true
+	default:
+		return false
+	}
 }
 
 type IsRecoverableErrorFn func(err error) bool
@@ -316,7 +428,10 @@ func IsValidAddress(chainID string, addr string, chainIDConverter *ChainIDConver
 		return err == nil && cardanoAddr.GetInfo().AddressType != cardanowallet.RewardAddress
 	case chainIDConverter.IsSolanaChainID(chainID):
 		return solanawallet.IsSolanaAddress(addr)
+	case chainIDConverter.IsBitcoinChainID(chainID):
+		network, ok := chainIDConverter.BitcoinNetworks[chainID]
 
+		return ok && IsValidBitcoinAddress(addr, network)
 	default:
 		return false
 	}
