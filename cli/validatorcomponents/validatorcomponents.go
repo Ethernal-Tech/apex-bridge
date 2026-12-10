@@ -44,7 +44,7 @@ func runCommand(cmd *cobra.Command, _ []string) {
 		return
 	}
 
-	chainIDsConfig, err := common.LoadConfig[common.ChainIDsConfigFile](vcParams.chainIDsConfig, "")
+	chainIDsConfig, err := common.LoadChainIDsConfig(vcParams.chainIDsConfig, "")
 	if err != nil {
 		outputter.SetError(fmt.Errorf("failed to load chain IDs config: %w", err))
 

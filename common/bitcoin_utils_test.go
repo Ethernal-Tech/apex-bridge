@@ -3,12 +3,12 @@ package common
 import (
 	"bytes"
 	"encoding/hex"
-	"github.com/btcsuite/btcd/address/v2/bech32"
 	"math/big"
 	"strings"
 	"testing"
 
 	btccommon "github.com/Ethernal-Tech/bitcoin-infrastructure/common"
+	"github.com/btcsuite/btcd/address/v2/bech32"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

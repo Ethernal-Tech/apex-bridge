@@ -46,7 +46,7 @@ func runCommand(cmd *cobra.Command, _ []string) {
 		return
 	}
 
-	chainIDsConfig, err := common.LoadConfig[common.ChainIDsConfigFile](initParamsData.chainIDsConfig, "relayer")
+	chainIDsConfig, err := common.LoadChainIDsConfig(initParamsData.chainIDsConfig, "relayer")
 	if err != nil {
 		outputter.SetError(err)
 

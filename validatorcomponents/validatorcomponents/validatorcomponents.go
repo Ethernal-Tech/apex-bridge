@@ -420,6 +420,38 @@ func (v *ValidatorComponentsImpl) Dispose() error {
 	return nil
 }
 
+// prepareBitcoinChain fills in, defaults and validates the config of a registered Bitcoin chain.
+// The network of the chain config must equal the one of the chain ids config (the one the address
+// validation uses); a chain without a network in the chain ids config is refused as well, so the
+// two sources can never disagree silently.
+func prepareBitcoinChain(
+	converter *common.ChainIDConverter, chainID string, cfg *oracleCommonCore.BitcoinChainConfig,
+) error {
+	cfg.ChainID = chainID
+	cfg.ApplyDefaults()
+
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("invalid bitcoin config for chain %s: %w", chainID, err)
+	}
+
+	idsNetwork, ok := converter.BitcoinNetworks[chainID]
+	if !ok {
+		return fmt.Errorf("bitcoin chain %s has no valid bitcoinNetwork in the chain ids config", chainID)
+	}
+
+	cfgNetwork, err := cfg.ParsedNetwork()
+	if err != nil {
+		return fmt.Errorf("bitcoin chain %s: %w", chainID, err)
+	}
+
+	if cfgNetwork != idsNetwork {
+		return fmt.Errorf("bitcoin chain %s: network %s in the chain config differs from %s in the chain ids config",
+			chainID, cfgNetwork, idsNetwork)
+	}
+
+	return nil
+}
+
 func fixChainsInConfig(
 	ctx context.Context,
 	config *core.AppConfig,
@@ -503,11 +535,8 @@ func fixChainsInConfig(
 				continue
 			}
 
-			bitcoinChainConfig.ChainID = chainID
-			bitcoinChainConfig.ApplyDefaults()
-
-			if err := bitcoinChainConfig.Validate(); err != nil {
-				return fmt.Errorf("invalid bitcoin config for chain %s: %w", chainID, err)
+			if err := prepareBitcoinChain(config.ChainIDConverter, chainID, bitcoinChainConfig); err != nil {
+				return err
 			}
 
 			bitcoinChains[chainID] = bitcoinChainConfig

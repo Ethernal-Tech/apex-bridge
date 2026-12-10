@@ -424,7 +424,7 @@ func (f FeeRate) validate() error {
 // noBatchPeriodLeavesActiveBlocks mirrors indexer.noBatchPeriodOnBothSides (bitcoin-infrastructure,
 // indexer/fee_rate.go): the no-batch period must
 // be non-empty at both ends of the window and leave at least one active block.
-// TODO: replace with indexer.FeeRateConfig.Validate once the library release is merged.
+// To be replaced with indexer.FeeRateConfig.Validate once the library release is merged.
 func noBatchPeriodLeavesActiveBlocks(threshold uint64, percent float64) bool {
 	if threshold < 3 {
 		return false

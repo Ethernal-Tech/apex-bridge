@@ -55,7 +55,7 @@ func (b *bridgingAddressesBalancesParams) ValidateFlags() error {
 		return err
 	}
 
-	chainIDsConfig, err := common.LoadConfig[common.ChainIDsConfigFile](b.chainIDsConfig, "")
+	chainIDsConfig, err := common.LoadChainIDsConfig(b.chainIDsConfig, "")
 	if err != nil {
 		return err
 	}
