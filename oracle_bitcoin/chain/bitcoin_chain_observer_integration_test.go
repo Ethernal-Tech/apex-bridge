@@ -1,0 +1,153 @@
+//go:build integration
+
+package chain_test
+
+import (
+	"encoding/hex"
+	"fmt"
+	"path/filepath"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/Ethernal-Tech/apex-bridge/common"
+	btcchain "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/chain"
+	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
+	databaseaccess "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/database_access"
+	successtxprocessors "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/processor/tx_processors/success"
+	btctxprocessor "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/processor/txs_processor"
+	cDatabaseaccess "github.com/Ethernal-Tech/apex-bridge/oracle_common/database_access"
+	indexerdb "github.com/Ethernal-Tech/bitcoin-infrastructure/indexer/db/bbolt"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/sendtx"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/testutil/regtest"
+	"github.com/btcsuite/btcd/txscript/v2"
+	goEthCommon "github.com/ethereum/go-ethereum/common"
+	"github.com/hashicorp/go-hclog"
+	"github.com/stretchr/testify/require"
+)
+
+// TestIntegrationDepositIsIndexedAndClassified runs the observer against a regtest bitcoind (set
+// BITCOIND_BINARY, or BITCOIN_REGTEST_RPC_URL for a running node): a real deposit with a SKY
+// note is confirmed, indexed and stored as a bridging request. AD-1271.
+func TestIntegrationDepositIsIndexedAndClassified(t *testing.T) {
+	node := regtest.Start(t)
+
+	addrs := core.NewTestAddresses(t)
+	cfg := core.NewTestAppConfig(t, addrs)
+	chainCfg := cfg.BitcoinChains[common.ChainIDStrBitcoin]
+	chainCfg.ConfirmationBlockCount = 2
+	chainCfg.RestartSyncerPullCheck = time.Minute
+	chainCfg.NodeRPC.URL = node.RPCURL
+	chainCfg.NodeRPC.User = node.RPCUser
+	chainCfg.NodeRPC.Password = node.RPCPassword
+
+	dir := t.TempDir()
+
+	boltDB, err := cDatabaseaccess.NewDatabase(filepath.Join(dir, "oracle.db"), cfg)
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = boltDB.Close() })
+
+	register := common.NewTypeRegister()
+	register.SetType(common.ChainIDStrBitcoin, reflect.TypeOf(core.BitcoinTx{}))
+
+	db := &databaseaccess.BBoltDatabase{}
+	db.Init(boltDB, cfg, register)
+
+	indexerDB, err := indexerdb.NewDatabase(filepath.Join(dir, "indexer.db"))
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = indexerDB.Close() })
+
+	logger := hclog.NewNullLogger()
+	processors := btctxprocessor.NewTxProcessorsCollection([]core.BitcoinTxSuccessProcessor{
+		successtxprocessors.NewBitcoinBatchExecutedProcessor(logger),
+		successtxprocessors.NewBitcoinHotWalletIncrementProcessor(logger),
+		successtxprocessors.NewBitcoinBridgingRequestedProcessor(
+			successtxprocessors.NewRefundDisabledProcessor(), logger, nil),
+	})
+	receiver := btctxprocessor.NewBtcTxsReceiver(
+		cfg, db, processors, &common.BridgingRequestStateUpdaterMock{ReturnNil: true}, logger)
+
+	observer, err := btcchain.NewBitcoinChainObserver(
+		t.Context(), chainCfg, []string{addrs.Bridge, addrs.Fee}, receiver, indexerDB, logger, logger)
+	require.NoError(t, err)
+	require.NoError(t, observer.Start())
+
+	t.Cleanup(func() { _ = observer.Dispose() })
+
+	// the deposit: 100000 sats to bridge, 1500 bridging fee, 600 operation fee
+	const paid = 102_100
+
+	userAddr := node.NewAddress(t)
+	fundTxID := node.Fund(t, userAddr, 1_000_000)
+
+	var unspent []struct {
+		TxID string `json:"txid"`
+		Vout uint32 `json:"vout"`
+	}
+
+	node.WalletCall(t, "listunspent", &unspent, 1, 9_999_999, []string{userAddr})
+	require.Len(t, unspent, 1)
+	require.Equal(t, fundTxID, unspent[0].TxID)
+
+	noteScript, err := sendtx.NoteScript(&sendtx.Note{
+		Type:        sendtx.TypeBridge,
+		DestChainID: uint8(common.ChainIDIntNexus),
+		Receiver: sendtx.Receiver{
+			Encoding: sendtx.EncodingEVM, Bytes: goEthCommon.HexToAddress(core.TestEthAddr).Bytes(),
+		},
+		BridgingFee:  1500,
+		OperationFee: 600,
+	})
+	require.NoError(t, err)
+
+	pushes, err := txscript.PushedData(noteScript)
+	require.NoError(t, err)
+	require.Len(t, pushes, 1)
+
+	outputs := []map[string]any{
+		{addrs.Bridge: regtest.FormatBTC(paid)},
+		{node.NewAddress(t): regtest.FormatBTC(800_000)},
+		{"data": hex.EncodeToString(pushes[0])},
+	}
+	inputs := []map[string]any{{"txid": unspent[0].TxID, "vout": unspent[0].Vout}}
+
+	var rawHex string
+
+	node.WalletCall(t, "createrawtransaction", &rawHex, inputs, outputs)
+
+	var signed struct {
+		Hex      string `json:"hex"`
+		Complete bool   `json:"complete"`
+	}
+
+	node.WalletCall(t, "signrawtransactionwithwallet", &signed, rawHex)
+	require.True(t, signed.Complete)
+
+	var depositTxID string
+
+	node.Call(t, "sendrawtransaction", &depositTxID, signed.Hex)
+
+	// the deposit is confirmed by the block that holds it and one more
+	node.Mine(t, 3)
+
+	require.Eventually(t, func() bool {
+		txs, err := db.GetAllUnprocessedTxs(common.ChainIDStrBitcoin, 0)
+
+		return err == nil && len(txs) == 1
+	}, 30*time.Second, 200*time.Millisecond)
+
+	txs, err := db.GetAllUnprocessedTxs(common.ChainIDStrBitcoin, 0)
+	require.NoError(t, err)
+	require.Equal(t, depositTxID, common.BitcoinTxHashBytesToString(txs[0].TxID[:]))
+	require.Equal(t, core.SatsWei(paid), txs[0].Value)
+
+	md, err := core.UnmarshalBtcMetadata[core.BridgingRequestBtcMetadata](txs[0].Metadata)
+	require.NoError(t, err, fmt.Sprintf("metadata %s", txs[0].Metadata))
+	require.Equal(t, common.BridgingTxTypeBridgingRequest, md.BridgingTxType)
+	require.Equal(t, common.ChainIDStrNexus, md.DestinationChainID)
+	require.Equal(t, userAddr, md.SenderAddr)
+	require.Equal(t, core.TestEthAddr, md.Transactions[0].Address)
+	require.Equal(t, core.SatsWei(paid-2100), md.Transactions[0].Amount)
+}
