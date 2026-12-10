@@ -18,7 +18,10 @@ require (
 	github.com/Ethernal-Tech/solana-infrastructure v0.0.0-20261202100533-802ed1a5a1c1
 	github.com/blinklabs-io/gouroboros v0.103.1
 	github.com/btcsuite/btcd/address/v2 v2.0.1
+	github.com/btcsuite/btcd/btcec/v2 v2.5.1
+	github.com/btcsuite/btcd/chaincfg/v2 v2.0.0
 	github.com/btcsuite/btcd/chainhash/v2 v2.0.0
+	github.com/btcsuite/btcd/txscript/v2 v2.0.1
 	github.com/ethereum/go-ethereum v1.17.10
 	github.com/fxamacker/cbor/v2 v2.7.0
 	github.com/gagliardetto/solana-go v1.23.0
@@ -69,9 +72,6 @@ require (
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/bits-and-blooms/bitset v1.25.0 // indirect
 	github.com/blendle/zapdriver v1.3.1 // indirect
-	github.com/btcsuite/btcd/btcec/v2 v2.5.1 // indirect
-	github.com/btcsuite/btcd/chaincfg/v2 v2.0.0 // indirect
-	github.com/btcsuite/btcd/txscript/v2 v2.0.1 // indirect
 	github.com/btcsuite/btcd/wire/v2 v2.0.2 // indirect
 	github.com/btcsuite/btclog v1.0.0 // indirect
 	github.com/cenkalti/backoff/v4 v4.3.0 // indirect
