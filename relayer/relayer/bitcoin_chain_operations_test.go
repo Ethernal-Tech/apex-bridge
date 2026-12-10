@@ -169,6 +169,13 @@ type fakeBtcProvider struct {
 	broadcast func(tx *wire.MsgTx) error
 	sent      []*wire.MsgTx
 	utxos     []provider.Utxo
+	// status is what GetTxStatus answers (not found by default)
+	status    provider.TxStatus
+	statusErr error
+}
+
+func (p *fakeBtcProvider) GetTxStatus(context.Context, chainhash.Hash) (provider.TxStatus, error) {
+	return p.status, p.statusErr
 }
 
 func (p *fakeBtcProvider) GetTip(context.Context) (provider.Tip, error) {
@@ -507,7 +514,8 @@ func TestBitcoinSendTxMissingInputsIsAnError(t *testing.T) {
 			require.Equal(t, tc.conflict, sub.Conflict)
 			require.NotEmpty(t, sub.RawTx)
 			require.NotEmpty(t, sub.CancelRawTx)
-			require.Equal(t, int64(5), sub.HSubmit)
+			require.Zero(t, sub.HSubmit, "a record that is not accepted has no H_submit")
+			require.Equal(t, int64(5), sub.AttemptHeight)
 
 			if tc.conflict {
 				require.ErrorContains(t, err, "conflict")
@@ -522,7 +530,8 @@ func TestBitcoinSendTxMissingInputsThenFallbackAccepts(t *testing.T) {
 	t.Parallel()
 
 	f := newBtcFixture(t)
-	primary := &fakeBtcProvider{tip: 5, broadcast: func(*wire.MsgTx) error { return errMissingInputs }}
+	primary := &fakeBtcProvider{tip: 5, broadcast: func(*wire.MsgTx) error { return errMissingInputs },
+		status: provider.TxStatus{State: provider.TxStateMempool}}
 	fallback := &fakeBtcProvider{}
 	ops, logs := newTestBtcOps(t, primary, fallback)
 
@@ -550,23 +559,196 @@ func TestBitcoinSendTxBroadcastFailureIsAnError(t *testing.T) {
 	require.False(t, sub.Accepted, "a batch that no node took is not marked accepted")
 }
 
-// AD-1274: a primary that is down must not keep the fallbacks from broadcasting.
-func TestBitcoinSendTxPrimaryDownFallbackUp(t *testing.T) {
+// AD-1274: H_submit is the height at the FIRST ACCEPTANCE, not at the first attempt.
+func TestBitcoinSendTxHSubmitIsTheFirstAcceptanceHeight(t *testing.T) {
+	t.Parallel()
+
+	f := newBtcFixture(t)
+	node := &fakeBtcProvider{tip: 100, broadcast: func(*wire.MsgTx) error { return errors.New("timeout") }}
+	ops, _ := newTestBtcOps(t, node)
+
+	require.Error(t, sendBtc(t, ops, f))
+
+	sub, err := ops.store.Get()
+	require.NoError(t, err)
+	require.Zero(t, sub.HSubmit)
+	require.Equal(t, int64(100), sub.AttemptHeight)
+
+	node.tip, node.broadcast = 150, nil
+
+	require.NoError(t, sendBtc(t, ops, f))
+
+	sub, err = ops.store.Get()
+	require.NoError(t, err)
+	require.Equal(t, int64(150), sub.HSubmit)
+	require.True(t, sub.Accepted)
+
+	// later polls never move it
+	node.tip = 170
+
+	require.NoError(t, sendBtc(t, ops, f))
+
+	sub, err = ops.store.Get()
+	require.NoError(t, err)
+	require.Equal(t, int64(150), sub.HSubmit)
+}
+
+// AD-1274: H_submit is the tip read after the acceptance, not the one read before the attempt.
+func TestBitcoinSendTxHSubmitIsReadAfterAcceptance(t *testing.T) {
+	t.Parallel()
+
+	f := newBtcFixture(t)
+	node := &fakeBtcProvider{tip: 200}
+	node.broadcast = func(*wire.MsgTx) error {
+		node.tip = 205 // a block arrives while the node takes the tx
+
+		return nil
+	}
+
+	ops, _ := newTestBtcOps(t, node)
+
+	require.NoError(t, sendBtc(t, ops, f))
+
+	sub, err := ops.store.Get()
+	require.NoError(t, err)
+	require.Equal(t, int64(205), sub.HSubmit)
+	require.Equal(t, int64(200), sub.AttemptHeight)
+}
+
+// AD-1274: heights come from the primary node only. A fallback's tip is never used.
+func TestBitcoinSendTxHSubmitIgnoresFallbackHeight(t *testing.T) {
 	t.Parallel()
 
 	f := newBtcFixture(t)
 	down := func(*wire.MsgTx) error { return errors.New("connection refused") }
-	primary := &fakeBtcProvider{tipErr: errors.New("connection refused"), broadcast: down}
-	fallback := &fakeBtcProvider{tip: 321}
+
+	// the node cannot tell its tip, a fallback accepts and the node knows the tx
+	primary := &fakeBtcProvider{tipErr: errors.New("no tip"), broadcast: down,
+		status: provider.TxStatus{State: provider.TxStateMempool}}
+	fallback := &fakeBtcProvider{tip: 999}
 	ops, _ := newTestBtcOps(t, primary, fallback)
 
 	require.NoError(t, sendBtc(t, ops, f))
-	require.Len(t, fallback.sent, 1)
 
 	sub, err := ops.store.Get()
 	require.NoError(t, err)
 	require.True(t, sub.Accepted)
-	require.Equal(t, int64(321), sub.HSubmit, "the height comes from the first provider that answers")
+	require.Equal(t, 1, sub.AcceptedBy)
+	require.Zero(t, sub.HSubmit, "unknown: the stuck-tx routine fills it from its own node")
+	require.Zero(t, sub.AttemptHeight)
+}
+
+// AD-1274: a fallback's acceptance counts only when the node itself knows the tx.
+func TestBitcoinSendTxFallbackAcceptanceNeedsTheNode(t *testing.T) {
+	t.Parallel()
+
+	f := newBtcFixture(t)
+	down := func(*wire.MsgTx) error { return errors.New("connection refused") }
+
+	for name, tc := range map[string]struct {
+		status  provider.TxStatus
+		err     error
+		fbErr   error
+		wantErr bool
+	}{
+		"node has it in the mempool":  {status: provider.TxStatus{State: provider.TxStateMempool}},
+		"node has it mined":           {status: provider.TxStatus{State: provider.TxStateConfirmed}},
+		"node does not know it":       {wantErr: true},
+		"node status fails":           {err: errors.New("down"), wantErr: true},
+		"fallback says already known": {fbErr: provider.ErrAlreadyKnown, wantErr: true},
+		"fallback already in chain, node knows": {fbErr: provider.ErrAlreadyInChain,
+			status: provider.TxStatus{State: provider.TxStateConfirmed}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			primary := &fakeBtcProvider{tip: 40, broadcast: down, status: tc.status, statusErr: tc.err}
+			fallback := &fakeBtcProvider{tip: 40, broadcast: func(*wire.MsgTx) error { return tc.fbErr }}
+			ops, _ := newTestBtcOps(t, primary, fallback)
+
+			err := sendBtc(t, ops, f)
+			sub, getErr := ops.store.Get()
+			require.NoError(t, getErr)
+
+			if tc.wantErr {
+				require.Error(t, err, "the batch must not count as submitted")
+				require.ErrorContains(t, err, "fallback broadcaster 1")
+				require.False(t, sub.Accepted)
+				require.Zero(t, sub.HSubmit)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.True(t, sub.Accepted)
+			require.Equal(t, 1, sub.AcceptedBy)
+			require.Equal(t, int64(40), sub.HSubmit)
+		})
+	}
+
+	// the node's own acceptance needs no check
+	primary := &fakeBtcProvider{tip: 3, statusErr: errors.New("never asked")}
+	ops, _ := newTestBtcOps(t, primary)
+
+	require.NoError(t, sendBtc(t, ops, f))
+
+	sub, err := ops.store.Get()
+	require.NoError(t, err)
+	require.Equal(t, 0, sub.AcceptedBy)
+}
+
+// AD-1274: an acceptance proves that the inputs exist, so it clears an earlier Conflict.
+func TestBitcoinSendTxAcceptanceClearsConflict(t *testing.T) {
+	t.Parallel()
+
+	f := newBtcFixture(t)
+	node := &fakeBtcProvider{tip: 10, broadcast: func(*wire.MsgTx) error { return errMissingInputs }}
+	ops, _ := newTestBtcOps(t, node)
+
+	require.Error(t, sendBtc(t, ops, f))
+
+	sub, err := ops.store.Get()
+	require.NoError(t, err)
+	require.True(t, sub.Conflict)
+
+	node.broadcast = nil
+
+	require.NoError(t, sendBtc(t, ops, f))
+
+	sub, err = ops.store.Get()
+	require.NoError(t, err)
+	require.True(t, sub.Accepted)
+	require.False(t, sub.Conflict)
+}
+
+// AD-1274: the Error log (and the metric) happen once per batch tx, later polls log a Warn.
+func TestBitcoinSendTxConflictIsReportedOncePerBatch(t *testing.T) {
+	t.Parallel()
+
+	f := newBtcFixture(t)
+	node := &fakeBtcProvider{tip: 10, broadcast: func(*wire.MsgTx) error { return errMissingInputs }}
+	ops, logs := newTestBtcOps(t, node)
+
+	for range 3 {
+		require.Error(t, sendBtc(t, ops, f))
+	}
+
+	require.Equal(t, 1, strings.Count(logs.String(), "[ERROR]"))
+	require.Equal(t, 2, strings.Count(logs.String(), "inputs still missing or spent"))
+}
+
+// AD-1274: after Close, SendTx is a clean error and does not touch the closed store.
+func TestBitcoinSendTxAfterClose(t *testing.T) {
+	t.Parallel()
+
+	f := newBtcFixture(t)
+	node := &fakeBtcProvider{tip: 10}
+	ops, _ := newTestBtcOps(t, node)
+
+	require.NoError(t, ops.Close())
+	require.NoError(t, ops.Close(), "closing twice is fine")
+	require.ErrorIs(t, sendBtc(t, ops, f), errBitcoinRelayerClosed)
+	require.Empty(t, node.sent)
 }
 
 // AD-1274: no node answers the tip, the broadcast still goes out and H_submit stays unknown (0).
@@ -598,7 +780,8 @@ func TestBitcoinSendTxStoresRecordBeforeBroadcast(t *testing.T) {
 		sub, err := ops.store.Get()
 		require.NoError(t, err)
 		require.NotNil(t, sub, "the pending record exists when the node is called")
-		require.Equal(t, int64(77), sub.HSubmit)
+		require.Equal(t, int64(77), sub.AttemptHeight)
+		require.Zero(t, sub.HSubmit)
 		require.False(t, sub.Accepted)
 
 		return nil
@@ -638,7 +821,9 @@ func TestBitcoinRejectionReason(t *testing.T) {
 		"sendrawtransaction: rpc error -26: txn-mempool-conflict":    "mempool conflict",
 		"sendrawtransaction: rpc error -26: mempool min fee not met": "fee too low",
 		"sendrawtransaction: rpc error -26: min relay fee not met":   "fee too low",
+		"sendrawtransaction: rpc error -26: insufficient fee":        "fee too low",
 		"sendrawtransaction: rpc error -26":                          "unknown",
+		"sendrawtransaction: rpc error -26: feed bad-txns-nonfinal":  "unknown",
 	} {
 		require.Contains(t, rejectionReason(errors.New(msg)), want, msg)
 	}
@@ -672,7 +857,8 @@ func TestBitcoinSendTxUsesFallbackBroadcasters(t *testing.T) {
 	t.Run("primary fails, fallback takes it", func(t *testing.T) {
 		t.Parallel()
 
-		primary := &fakeBtcProvider{tip: 5, broadcast: func(*wire.MsgTx) error { return errors.New("timeout") }}
+		primary := &fakeBtcProvider{tip: 5, broadcast: func(*wire.MsgTx) error { return errors.New("timeout") },
+			status: provider.TxStatus{State: provider.TxStateMempool}}
 		fb1 := &fakeBtcProvider{broadcast: func(*wire.MsgTx) error { return errors.New("502") }}
 		fb2 := &fakeBtcProvider{}
 		ops, _ := newTestBtcOps(t, primary, fb1, fb2)
@@ -813,7 +999,7 @@ func TestBitcoinSubmissionStorePersists(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, got)
 
-	want := &BitcoinSubmission{BatchID: 3, TxID: "aa", HSubmit: 9, RawTx: []byte{1}, CancelRawTx: []byte{2}}
+	want := &BitcoinSubmission{BatchID: 3, TxID: "aa", Accepted: true, HSubmit: 9, RawTx: []byte{1}, CancelRawTx: []byte{2}}
 	require.NoError(t, store.Put(want))
 	require.NoError(t, store.Close())
 
@@ -984,8 +1170,8 @@ func TestBitcoinSubmissionStoreReplacesDifferentBatch(t *testing.T) {
 
 	defer store.Close()
 
-	require.NoError(t, store.Put(&BitcoinSubmission{BatchID: 1, TxID: "aa", HSubmit: 10}))
-	require.NoError(t, store.Put(&BitcoinSubmission{BatchID: 2, TxID: "bb", HSubmit: 20}))
+	require.NoError(t, store.Put(&BitcoinSubmission{BatchID: 1, TxID: "aa", Accepted: true, HSubmit: 10}))
+	require.NoError(t, store.Put(&BitcoinSubmission{BatchID: 2, TxID: "bb", Accepted: true, HSubmit: 20}))
 
 	got, err := store.Get()
 	require.NoError(t, err)
@@ -993,7 +1179,7 @@ func TestBitcoinSubmissionStoreReplacesDifferentBatch(t *testing.T) {
 	require.Equal(t, int64(20), got.HSubmit)
 
 	// the same batch under another txid (re-signed) is a new submission too
-	require.NoError(t, store.Put(&BitcoinSubmission{BatchID: 2, TxID: "cc", HSubmit: 30}))
+	require.NoError(t, store.Put(&BitcoinSubmission{BatchID: 2, TxID: "cc", Accepted: true, HSubmit: 30}))
 
 	got, err = store.Get()
 	require.NoError(t, err)
@@ -1040,4 +1226,42 @@ func TestBitcoinChainOperationsClose(t *testing.T) {
 
 	_, err := ops.store.Get()
 	require.Error(t, err, "the store is closed")
+}
+
+// AD-1274: a later attempt never loses the acceptance or the first H_submit of the same tx.
+func TestBitcoinSubmissionStoreKeepsAcceptance(t *testing.T) {
+	t.Parallel()
+
+	store, err := NewBitcoinSubmissionStore(filepath.Join(t.TempDir(), "s.db"), "btc")
+	require.NoError(t, err)
+
+	defer store.Close()
+
+	// a height taken before the acceptance is dropped
+	pending := &BitcoinSubmission{BatchID: 1, TxID: "aa", HSubmit: 5, AttemptHeight: 5, Conflict: true}
+	require.NoError(t, store.Put(pending))
+	require.Zero(t, pending.HSubmit)
+	require.False(t, pending.Accepted)
+
+	require.NoError(t, store.Put(&BitcoinSubmission{BatchID: 1, TxID: "aa", Accepted: true, AcceptedBy: 0,
+		HSubmit: 10, Conflict: true}))
+
+	later := &BitcoinSubmission{BatchID: 1, TxID: "aa", AttemptHeight: 14, Conflict: true}
+	require.NoError(t, store.Put(later))
+	require.True(t, later.Accepted, "the merged record is written back")
+
+	got, err := store.Get()
+	require.NoError(t, err)
+	require.True(t, got.Accepted)
+	require.Equal(t, int64(10), got.HSubmit)
+	require.Equal(t, int64(14), got.AttemptHeight)
+	require.False(t, got.Conflict)
+
+	// a second acceptance does not move the first height
+	require.NoError(t, store.Put(&BitcoinSubmission{BatchID: 1, TxID: "aa", Accepted: true, AcceptedBy: 2, HSubmit: 20}))
+
+	got, err = store.Get()
+	require.NoError(t, err)
+	require.Equal(t, int64(10), got.HSubmit)
+	require.Equal(t, 0, got.AcceptedBy)
 }

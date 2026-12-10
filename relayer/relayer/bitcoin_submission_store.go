@@ -23,13 +23,22 @@ type BitcoinSubmission struct {
 	BatchID uint64 `json:"batchId"`
 	// TxID is the txid (hex) of the batch transaction b.
 	TxID string `json:"txId"`
-	// HSubmit is the height of the chain tip when the batch was first submitted; 0 when no node
-	// could tell it yet.
-	HSubmit int64 `json:"hSubmit"`
-	// Accepted is set once a broadcaster took b (or already knew it). A record written before the
-	// broadcast has it unset.
+	// Accepted is set once a broadcaster took b (or already knew it), and, for a fallback, the
+	// node itself knows b. false means UNKNOWN, not rejected: a record written before the
+	// broadcast, or after an attempt that failed, has it unset.
 	Accepted bool `json:"accepted,omitempty"`
-	// Conflict is set when a node reported that inputs of b are missing or spent.
+	// AcceptedBy is the index of the broadcaster that accepted b (0 is the node, 1.. the
+	// fallbacks); meaningful only when Accepted.
+	AcceptedBy int `json:"acceptedBy,omitempty"`
+	// HSubmit is the height of the node's chain tip at the FIRST acceptance of b. It is set only
+	// together with Accepted, from the primary node only, and never changes afterwards. 0 means
+	// UNKNOWN (the node did not answer the tip): the stuck-tx routine fills it from its own node.
+	HSubmit int64 `json:"hSubmit"`
+	// AttemptHeight is the height the node reported at the latest attempt; informational, it is
+	// not an acceptance height and the stuck-tx routine must not use it as HSubmit.
+	AttemptHeight int64 `json:"attemptHeight,omitempty"`
+	// Conflict is set when a node reported that inputs of b are missing or spent. An acceptance
+	// clears it: it proves that the inputs exist.
 	Conflict bool `json:"conflict,omitempty"`
 	// RawTx is the signed batch transaction b (witness serialization).
 	RawTx []byte `json:"rawTx"`
@@ -94,9 +103,11 @@ func (s *BitcoinSubmissionStore) Get() (*BitcoinSubmission, error) {
 	return result, nil
 }
 
-// Put stores the submission. The record of the same batch transaction keeps its first known
-// HSubmit: a retry, or the update after the broadcast, must not push the boost and cancel heights
-// forward.
+// Put stores the submission and writes the merged record back into sub. For the same batch and
+// txid as the stored record, an acceptance is never lost and its height is never replaced: the
+// first accepted HSubmit and AcceptedBy are kept, a later attempt only updates AttemptHeight.
+// A record that is not accepted carries no HSubmit (a height taken before an acceptance is
+// not one), and an accepted one carries no Conflict.
 func (s *BitcoinSubmissionStore) Put(sub *BitcoinSubmission) error {
 	return s.db.Update(func(tx *bbolt.Tx) error {
 		bucket := tx.Bucket(bitcoinSubmissionBucket)
@@ -108,9 +119,15 @@ func (s *BitcoinSubmissionStore) Put(sub *BitcoinSubmission) error {
 				return fmt.Errorf("could not read previous bitcoin submission: %w", err)
 			}
 
-			if prev.BatchID == sub.BatchID && prev.TxID == sub.TxID && prev.HSubmit > 0 {
-				sub.HSubmit = prev.HSubmit
+			if prev.BatchID == sub.BatchID && prev.TxID == sub.TxID && prev.Accepted {
+				sub.Accepted, sub.AcceptedBy, sub.HSubmit = true, prev.AcceptedBy, prev.HSubmit
 			}
+		}
+
+		if !sub.Accepted {
+			sub.HSubmit, sub.AcceptedBy = 0, 0
+		} else {
+			sub.Conflict = false
 		}
 
 		raw, err := json.Marshal(sub)

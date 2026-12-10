@@ -53,6 +53,9 @@ type BitcoinChainOperations struct {
 	assemble       assembleFunc
 	logger         hclog.Logger
 
+	closeMu sync.RWMutex
+	closed  bool
+
 	balanceMu  sync.Mutex
 	balance    *big.Int
 	balanceAt  time.Time
@@ -181,15 +184,34 @@ func (o *BitcoinChainOperations) GetRelayerBalance(ctx context.Context) (*big.In
 	return new(big.Int).Set(wei), nil
 }
 
-// Close releases the submission store.
+// Close waits for a SendTx in flight, then releases the submission store. A later SendTx
+// returns errBitcoinRelayerClosed.
 func (o *BitcoinChainOperations) Close() error {
+	o.closeMu.Lock()
+	defer o.closeMu.Unlock()
+
+	if o.closed {
+		return nil
+	}
+
+	o.closed = true
+
 	return o.store.Close()
 }
+
+var errBitcoinRelayerClosed = errors.New("bitcoin relayer is shutting down")
 
 // SendTx implements core.ChainOperations.
 func (o *BitcoinChainOperations) SendTx(
 	ctx context.Context, _ eth.IBridgeSmartContract, data *eth.ConfirmedBatch,
 ) error {
+	o.closeMu.RLock()
+	defer o.closeMu.RUnlock()
+
+	if o.closed {
+		return errBitcoinRelayerClosed
+	}
+
 	o.logger.Debug("confirmed batch - sending tx", "batchID", data.ID)
 
 	if len(data.Signatures) != len(data.FeeSignatures) {
@@ -230,22 +252,32 @@ func (o *BitcoinChainOperations) SendTx(
 		}
 	}
 
-	// The record is written before the broadcast, so a crash after a successful broadcast
-	// keeps the first H_submit (the store keeps the stored one for the same batch tx).
-	// The height read here is never above the real one, so a boost is at most a block early.
-	if height, ok := o.tipHeight(ctx); ok {
-		submission.HSubmit = height
+	// Heights come from the node only: a fallback may be a third party that reports any
+	// height, and the boost and cancel heights are counted from this one.
+	if height, ok := o.primaryTip(ctx); ok {
+		submission.AttemptHeight = height
 	}
+
+	// The record is written before the broadcast, so a crash after a successful broadcast
+	// leaves the signed transactions for the stuck-tx routine. It is not accepted yet and
+	// carries no H_submit; an earlier acceptance of the same batch tx is kept by the store.
+	prev, err := o.store.Get()
+	if err != nil {
+		return err
+	}
+
+	conflictKnown := prev != nil && prev.BatchID == submission.BatchID &&
+		prev.TxID == submission.TxID && prev.Conflict
 
 	if err := o.store.Put(submission); err != nil {
 		return fmt.Errorf("failed to store submission: %w", err)
 	}
 
-	outcome, err := o.broadcast(ctx, signed)
-	submission.Conflict = outcome.conflict
-
+	outcome, err := o.broadcast(ctx, signed, !conflictKnown)
 	if err != nil {
-		// the record stays (Accepted false) for the stuck-tx routine
+		submission.Conflict = outcome.conflict
+
+		// the record stays, with Accepted false (unknown), for the stuck-tx routine
 		if storeErr := o.store.Put(submission); storeErr != nil {
 			o.logger.Error("confirmed batch - failed to store submission", "batchID", data.ID, "err", storeErr)
 		}
@@ -253,26 +285,23 @@ func (o *BitcoinChainOperations) SendTx(
 		return err
 	}
 
-	submission.Accepted = true
+	// H_submit is the height at the FIRST acceptance (the store keeps the first one).
+	// If the node cannot tell the tip now, the height of this attempt is used (it is not above
+	// the real one); with neither, it stays 0 for the stuck-tx routine to fill.
+	submission.Accepted, submission.AcceptedBy = true, outcome.acceptedBy
 
-	// no node answered the tip before the broadcast: take it now, else keep what is stored
-	if submission.HSubmit == 0 {
-		if height, ok := o.tipHeight(ctx); ok {
-			submission.HSubmit = height
-		}
+	if height, ok := o.primaryTip(ctx); ok {
+		submission.HSubmit = height
+	} else {
+		submission.HSubmit = submission.AttemptHeight
 	}
 
 	if err := o.store.Put(submission); err != nil {
 		return fmt.Errorf("failed to store submission: %w", err)
 	}
 
-	stored, err := o.store.Get()
-	if err != nil {
-		return err
-	}
-
 	o.logger.Info("confirmed batch - tx submitted", "batchID", data.ID, "txid", submission.TxID,
-		"hSubmit", stored.HSubmit, "acceptedBy", outcome.acceptedBy)
+		"hSubmit", submission.HSubmit, "acceptedBy", submission.AcceptedBy)
 
 	return nil
 }
@@ -282,19 +311,17 @@ func (o *BitcoinChainOperations) providers() []provider.ITxProvider {
 	return append([]provider.ITxProvider{o.provider}, o.fallbacks...)
 }
 
-// tipHeight returns the height of the node's tip, or of the first fallback that answers when the
-// node does not. ok is false when none does; that is not an error, the broadcast goes on.
-func (o *BitcoinChainOperations) tipHeight(ctx context.Context) (height int64, ok bool) {
-	for i, p := range o.providers() {
-		tip, err := p.GetTip(ctx)
-		if err == nil {
-			return tip.Height, true
-		}
+// primaryTip returns the height of the node's tip. ok is false when it does not answer; that is
+// not an error, the broadcast goes on.
+func (o *BitcoinChainOperations) primaryTip(ctx context.Context) (height int64, ok bool) {
+	tip, err := o.provider.GetTip(ctx)
+	if err != nil {
+		o.logger.Warn("confirmed batch - tip not available", "err", err)
 
-		o.logger.Warn("confirmed batch - tip not available", "provider", i, "err", err)
+		return 0, false
 	}
 
-	return 0, false
+	return tip.Height, true
 }
 
 // decodeWitnesses collects every non-empty witness of both arrays. A blob that does not decode
@@ -373,16 +400,23 @@ type broadcastOutcome struct {
 }
 
 // broadcast sends tx through the node and then the fallback broadcasters, until one takes it.
-// "Already known" and "already in chain" count as success, from any broadcaster: the tx is on
-// the network. The accepting broadcaster is logged.
+// "Already known" and "already in chain" count as acceptance. The node's own acceptance is
+// success. A fallback's acceptance is success only when the node itself knows the tx (mempool or
+// mined, GetTxStatus: getmempoolentry, then getrawtransaction): a fallback is a third party, and
+// success moves the relayer on to the next batch. When the node does not know it yet, an error
+// is returned and the next poll retries, which is harmless as the tx is on the network when the
+// fallback was honest.
 //
 // "Inputs missing or spent" is NOT success (ADR-6, agent/05 section 4.1, 6.4). It is either a
 // real conflict, in which case the oracle files a batch failure claim and Blade replaces the
 // confirmed batch, so retrying the old one costs one failed RPC per poll, or a false one (a node
 // that lags behind, a fallback that lies, a timeout of the node followed by a fallback's
-// answer), which must never end the batch. So it is an error, it is counted in telemetry and
-// logged at Error level, and the next broadcaster is still tried.
-func (o *BitcoinChainOperations) broadcast(ctx context.Context, tx *wire.MsgTx) (broadcastOutcome, error) {
+// answer), which must never end the batch. So it is an error and the next broadcaster is still
+// tried. The Error log and the telemetry counter happen once per batch (reportConflict), later
+// polls log a Warn.
+func (o *BitcoinChainOperations) broadcast(
+	ctx context.Context, tx *wire.MsgTx, reportConflict bool,
+) (broadcastOutcome, error) {
 	outcome := broadcastOutcome{acceptedBy: -1}
 	txid := tx.TxHash().String()
 
@@ -392,14 +426,18 @@ func (o *BitcoinChainOperations) broadcast(ctx context.Context, tx *wire.MsgTx) 
 		_, err := p.Broadcast(ctx, tx)
 
 		switch {
-		case err == nil:
-			o.logger.Info("confirmed batch - tx accepted", "txid", txid, "broadcaster", i)
+		case err == nil, errors.Is(err, provider.ErrAlreadyKnown), errors.Is(err, provider.ErrAlreadyInChain):
+			o.logger.Info("confirmed batch - tx accepted", "txid", txid, "broadcaster", i, "result", err)
 
-			outcome.acceptedBy = i
+			if i > 0 {
+				if verifyErr := o.nodeKnows(ctx, tx); verifyErr != nil {
+					o.logger.Warn("confirmed batch - a fallback accepted the tx, the node does not know it yet",
+						"txid", txid, "broadcaster", i, "err", verifyErr)
 
-			return outcome, nil
-		case errors.Is(err, provider.ErrAlreadyKnown), errors.Is(err, provider.ErrAlreadyInChain):
-			o.logger.Info("confirmed batch - tx already known to the node", "txid", txid, "broadcaster", i)
+					return outcome, fmt.Errorf("batch tx %s: accepted by fallback broadcaster %d, "+
+						"not yet confirmed by the node: %w", txid, i, verifyErr)
+				}
+			}
 
 			outcome.acceptedBy = i
 
@@ -407,8 +445,13 @@ func (o *BitcoinChainOperations) broadcast(ctx context.Context, tx *wire.MsgTx) 
 		case errors.Is(err, provider.ErrMissingInputs):
 			outcome.conflict = true
 
-			o.logger.Error("confirmed batch - inputs missing or spent, the batch conflicts with another tx",
-				"txid", txid, "broadcaster", i, "err", err)
+			if reportConflict {
+				o.logger.Error("confirmed batch - inputs missing or spent, the batch conflicts with another tx",
+					"txid", txid, "broadcaster", i, "err", err)
+			} else {
+				o.logger.Warn("confirmed batch - inputs still missing or spent",
+					"txid", txid, "broadcaster", i, "err", err)
+			}
 
 			errs = append(errs, err)
 		default:
@@ -420,13 +463,31 @@ func (o *BitcoinChainOperations) broadcast(ctx context.Context, tx *wire.MsgTx) 
 	}
 
 	if outcome.conflict {
-		telemetry.UpdateRelayerBitcoinConflict(o.chainID)
+		if reportConflict {
+			telemetry.UpdateRelayerBitcoinConflict(o.chainID)
+		}
 
 		return outcome, fmt.Errorf("batch tx %s: inputs missing or spent, conflict with another transaction: %w",
 			txid, errors.Join(errs...))
 	}
 
 	return outcome, fmt.Errorf("failed to broadcast batch tx: %w", errors.Join(errs...))
+}
+
+var errNodeDoesNotKnowTx = errors.New("the node does not know the transaction")
+
+// nodeKnows checks that the node has tx in its mempool or in a block.
+func (o *BitcoinChainOperations) nodeKnows(ctx context.Context, tx *wire.MsgTx) error {
+	status, err := o.provider.GetTxStatus(ctx, tx.TxHash())
+	if err != nil {
+		return err
+	}
+
+	if status.State == provider.TxStateNotFound {
+		return errNodeDoesNotKnowTx
+	}
+
+	return nil
 }
 
 // rejectionReason names why a node refused a transaction, from the message of its error, for
@@ -437,7 +498,8 @@ func rejectionReason(err error) string {
 	switch {
 	case strings.Contains(msg, "mempool-conflict"):
 		return "mempool conflict: an input is spent by another transaction in the mempool"
-	case strings.Contains(msg, "fee"):
+	case strings.Contains(msg, "min relay fee"), strings.Contains(msg, "mempool min fee"),
+		strings.Contains(msg, "insufficient fee"):
 		return "fee too low"
 	case errors.Is(err, provider.ErrRejected):
 		return "rejected by node policy"
