@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,6 +25,7 @@ const telemetryCloseTimeout = 5 * time.Second
 type RelayerManagerImpl struct {
 	config          *core.RelayerManagerConfiguration
 	cardanoRelayers []core.Relayer
+	operations      map[string]core.ChainOperations
 	telemetry       *telemetry.Telemetry
 	telemetryWorker *TelemetryWorker
 	cancelCtx       context.CancelFunc
@@ -81,6 +83,7 @@ func NewRelayerManager(
 	return &RelayerManagerImpl{
 		config:          config,
 		cardanoRelayers: relayers,
+		operations:      operations,
 		telemetry:       telemetry.NewTelemetry(config.Telemetry, logger.Named("telemetry")),
 		telemetryWorker: NewTelemetryWorker(
 			operations, config.Telemetry.PullTime, logger.Named("telemetry_worker")),
@@ -109,6 +112,15 @@ func (rm *RelayerManagerImpl) Start() error {
 
 func (rm *RelayerManagerImpl) Stop() error {
 	rm.cancelCtx()
+
+	// chain operations that hold resources (the Bitcoin submission store) release them
+	for chainID, ops := range rm.operations {
+		if closer, ok := ops.(io.Closer); ok {
+			if err := closer.Close(); err != nil {
+				rm.logger.Error("failed to close chain operations", "chain", chainID, "err", err)
+			}
+		}
+	}
 
 	if rm.telemetry.IsEnabled() {
 		ctx, cancelCtx := context.WithTimeout(context.Background(), telemetryCloseTimeout)

@@ -88,6 +88,8 @@ func GetChainSpecificOperations(
 		return NewEVMChainOperations(config.ChainSpecific, config.ChainID, chain.AddressMultisig, logger)
 	case common.ChainTypeSolanaStr:
 		return NewSolanaChainOperations(config, logger)
+	case common.ChainTypeBitcoinStr:
+		return NewBitcoinChainOperations(config, logger)
 	default:
 		return nil, fmt.Errorf("unknown chain type: %s", config.ChainType)
 	}
