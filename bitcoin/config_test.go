@@ -135,7 +135,10 @@ func TestValidateBounds(t *testing.T) {
 		"node url empty":                {func(c *BitcoinChainConfig) { c.NodeRPC.URL = "" }, "nodeRpc.url"},
 		"node url scheme":               {func(c *BitcoinChainConfig) { c.NodeRPC.URL = "ftp://host" }, "nodeRpc.url"},
 		"node user without password":    {func(c *BitcoinChainConfig) { c.NodeRPC.Password = "" }, "together"},
-		"node user and cookie":          {func(c *BitcoinChainConfig) { c.NodeRPC.CookieFile = "/x/.cookie" }, "either"},
+		"fallback url scheme": {func(c *BitcoinChainConfig) {
+			c.FallbackBroadcasters = []NodeRPC{{URL: "http://127.0.0.1:1"}, {URL: "ftp://host"}}
+		}, "fallbackBroadcasters[1]"},
+		"node user and cookie": {func(c *BitcoinChainConfig) { c.NodeRPC.CookieFile = "/x/.cookie" }, "either"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

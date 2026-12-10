@@ -110,6 +110,9 @@ type BitcoinChainConfig struct {
 	Network string `json:"network"`
 	// NodeRPC is the Bitcoin node endpoint. LOCAL.
 	NodeRPC NodeRPC `json:"nodeRpc"`
+	// FallbackBroadcasters are optional extra endpoints the relayer tries, in order, when
+	// NodeRPC does not accept a batch transaction (sendrawtransaction only). LOCAL.
+	FallbackBroadcasters []NodeRPC `json:"fallbackBroadcasters,omitempty"`
 	// AnchorConfig is where the indexer starts. LOCAL, but all validators must reach the same
 	// view of the chain from it.
 	AnchorConfig AnchorConfig `json:"anchorConfig"`
@@ -292,6 +295,12 @@ func (config BitcoinChainConfig) Validate() error {
 
 	if err := config.NodeRPC.validate(); err != nil {
 		return err
+	}
+
+	for i, fb := range config.FallbackBroadcasters {
+		if err := fb.validate(); err != nil {
+			return fmt.Errorf("fallbackBroadcasters[%d]: %w", i, err)
+		}
 	}
 
 	if err := config.FeeRate.validate(); err != nil {
