@@ -23,6 +23,7 @@ type IBridgeSmartContract interface {
 	SubmitSignedBatch(ctx context.Context, signedBatch SignedBatch, gasLimit uint64) error
 	SubmitSignedBatchEVM(ctx context.Context, signedBatch SignedBatch, gasLimit uint64) error
 	SubmitSignedBatchSolana(ctx context.Context, signedBatch SignedBatch, gasLimit uint64) error
+	SubmitSignedBatchBitcoin(ctx context.Context, signedBatch SignedBatch, gasLimit uint64) error
 	ShouldCreateBatch(ctx context.Context, destinationChain string) (bool, error)
 	GetConfirmedTransactions(ctx context.Context, destinationChain string) ([]ConfirmedTransaction, error)
 	GetLastObservedBlock(ctx context.Context, destinationChain string) (CardanoBlock, error)
@@ -164,6 +165,53 @@ func (bsc *BridgeSmartContractImpl) SubmitSignedBatchSolana(
 		}
 
 		return fmt.Errorf("error while SendTx SubmitSignedBatchSolana: %w", bsc.ethHelper.ProcessError(err))
+	}
+
+	return nil
+}
+
+func (bsc *BridgeSmartContractImpl) SubmitSignedBatchBitcoin(
+	ctx context.Context, signedBatch SignedBatch, gasLimit uint64,
+) error {
+	return bsc.sendSignedBatch(ctx, "SubmitSignedBatchBitcoin", gasLimit,
+		func(contract *contractbinding.BridgeContract, opts *bind.TransactOpts) (*types.Transaction, error) {
+			return contract.SubmitSignedBatchBitcoin(opts, signedBatch)
+		})
+}
+
+// sendSignedBatch is the common part of the submit functions: it binds the contract, sends the
+// transaction built by submit and reports the failed receipt.
+func (bsc *BridgeSmartContractImpl) sendSignedBatch(
+	ctx context.Context, name string, gasLimit uint64,
+	submit func(*contractbinding.BridgeContract, *bind.TransactOpts) (*types.Transaction, error),
+) error {
+	ethTxHelper, err := bsc.ethHelper.GetEthHelper()
+	if err != nil {
+		return fmt.Errorf("error while GetEthHelper: %w", err)
+	}
+
+	contract, err := contractbinding.NewBridgeContract(bsc.smartContractAddress, ethTxHelper.GetClient())
+	if err != nil {
+		return fmt.Errorf("error while NewBridgeContract: %w", bsc.ethHelper.ProcessError(err))
+	}
+
+	receipt, err := bsc.ethHelper.SendTx(ctx, func(opts *bind.TransactOpts) (*types.Transaction, error) {
+		opts.GasLimit = gasLimit
+
+		return submit(contract, opts)
+	})
+	if err != nil {
+		if receipt != nil {
+			bsc.ethHelper.logger.Error(name+" tx failed",
+				"txHash", receipt.TxHash.String(),
+				"status", receipt.Status,
+				"block", receipt.BlockNumber,
+				"gasUsed", receipt.GasUsed,
+				"logsCount", len(receipt.Logs),
+			)
+		}
+
+		return fmt.Errorf("error while SendTx %s: %w", name, bsc.ethHelper.ProcessError(err))
 	}
 
 	return nil
