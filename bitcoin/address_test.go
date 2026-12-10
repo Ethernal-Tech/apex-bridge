@@ -3,7 +3,6 @@ package bitcointx
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"github.com/btcsuite/btcd/chaincfg/v2"
 	"testing"
 
 	btccommon "github.com/Ethernal-Tech/bitcoin-infrastructure/common"
@@ -11,6 +10,7 @@ import (
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/stretchr/testify/require"
 )
