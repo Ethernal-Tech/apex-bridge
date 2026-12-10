@@ -131,7 +131,12 @@ func (b *BatcherImpl) execute(ctx context.Context) (uint64, error) {
 			b.config.Chain.ChainID, err)
 	}
 
-	if generatedBatchData.TxHash == b.lastBatch.txHash {
+	batchKey := generatedBatchData.TxHash
+	if keyer, ok := b.operations.(core.BatchKeyer); ok {
+		batchKey = keyer.BatchKey(generatedBatchData)
+	}
+
+	if batchKey == b.lastBatch.txHash {
 		// there is nothing different to submit
 		b.logger.Debug("generated batch is the same as the previous one",
 			"batchID", batchID, "txHash", b.lastBatch.txHash,
@@ -177,7 +182,7 @@ func (b *BatcherImpl) execute(ctx context.Context) (uint64, error) {
 	// update last batch data
 	b.lastBatch = lastBatchData{
 		id:     batchID,
-		txHash: generatedBatchData.TxHash,
+		txHash: batchKey,
 	}
 
 	return batchID, nil
