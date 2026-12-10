@@ -10,9 +10,12 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
 	"github.com/Ethernal-Tech/apex-bridge/common"
@@ -207,6 +210,8 @@ func newTestBtcOps(t *testing.T, primary *fakeBtcProvider, fallbacks ...provider
 		store:          store,
 		assemble:       btcwallet.AssembleTxWitnessesWithReport,
 		logger:         hclog.New(&hclog.LoggerOptions{Output: logs, Level: hclog.Trace}),
+		balanceTTL:     time.Minute,
+		now:            time.Now,
 	}, logs
 }
 
@@ -249,6 +254,7 @@ func TestBitcoinSendTxAssemblesSignaturesAndFeeSignatures(t *testing.T) {
 	require.Equal(t, f.batch.TxHash().String(), sub.TxID)
 	require.Equal(t, int64(880_123), sub.HSubmit)
 	require.False(t, sub.Conflict)
+	require.True(t, sub.Accepted)
 
 	var stored, cancel wire.MsgTx
 
@@ -446,25 +452,87 @@ func TestBitcoinSendTxAlreadyKnownIsSuccess(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, sub)
 			require.False(t, sub.Conflict)
+			require.True(t, sub.Accepted)
+			require.Equal(t, int64(5), sub.HSubmit)
 		})
 	}
 }
 
-func TestBitcoinSendTxMissingInputsIsLoggedConflict(t *testing.T) {
+var errMissingInputs = fmt.Errorf("sendrawtransaction: bad-txns-inputs-missingorspent: %w", provider.ErrMissingInputs)
+
+func sendBtc(t *testing.T, ops *BitcoinChainOperations, f *btcFixture) error {
+	t.Helper()
+
+	return ops.SendTx(context.Background(), nil, f.confirmed(t, []int{0, 1, 2}, []int{0, 1, 2}))
+}
+
+// AD-1274: "inputs missing or spent" must not end the batch. A false conflict (lagging node, lying
+// fallback) would otherwise mark a batch that is not on the network as submitted.
+func TestBitcoinSendTxMissingInputsIsAnError(t *testing.T) {
 	t.Parallel()
 
 	f := newBtcFixture(t)
-	node := &fakeBtcProvider{tip: 5, broadcast: func(*wire.MsgTx) error {
-		return fmt.Errorf("sendrawtransaction: bad-txns-inputs-missingorspent: %w", provider.ErrMissingInputs)
-	}}
-	ops, logs := newTestBtcOps(t, node)
+	timeout := func(*wire.MsgTx) error { return errors.New("timeout") }
+	missing := func(*wire.MsgTx) error { return errMissingInputs }
 
-	require.NoError(t, ops.SendTx(context.Background(), nil, f.confirmed(t, []int{0, 1, 2}, []int{0, 1, 2})))
-	require.Contains(t, logs.String(), "conflicts with another tx")
+	for name, tc := range map[string]struct {
+		primary, fallback func(*wire.MsgTx) error
+		conflict          bool
+	}{
+		"primary missing, no fallback":      {primary: missing, conflict: true},
+		"primary timeout, fallback missing": {primary: timeout, fallback: missing, conflict: true},
+		"primary missing, fallback errors":  {primary: missing, fallback: timeout, conflict: true},
+		"all missing":                       {primary: missing, fallback: missing, conflict: true},
+		"all time out":                      {primary: timeout, fallback: timeout},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			primary := &fakeBtcProvider{tip: 5, broadcast: tc.primary}
+
+			var fallbacks []provider.ITxProvider
+			if tc.fallback != nil {
+				fallbacks = append(fallbacks, &fakeBtcProvider{tip: 5, broadcast: tc.fallback})
+			}
+
+			ops, logs := newTestBtcOps(t, primary, fallbacks...)
+
+			err := sendBtc(t, ops, f)
+			require.Error(t, err, "the batch must not count as submitted")
+
+			sub, getErr := ops.store.Get()
+			require.NoError(t, getErr)
+			require.NotNil(t, sub, "the record is kept for the stuck-tx routine")
+			require.False(t, sub.Accepted)
+			require.Equal(t, tc.conflict, sub.Conflict)
+			require.NotEmpty(t, sub.RawTx)
+			require.NotEmpty(t, sub.CancelRawTx)
+			require.Equal(t, int64(5), sub.HSubmit)
+
+			if tc.conflict {
+				require.ErrorContains(t, err, "conflict")
+				require.Contains(t, logs.String(), "[ERROR]")
+				require.Contains(t, logs.String(), "conflicts with another tx")
+			}
+		})
+	}
+}
+
+func TestBitcoinSendTxMissingInputsThenFallbackAccepts(t *testing.T) {
+	t.Parallel()
+
+	f := newBtcFixture(t)
+	primary := &fakeBtcProvider{tip: 5, broadcast: func(*wire.MsgTx) error { return errMissingInputs }}
+	fallback := &fakeBtcProvider{}
+	ops, logs := newTestBtcOps(t, primary, fallback)
+
+	require.NoError(t, sendBtc(t, ops, f))
+	require.Len(t, fallback.sent, 1)
+	require.Contains(t, logs.String(), "tx accepted")
 
 	sub, err := ops.store.Get()
 	require.NoError(t, err)
-	require.True(t, sub.Conflict)
+	require.True(t, sub.Accepted)
 }
 
 func TestBitcoinSendTxBroadcastFailureIsAnError(t *testing.T) {
@@ -474,17 +542,126 @@ func TestBitcoinSendTxBroadcastFailureIsAnError(t *testing.T) {
 	node := &fakeBtcProvider{tip: 5, broadcast: func(*wire.MsgTx) error { return errors.New("connection refused") }}
 	ops, _ := newTestBtcOps(t, node)
 
-	require.ErrorContains(t, ops.SendTx(context.Background(), nil, f.confirmed(t, []int{0, 1, 2}, []int{0, 1, 2})),
-		"connection refused")
+	require.ErrorContains(t, sendBtc(t, ops, f), "connection refused")
 
 	sub, err := ops.store.Get()
 	require.NoError(t, err)
-	require.Nil(t, sub, "a batch that was not submitted is not recorded")
+	require.NotNil(t, sub)
+	require.False(t, sub.Accepted, "a batch that no node took is not marked accepted")
+}
 
-	node.tipErr = errors.New("node down")
+// AD-1274: a primary that is down must not keep the fallbacks from broadcasting.
+func TestBitcoinSendTxPrimaryDownFallbackUp(t *testing.T) {
+	t.Parallel()
 
-	require.ErrorContains(t, ops.SendTx(context.Background(), nil, f.confirmed(t, []int{0, 1, 2}, []int{0, 1, 2})),
-		"failed to get tip")
+	f := newBtcFixture(t)
+	down := func(*wire.MsgTx) error { return errors.New("connection refused") }
+	primary := &fakeBtcProvider{tipErr: errors.New("connection refused"), broadcast: down}
+	fallback := &fakeBtcProvider{tip: 321}
+	ops, _ := newTestBtcOps(t, primary, fallback)
+
+	require.NoError(t, sendBtc(t, ops, f))
+	require.Len(t, fallback.sent, 1)
+
+	sub, err := ops.store.Get()
+	require.NoError(t, err)
+	require.True(t, sub.Accepted)
+	require.Equal(t, int64(321), sub.HSubmit, "the height comes from the first provider that answers")
+}
+
+// AD-1274: no node answers the tip, the broadcast still goes out and H_submit stays unknown (0).
+func TestBitcoinSendTxNoTipAnywhere(t *testing.T) {
+	t.Parallel()
+
+	f := newBtcFixture(t)
+	node := &fakeBtcProvider{tipErr: errors.New("no tip")}
+	ops, _ := newTestBtcOps(t, node)
+
+	require.NoError(t, sendBtc(t, ops, f))
+	require.Len(t, node.sent, 1)
+
+	sub, err := ops.store.Get()
+	require.NoError(t, err)
+	require.Zero(t, sub.HSubmit)
+}
+
+// AD-1274: the record is written before the broadcast, with the first H_submit.
+func TestBitcoinSendTxStoresRecordBeforeBroadcast(t *testing.T) {
+	t.Parallel()
+
+	f := newBtcFixture(t)
+
+	var ops *BitcoinChainOperations
+
+	node := &fakeBtcProvider{tip: 77}
+	node.broadcast = func(*wire.MsgTx) error {
+		sub, err := ops.store.Get()
+		require.NoError(t, err)
+		require.NotNil(t, sub, "the pending record exists when the node is called")
+		require.Equal(t, int64(77), sub.HSubmit)
+		require.False(t, sub.Accepted)
+
+		return nil
+	}
+
+	ops, _ = newTestBtcOps(t, node)
+
+	require.NoError(t, sendBtc(t, ops, f))
+	require.Len(t, node.sent, 1)
+}
+
+// AD-1274: a retry after a crash (or an already-in-chain answer) keeps the stored H_submit.
+func TestBitcoinSendTxAlreadyInChainKeepsStoredHSubmit(t *testing.T) {
+	t.Parallel()
+
+	f := newBtcFixture(t)
+	node := &fakeBtcProvider{tip: 100}
+	ops, _ := newTestBtcOps(t, node)
+
+	cb := f.confirmed(t, []int{0, 1, 2}, []int{0, 1, 2})
+	require.NoError(t, ops.SendTx(context.Background(), nil, cb))
+
+	node.tip = 103
+	node.broadcast = func(*wire.MsgTx) error { return provider.ErrAlreadyInChain }
+
+	require.NoError(t, ops.SendTx(context.Background(), nil, cb))
+
+	sub, err := ops.store.Get()
+	require.NoError(t, err)
+	require.Equal(t, int64(100), sub.HSubmit)
+}
+
+func TestBitcoinRejectionReason(t *testing.T) {
+	t.Parallel()
+
+	for msg, want := range map[string]string{
+		"sendrawtransaction: rpc error -26: txn-mempool-conflict":    "mempool conflict",
+		"sendrawtransaction: rpc error -26: mempool min fee not met": "fee too low",
+		"sendrawtransaction: rpc error -26: min relay fee not met":   "fee too low",
+		"sendrawtransaction: rpc error -26":                          "unknown",
+	} {
+		require.Contains(t, rejectionReason(errors.New(msg)), want, msg)
+	}
+
+	require.Contains(t, rejectionReason(fmt.Errorf("%w: non-standard", provider.ErrRejected)), "policy")
+}
+
+// AD-1274: a mempool conflict is retried (an error), and its reason is in the log.
+func TestBitcoinSendTxMempoolConflictIsRetriedAndNamed(t *testing.T) {
+	t.Parallel()
+
+	f := newBtcFixture(t)
+	node := &fakeBtcProvider{tip: 5, broadcast: func(*wire.MsgTx) error {
+		return errors.New("sendrawtransaction: rpc error -26: txn-mempool-conflict")
+	}}
+	ops, logs := newTestBtcOps(t, node)
+
+	require.Error(t, sendBtc(t, ops, f))
+	require.Contains(t, logs.String(), "mempool conflict")
+
+	sub, err := ops.store.Get()
+	require.NoError(t, err)
+	require.False(t, sub.Conflict, "a mempool conflict is not the missing-inputs conflict")
 }
 
 func TestBitcoinSendTxUsesFallbackBroadcasters(t *testing.T) {
@@ -609,6 +786,19 @@ func TestBitcoinRelayerBalance(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, wei, balance)
 	require.Equal(t, "bcrt1-test", ops.GetRelayerAddress())
+
+	// AD-1274: cached for the TTL, scantxoutset is slow
+	node.utxos = nil
+
+	cached, err := ops.GetRelayerBalance(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, wei, cached)
+
+	ops.now = func() time.Time { return time.Now().UTC().Add(2 * time.Minute) }
+
+	fresh, err := ops.GetRelayerBalance(context.Background())
+	require.NoError(t, err)
+	require.Zero(t, fresh.Sign())
 }
 
 func TestBitcoinSubmissionStorePersists(t *testing.T) {
@@ -637,7 +827,7 @@ func TestBitcoinSubmissionStorePersists(t *testing.T) {
 	require.Equal(t, want, got)
 }
 
-func setupBitcoinRelayerConfig(t *testing.T, nodeURL string) core.ChainConfig {
+func setupBitcoinRelayerConfig(t *testing.T, nodeURL string, fallbacks ...bitcointx.NodeRPC) core.ChainConfig {
 	t.Helper()
 
 	dir := t.TempDir()
@@ -652,11 +842,12 @@ func setupBitcoinRelayerConfig(t *testing.T, nodeURL string) core.ChainConfig {
 	require.NoError(t, err)
 
 	cfg := bitcointx.BitcoinChainConfig{
-		Network:           "regtest",
-		NodeRPC:           bitcointx.NodeRPC{URL: nodeURL, User: "SECRETUSER", Password: "SECRETPASS"},
-		MinFeeForBridging: big.NewInt(10_000_000_000_000),
-		FeeRate:           bitcointx.FeeRate{MaxFeeRateSatPerKvB: 500_000},
-		StuckTx:           bitcointx.StuckTx{MaxBoostFeeRateSatPerKvB: 500_000, MaxBoostFeeSats: 100_000},
+		Network:              "regtest",
+		NodeRPC:              bitcointx.NodeRPC{URL: nodeURL, User: "SECRETUSER", Password: "SECRETPASS"},
+		FallbackBroadcasters: fallbacks,
+		MinFeeForBridging:    big.NewInt(10_000_000_000_000),
+		FeeRate:              bitcointx.FeeRate{MaxFeeRateSatPerKvB: 500_000},
+		StuckTx:              bitcointx.StuckTx{MaxBoostFeeRateSatPerKvB: 500_000, MaxBoostFeeSats: 100_000},
 	}
 	cfg.ApplyDefaults()
 
@@ -690,30 +881,163 @@ func TestGetChainSpecificOperationsBitcoin(t *testing.T) {
 	require.Contains(t, reporter.GetRelayerAddress(), "bcrt1p")
 }
 
+// rpcServer answers every JSON-RPC call by a handler of the method; the id of the request is
+// echoed as a node does.
+func rpcServer(t *testing.T, handle func(method string) (result any, rpcErr map[string]any, status int)) *httptest.Server {
+	t.Helper()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+
+		_ = json.NewDecoder(r.Body).Decode(&req)
+
+		result, rpcErr, status := handle(req.Method)
+
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": result, "error": rpcErr, "id": req.ID})
+	}))
+	t.Cleanup(srv.Close)
+
+	return srv
+}
+
+// AD-1274: nothing of the endpoint (path key, user, password) of the node or of a fallback may
+// reach an error or a log line, on the tip path and on both broadcast Warn paths.
 func TestBitcoinNodeErrorsDoNotLeakTheEndpoint(t *testing.T) {
 	t.Parallel()
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "SECRETPATH SECRETUSER SECRETPASS", http.StatusBadRequest)
-	}))
-	defer srv.Close()
+	secrets := []string{"SECRETPATH", "SECRETUSER", "SECRETPASS", "FBPATH", "FBUSER", "FBPASS"}
+	// a node only knows (and echoes) its own credentials
+	echo, fbEcho := strings.Join(secrets[:3], " "), strings.Join(secrets[3:], " ")
 
-	chainConfig := setupBitcoinRelayerConfig(t, srv.URL+"/SECRETPATH")
+	primary := rpcServer(t, func(method string) (any, map[string]any, int) {
+		if method == "getbestblockhash" {
+			return strings.Repeat("ab", 32), nil, http.StatusOK // the tip call is answered
+		}
+
+		return nil, map[string]any{"code": -26, "message": "rejected " + echo}, http.StatusInternalServerError
+	})
+	fallback := rpcServer(t, func(string) (any, map[string]any, int) {
+		return nil, map[string]any{"code": -26, "message": "rejected " + fbEcho}, http.StatusInternalServerError
+	})
+
+	chainConfig := setupBitcoinRelayerConfig(t, primary.URL+"/SECRETPATH",
+		bitcointx.NodeRPC{URL: fallback.URL + "/FBPATH", User: "FBUSER", Password: "FBPASS"})
 
 	logs := &bytes.Buffer{}
 
 	ops, err := NewBitcoinChainOperations(chainConfig, hclog.New(&hclog.LoggerOptions{Output: logs, Level: hclog.Trace}))
 	require.NoError(t, err)
 
-	defer ops.store.Close()
+	defer ops.Close()
 
-	f := newBtcFixture(t)
-
-	err = ops.SendTx(context.Background(), nil, f.confirmed(t, []int{0, 1, 2}, []int{0, 1, 2}))
+	err = sendBtc(t, ops, newBtcFixture(t))
 	require.Error(t, err)
+	require.Contains(t, logs.String(), "broadcast failed")
 
-	for _, secret := range []string{"SECRETPATH", "SECRETUSER", "SECRETPASS"} {
+	for _, secret := range secrets {
 		require.NotContains(t, err.Error(), secret)
 		require.NotContains(t, logs.String(), secret)
 	}
+}
+
+// AD-1274: the real RPC error of a node that does not know the inputs is mapped by the provider
+// to a conflict, and the relayer does not treat it as success.
+func TestBitcoinMissingInputsRPCErrorThroughProvider(t *testing.T) {
+	t.Parallel()
+
+	node := rpcServer(t, func(method string) (any, map[string]any, int) {
+		if method == "sendrawtransaction" {
+			return nil, map[string]any{"code": -25, "message": "bad-txns-inputs-missingorspent"},
+				http.StatusInternalServerError
+		}
+
+		return nil, map[string]any{"code": -1, "message": "no"}, http.StatusInternalServerError
+	})
+
+	chainConfig := setupBitcoinRelayerConfig(t, node.URL)
+
+	ops, err := NewBitcoinChainOperations(chainConfig, hclog.NewNullLogger())
+	require.NoError(t, err)
+
+	defer ops.Close()
+
+	err = sendBtc(t, ops, newBtcFixture(t))
+	require.ErrorIs(t, err, provider.ErrMissingInputs)
+	require.ErrorContains(t, err, "conflict")
+
+	sub, err := ops.store.Get()
+	require.NoError(t, err)
+	require.True(t, sub.Conflict)
+	require.False(t, sub.Accepted)
+}
+
+// AD-1274: a new batch replaces the record of the previous one, with its own H_submit.
+func TestBitcoinSubmissionStoreReplacesDifferentBatch(t *testing.T) {
+	t.Parallel()
+
+	store, err := NewBitcoinSubmissionStore(filepath.Join(t.TempDir(), "s.db"), "btc")
+	require.NoError(t, err)
+
+	defer store.Close()
+
+	require.NoError(t, store.Put(&BitcoinSubmission{BatchID: 1, TxID: "aa", HSubmit: 10}))
+	require.NoError(t, store.Put(&BitcoinSubmission{BatchID: 2, TxID: "bb", HSubmit: 20}))
+
+	got, err := store.Get()
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), got.BatchID)
+	require.Equal(t, int64(20), got.HSubmit)
+
+	// the same batch under another txid (re-signed) is a new submission too
+	require.NoError(t, store.Put(&BitcoinSubmission{BatchID: 2, TxID: "cc", HSubmit: 30}))
+
+	got, err = store.Get()
+	require.NoError(t, err)
+	require.Equal(t, int64(30), got.HSubmit)
+}
+
+// AD-1274: a database file that another process holds is an error, not a hang.
+func TestBitcoinSubmissionStoreLockedFile(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "s.db")
+
+	first, err := NewBitcoinSubmissionStore(path, "btc")
+	require.NoError(t, err)
+
+	defer first.Close()
+
+	start := time.Now().UTC()
+	_, err = NewBitcoinSubmissionStore(path, "btc")
+	require.ErrorContains(t, err, "could not open bitcoin relayer db")
+	require.Less(t, time.Now().UTC().Sub(start), 10*time.Second)
+
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+}
+
+func TestNewBitcoinChainOperationsRequiresDbsPath(t *testing.T) {
+	t.Parallel()
+
+	chainConfig := setupBitcoinRelayerConfig(t, "http://127.0.0.1:1")
+	chainConfig.DbsPath = ""
+
+	_, err := NewBitcoinChainOperations(chainConfig, hclog.NewNullLogger())
+	require.ErrorContains(t, err, "dbsPath")
+}
+
+func TestBitcoinChainOperationsClose(t *testing.T) {
+	t.Parallel()
+
+	ops, _ := newTestBtcOps(t, &fakeBtcProvider{})
+
+	require.NoError(t, ops.Close())
+
+	_, err := ops.store.Get()
+	require.Error(t, err, "the store is closed")
 }

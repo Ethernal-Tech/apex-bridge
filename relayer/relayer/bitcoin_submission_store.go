@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/btcsuite/btcd/wire/v2"
 	"go.etcd.io/bbolt"
@@ -22,9 +23,13 @@ type BitcoinSubmission struct {
 	BatchID uint64 `json:"batchId"`
 	// TxID is the txid (hex) of the batch transaction b.
 	TxID string `json:"txId"`
-	// HSubmit is the height of the chain tip when the batch was first submitted.
+	// HSubmit is the height of the chain tip when the batch was first submitted; 0 when no node
+	// could tell it yet.
 	HSubmit int64 `json:"hSubmit"`
-	// Conflict is set when the node reported that inputs of b are missing or spent.
+	// Accepted is set once a broadcaster took b (or already knew it). A record written before the
+	// broadcast has it unset.
+	Accepted bool `json:"accepted,omitempty"`
+	// Conflict is set when a node reported that inputs of b are missing or spent.
 	Conflict bool `json:"conflict,omitempty"`
 	// RawTx is the signed batch transaction b (witness serialization).
 	RawTx []byte `json:"rawTx"`
@@ -44,9 +49,11 @@ func NewBitcoinSubmissionStore(filePath, chainID string) (*BitcoinSubmissionStor
 		return nil, fmt.Errorf("could not create db directory: %w", err)
 	}
 
-	db, err := bbolt.Open(filePath, 0o660, nil)
+	// the timeout turns a file that another process holds into an error instead of a hang
+	db, err := bbolt.Open(filePath, 0o600, &bbolt.Options{Timeout: time.Second})
 	if err != nil {
-		return nil, fmt.Errorf("could not open bitcoin relayer db: %w", err)
+		return nil, fmt.Errorf("could not open bitcoin relayer db %s (is another process using it?): %w",
+			filePath, err)
 	}
 
 	err = db.Update(func(tx *bbolt.Tx) error {
@@ -87,8 +94,9 @@ func (s *BitcoinSubmissionStore) Get() (*BitcoinSubmission, error) {
 	return result, nil
 }
 
-// Put stores the submission. The record of the same batch keeps its first HSubmit: a retry of the
-// same batch must not push the boost and cancel heights forward.
+// Put stores the submission. The record of the same batch transaction keeps its first known
+// HSubmit: a retry, or the update after the broadcast, must not push the boost and cancel heights
+// forward.
 func (s *BitcoinSubmissionStore) Put(sub *BitcoinSubmission) error {
 	return s.db.Update(func(tx *bbolt.Tx) error {
 		bucket := tx.Bucket(bitcoinSubmissionBucket)
@@ -100,7 +108,7 @@ func (s *BitcoinSubmissionStore) Put(sub *BitcoinSubmission) error {
 				return fmt.Errorf("could not read previous bitcoin submission: %w", err)
 			}
 
-			if prev.BatchID == sub.BatchID && prev.TxID == sub.TxID && prev.HSubmit < sub.HSubmit {
+			if prev.BatchID == sub.BatchID && prev.TxID == sub.TxID && prev.HSubmit > 0 {
 				sub.HSubmit = prev.HSubmit
 			}
 		}

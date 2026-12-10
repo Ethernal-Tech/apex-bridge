@@ -82,3 +82,14 @@ func UpdateRelayerBalance(chain string, val uint64) {
 func UpdateRelayerSendTxFailed(chain string) {
 	metrics.IncrCounter([]string{relayerMetricsPrefix, "send_tx_failed_counter", chain}, 1)
 }
+
+// UpdateRelayerBitcoinConflict counts a Bitcoin batch whose broadcast was refused because its
+// inputs are missing or spent.
+func UpdateRelayerBitcoinConflict(chain string) {
+	metrics.IncrCounter([]string{relayerMetricsPrefix, "bitcoin_conflict_counter", chain}, 1)
+}
+
+// UpdateRelayerBitcoinCancelAssemblyFailed counts a Bitcoin batch whose cancel_b could not be assembled.
+func UpdateRelayerBitcoinCancelAssemblyFailed(chain string) {
+	metrics.IncrCounter([]string{relayerMetricsPrefix, "bitcoin_cancel_assembly_failed_counter", chain}, 1)
+}
