@@ -335,7 +335,10 @@ func (c *classifier) classify(tx *indexer.Tx) (*core.BitcoinTx, outcome, error) 
 
 	scripts, err := c.spentScripts(tx)
 	if err != nil {
-		return nil, outcomeDeferred, err
+		// the indexer store failed for this tx: look at it again later, the other txs go on
+		c.r.logger.Warn("Failed to look up the txs spent by a tx, deferring it", "txHash", txHash, "err", err)
+
+		return btcTx, outcomeDeferred, nil
 	}
 
 	var spendsBridge, spendsFee bool
@@ -498,7 +501,19 @@ func (c *classifier) resolveUnknownBatch(
 		}
 
 		return c.batchExecuted(btcTx, metadata)
+	case core.BatchAlreadyExecuted:
+		// the batch of this tx is the last one and it is executed: a restart or a reindex shows its tx again
+		c.r.logger.Info("Tx of the last batch, which is already executed on the bridge, nothing to claim",
+			"txHash", txHash, "batchId", batchID)
+		telemetry.UpdateOracleBitcoinAlertCounter(c.chainID, telemetry.BitcoinAlertBatchAlreadyExecuted)
+
+		return btcTx, outcomeIgnored
 	case core.BatchFinalised:
+		// KNOWN GAP (accepted as a follow-up): the bridge API gives the raw tx of the last batch only,
+		// so for an older batch that is executed the txid of this tx is NOT verified. A spend of bridge
+		// UTXOs that replays the tag of an old executed batch would be dropped here with a warning.
+		// Planned fix: verify the tx through the BEC claim votes in ClaimsHelper, that is
+		// numberOfVotes(keccak256(abi.encode("BEC", {0, batchID, chainIdNum, txid}))) >= quorum.
 		c.alert(false, telemetry.BitcoinAlertHistoricalBatch,
 			"a spend of bridge UTXOs for a batch that is already executed on the bridge, nothing to claim",
 			"txHash", txHash, "batchId", batchID)
@@ -540,11 +555,12 @@ func (c *classifier) unknownSpend(tx *indexer.Tx, txHash string, tagged bool, ba
 		"txHash", txHash, "height", tx.Height, "batchTagged", tagged, "batchId", batchID)
 }
 
-// batchMismatch is the hard stop: a batch id that the bridge has with another transaction means a
-// batch was executed that the bridge did not build, or the bridge state and the chain disagree.
+// batchMismatch is the alert that needs an operator (the oracle itself goes on). A batch id that
+// the bridge has with another transaction means a batch was executed that the bridge did not
+// build, or the bridge state and the chain disagree.
 func (c *classifier) batchMismatch(txHash string, batchID uint64, reason string) {
 	c.alert(true, telemetry.BitcoinAlertBatchTxMismatch,
-		"HARD STOP, an operator must investigate before the bridge goes on: a spend of bridge UTXOs carries the "+
+		"ALERT, operator action required; the oracle does not stop: a spend of bridge UTXOs carries the "+
 			"tag of a batch but is not the transaction of that batch",
 		"txHash", txHash, "batchId", batchID, "reason", reason)
 }

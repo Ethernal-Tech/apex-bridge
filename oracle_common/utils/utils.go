@@ -245,6 +245,8 @@ func GetDestChainInfoResult(
 	}
 }
 
+// getBitcoinDestChainInfo is the destination info of a Bitcoin chain. Nothing uses it yet: it is
+// for the Bitcoin destination path of the Cardano, EVM and Solana oracles (AD-1272).
 func getBitcoinDestChainInfo(
 	destChainID string, config *core.BitcoinChainConfig, appConfig *core.AppConfig,
 ) (*DestChainInfo, error) {

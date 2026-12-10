@@ -78,9 +78,16 @@ const (
 // tag. The oracle API of the bridge gives the raw transaction of the last batch only, so:
 //   - a batch id above the last one is not reached yet (BatchFuture);
 //   - for the last batch the transaction id is compared: another tx is BatchMismatch, the same one
-//     is BatchFinalised when the batch is executed already and BatchMatches otherwise;
+//     is BatchAlreadyExecuted when the batch is executed already and BatchMatches otherwise;
 //   - an older batch can be told only by its status: executed is BatchFinalised (the id of the
 //     tx cannot be verified, which the caller records), anything else is BatchMismatch.
+//
+// An older batch that is IN_PROGRESS (or failed) is a mismatch because the contract does not let a
+// later batch be confirmed before the earlier one is executed or failed: Bridge.submitSignedBatchBitcoin
+// returns early unless Claims.shouldCreateBatch holds, which needs ClaimsHelper.currentBatchBlock == -1,
+// and that is reset only when the batch is executed (ClaimsProcessor, status EXECUTED) or failed
+// (status FAILED) and when a chain is registered (contracts of apex-bridge-smartcontracts,
+// feat/btc-integration). So when the last batch is N+1, batch N is executed or failed.
 func (df *BitcoinBridgeDataFetcherImpl) ResolveBatch(
 	chainID string, batchID uint64, txID core.Hash,
 ) (core.BatchResolution, error) {
@@ -117,6 +124,8 @@ func (df *BitcoinBridgeDataFetcherImpl) ResolveBatch(
 	}
 
 	switch {
+	case status == batchStatusExecuted && batchID == lastMetadata.BatchNonceID:
+		return core.BatchAlreadyExecuted, nil
 	case status == batchStatusExecuted:
 		return core.BatchFinalised, nil
 	case batchID == lastMetadata.BatchNonceID:

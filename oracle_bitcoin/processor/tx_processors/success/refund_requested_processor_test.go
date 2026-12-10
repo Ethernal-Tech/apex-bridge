@@ -158,3 +158,56 @@ func TestRefundRequestProcessor(t *testing.T) {
 		require.ErrorContains(t, p.HandleBridgingProcessorPreValidate(tx, cfg), "try count exceeded")
 	})
 }
+
+// AD-1271: a refund after a failed batch tracks exactly the source total the bridging claim added,
+// with the rounding remainder and the amount of a fee address receiver included.
+func TestRefundOriginAmountEqualsBridgingSourceTotal(t *testing.T) {
+	t.Parallel()
+
+	f := newBridgingFixture(t)
+	refund := NewRefundRequestProcessor(hclog.NewNullLogger())
+	bridging, _ := newProcessors(false)
+
+	tests := []struct {
+		name     string
+		dest     string
+		receiver string
+		amount   int64
+		tracked  bool
+	}{
+		{"evm tracked", common.ChainIDStrNexus, testutil.TestEthAddr, 100_000, true},
+		{"cardano with remainder, tracked", common.ChainIDStrPrime, testutil.TestCardanoAddr, 100_099, true},
+		{"cardano with remainder, untracked", common.ChainIDStrPrime, testutil.TestCardanoAddr, 100_099, false},
+		{"fee address receiver, tracked", common.ChainIDStrPrime, testutil.TestPrimeFeeAdr, 100_037, true},
+		{"fee address receiver, untracked", common.ChainIDStrPrime, testutil.TestPrimeFeeAdr, 100_037, false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := testutil.NewTestAppConfig(t, f.addrs)
+
+			pairs := cfg.BitcoinChains[common.ChainIDStrBitcoin].DestinationChains[tc.dest]
+			for i := range pairs {
+				pairs[i].TrackSourceToken = tc.tracked
+			}
+
+			md := f.metadata(tc.dest, tc.receiver, tc.amount)
+			tx := f.tx(t, md, tc.amount+testBridgingFee+testOperationFee)
+			tx.BatchTryCount = 1
+
+			bridgingClaims := &oCore.BridgeClaims{}
+			require.NoError(t, bridging.ValidateAndAddClaim(bridgingClaims, tx, cfg))
+			require.Len(t, bridgingClaims.BridgingRequestClaims, 1)
+
+			refundClaims := &oCore.BridgeClaims{}
+			require.NoError(t, refund.ValidateAndAddClaim(refundClaims, tx, cfg))
+			require.Len(t, refundClaims.RefundRequestClaims, 1)
+
+			require.True(t, refundClaims.RefundRequestClaims[0].ShouldDecrementHotWallet)
+			require.Equal(t, bridgingClaims.BridgingRequestClaims[0].NativeCurrencyAmountSource,
+				refundClaims.RefundRequestClaims[0].OriginAmount)
+		})
+	}
+}

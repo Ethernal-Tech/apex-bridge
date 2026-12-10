@@ -83,25 +83,10 @@ func (p *RefundRequestProcessorImpl) addRefundRequestClaim(
 
 	// the whole paid value goes back to the sender (less the bridging fee the batcher keeps), and
 	// is tracked on the source chain only when the requested bridging path tracks its currency
-	// (the same rule as the source total of a bridging claim: the fees are always tracked, the
-	// rest only on a tracked path)
-	originAmount := new(big.Int)
-
-	if tokenPair, err := oUtils.GetTokenPair(
-		chainConfig.DestinationChains, chainConfig.ChainID, metadata.DestinationChainID, currencyID,
-	); err == nil && tokenPair.TrackSourceToken {
-		originAmount.Set(tx.Value)
-	} else {
-		for _, fee := range []*big.Int{metadata.BridgingFee, metadata.OperationFee} {
-			if fee != nil && fee.Sign() > 0 {
-				originAmount.Add(originAmount, fee)
-			}
-		}
-
-		if originAmount.Cmp(tx.Value) > 0 {
-			originAmount.Set(tx.Value)
-		}
-	}
+	// (the same rule as the source total of a bridging claim: the fees always, the rest only on a
+	// tracked path). When the tx is a valid bridging request the total is taken from the same plan
+	// as the claim, so what a failed batch gives back is exactly what the claim added.
+	originAmount := p.originAmount(tx, metadata, appConfig)
 
 	claim := oCore.RefundRequestClaim{
 		OriginChainId:            chainIDConverter.ToChainIDNum(tx.OriginChainID),
@@ -161,4 +146,40 @@ func (*RefundRequestProcessorImpl) validate(
 	}
 
 	return nil
+}
+
+// originAmount is the amount the refund tracks at the source chain.
+func (*RefundRequestProcessorImpl) originAmount(
+	tx *core.BitcoinTx, metadata *core.RefundBridgingRequestBtcMetadata, appConfig *oCore.AppConfig,
+) *big.Int {
+	if bridging, err := core.UnmarshalBtcMetadata[core.BridgingRequestBtcMetadata](tx.Metadata); err == nil &&
+		bridging.BridgingTxType == common.BridgingTxTypeBridgingRequest {
+		if plan, err := (&BridgingRequestedProcessorImpl{}).plan(tx, bridging, appConfig); err == nil {
+			return plan.sourceTotal()
+		}
+	}
+
+	// not a valid bridging request (a request that failed validation, or a payment without a note):
+	// the whole value on a tracked path, else the fees of the request when it states them
+	chainConfig := appConfig.BitcoinChains[tx.OriginChainID]
+	currencyID, _ := chainConfig.GetCurrencyID()
+	originAmount := new(big.Int)
+
+	if tokenPair, err := oUtils.GetTokenPair(
+		chainConfig.DestinationChains, chainConfig.ChainID, metadata.DestinationChainID, currencyID,
+	); err == nil && tokenPair.TrackSourceToken {
+		return originAmount.Set(tx.Value)
+	}
+
+	for _, fee := range []*big.Int{metadata.BridgingFee, metadata.OperationFee} {
+		if fee != nil && fee.Sign() > 0 {
+			originAmount.Add(originAmount, fee)
+		}
+	}
+
+	if originAmount.Cmp(tx.Value) > 0 {
+		originAmount.Set(tx.Value)
+	}
+
+	return originAmount
 }

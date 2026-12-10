@@ -122,7 +122,10 @@ type BitcoinChainConfig struct {
 	MinHotWalletIncrementSats uint64 `json:"minHotWalletIncrementSats"`
 	// DeferredBatchTxMaxBlocks is how many confirmed blocks a spend of bridge UTXOs that carries a
 	// batch id the bridge has not reached yet waits for the batch; DefaultDeferredBatchTxMaxBlocks
-	// when zero. After that it is a critical alert.
+	// when zero. After that it is a critical alert. It is also the lag of the Blade RPC the oracle
+	// tolerates: a Bitcoin batch can be confirmed on Bitcoin before the Blade node the oracle asks
+	// shows the batch, so set it above the Bitcoin blocks that lag can take (a node that is further
+	// behind turns a real batch into a critical alert and a dropped tx).
 	DeferredBatchTxMaxBlocks uint `json:"deferredBatchTxMaxBlocks"`
 	// StaleExpectedTxBlocks is the age in confirmed blocks after which an expected batch tx that
 	// was not seen on chain raises a warning; DefaultStaleExpectedTxBlocks when zero.

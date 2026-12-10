@@ -66,7 +66,11 @@ const (
 	// BatchMatches: the batch exists, its transaction id is the one of the tx and it is not
 	// finalised on the bridge yet.
 	BatchMatches
-	// BatchFinalised: the batch is already executed on the bridge; nothing is left to claim.
+	// BatchAlreadyExecuted: the batch is the last one, its transaction id is the one of the tx and
+	// it is already executed on the bridge; nothing is left to claim.
+	BatchAlreadyExecuted
+	// BatchFinalised: an older batch that is executed on the bridge; nothing is left to claim. The
+	// transaction id of the tx could not be verified (see BitcoinBridgeDataFetcherImpl.ResolveBatch).
 	BatchFinalised
 	// BatchMismatch: the batch exists and the tx is not its transaction, or the batch cannot be
 	// verified (an older batch that is not executed).

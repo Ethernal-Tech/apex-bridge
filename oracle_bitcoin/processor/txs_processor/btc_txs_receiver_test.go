@@ -40,7 +40,14 @@ func (f *fakeResolver) ResolveBatch(_ string, batchID uint64, _ core.Hash) (core
 
 type fakeLookup map[indexer.Hash]*indexer.Tx
 
+// brokenTxID is a txid whose lookup fails with an error other than not found.
+var brokenTxID = indexer.Hash{0xfe, 0xfe}
+
 func (f fakeLookup) GetTx(txid indexer.Hash) (*indexer.Tx, error) {
+	if txid == brokenTxID {
+		return nil, errors.New("indexer store failure")
+	}
+
 	if tx, ok := f[txid]; ok {
 		return tx, nil
 	}
@@ -530,7 +537,7 @@ func TestReceiverBatchExecuted(t *testing.T) {
 	})
 
 	// AD-1271: the batch id exists with another txid. Hard stop that needs an operator.
-	t.Run("tag of an expected batch on another txid is a hard stop", func(t *testing.T) {
+	t.Run("tag of an expected batch on another txid needs an operator", func(t *testing.T) {
 		t.Parallel()
 
 		f := newReceiverFixture(t)
@@ -540,12 +547,12 @@ func TestReceiverBatchExecuted(t *testing.T) {
 		require.Len(t, f.feed(tx), 1)
 		require.Empty(t, f.unprocessed())
 		require.NotNil(t, f.processed(tx))
-		require.Contains(t, f.logs.String(), "HARD STOP")
+		require.Contains(t, f.logs.String(), "operator action required; the oracle does not stop")
 		require.Contains(t, f.logs.String(), "operator")
 		require.Contains(t, f.logs.String(), "batch_txid_mismatch")
 	})
 
-	t.Run("the bridge has the batch with another txid is a hard stop", func(t *testing.T) {
+	t.Run("the bridge has the batch with another txid needs an operator", func(t *testing.T) {
 		t.Parallel()
 
 		f := newReceiverFixture(t)
@@ -555,7 +562,7 @@ func TestReceiverBatchExecuted(t *testing.T) {
 		require.Len(t, f.feed(tx), 1)
 		require.Empty(t, f.unprocessed())
 		require.NotNil(t, f.processed(tx))
-		require.Contains(t, f.logs.String(), "HARD STOP")
+		require.Contains(t, f.logs.String(), "operator action required; the oracle does not stop")
 	})
 }
 
@@ -600,6 +607,32 @@ func TestReceiverHistoricalBatches(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, expected, 1)
 		require.Equal(t, core.Hash(tx.TxID), expected[0].Hash)
+	})
+
+	// AD-1271: the last batch's own tx after the batch executed is counted apart from the unverified case
+	t.Run("the executed last batch is counted as already executed, not as unverified", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		f.resolver.resolution[9] = core.BatchAlreadyExecuted
+		tx := f.taggedSpend(47, 99, 9)
+
+		require.Len(t, f.feed(tx), 1)
+		require.Empty(t, f.unprocessed())
+		require.NotNil(t, f.processed(tx))
+		require.NotContains(t, f.logs.String(), "historical_batch_unverified")
+		require.Contains(t, f.logs.String(), "already executed")
+	})
+
+	t.Run("a finalised older batch is the unverified case", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		f.resolver.resolution[3] = core.BatchFinalised
+		tx := f.taggedSpend(48, 90, 3)
+
+		require.Len(t, f.feed(tx), 1)
+		require.Contains(t, f.logs.String(), "historical_batch_unverified")
 	})
 
 	t.Run("a finalised batch is processed without a claim", func(t *testing.T) {
@@ -705,4 +738,26 @@ func TestReceiverIrrelevant(t *testing.T) {
 		_, err := f.receiver.NewUnprocessedTxs("unknown", []*indexer.Tx{tx}, 100)
 		require.Error(t, err)
 	})
+}
+
+// AD-1271: a lookup error of the indexer store defers the tx it concerns, not the whole pass.
+func TestReceiverLookupErrorDefersOnlyThatTx(t *testing.T) {
+	t.Parallel()
+
+	f := newReceiverFixture(t)
+	note := evmNote(sendtx.TypeBridge, 1500, 600)
+
+	broken := f.deposit(60, 102_100, note)
+	broken.Inputs[0].TxID = brokenTxID
+
+	fine := f.deposit(61, 102_100, note)
+
+	handled := f.feed(broken, fine)
+	require.Len(t, handled, 1)
+	require.Equal(t, fine.TxID, handled[0].TxID)
+
+	got := f.unprocessed()
+	require.Len(t, got, 1)
+	require.Equal(t, core.Hash(fine.TxID), got[0].TxID)
+	require.Nil(t, f.processed(broken))
 }

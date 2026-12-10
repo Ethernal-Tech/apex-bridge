@@ -212,7 +212,7 @@ func TestResolveBatch(t *testing.T) {
 		},
 		{
 			name: "last batch, same txid, executed", record: lastRecord, batchID: lastID, txID: lastTxID,
-			setup: func(sc *eth.OracleBridgeSmartContractMock) { status(sc, lastID, 2) }, want: core.BatchFinalised,
+			setup: func(sc *eth.OracleBridgeSmartContractMock) { status(sc, lastID, 2) }, want: core.BatchAlreadyExecuted,
 		},
 		{
 			name: "last batch, other txid", record: lastRecord, batchID: lastID, txID: other,
@@ -225,6 +225,12 @@ func TestResolveBatch(t *testing.T) {
 		{
 			name: "older executed batch", record: lastRecord, batchID: 7, txID: other,
 			setup: func(sc *eth.OracleBridgeSmartContractMock) { status(sc, 7, 2) }, want: core.BatchFinalised,
+		},
+		// AD-1271: the contract does not confirm batch N+1 before N is executed or failed, so an
+		// older batch that is still in progress cannot be a batch of the bridge
+		{
+			name: "older batch that is in progress", record: lastRecord, batchID: 7, txID: other,
+			setup: func(sc *eth.OracleBridgeSmartContractMock) { status(sc, 7, 1) }, want: core.BatchMismatch,
 		},
 		{
 			name: "older batch that is not executed", record: lastRecord, batchID: 7, txID: other,

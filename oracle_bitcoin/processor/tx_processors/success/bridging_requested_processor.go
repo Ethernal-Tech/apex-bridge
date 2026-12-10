@@ -30,6 +30,20 @@ type BridgingRequestedProcessorImpl struct {
 }
 
 // bridgingPlan is what a valid deposit turns into. Amounts are in wei.
+// sourceTotal is what the bridging claim tracks on the source chain, in wei: the receiver amount
+// (after the rounding) only when the path tracks the source token, plus the whole bridging fee
+// (the note fee, the rounding remainder and the amount of a fee address receiver) and the operation
+// fee. A refund after a failed batch gives back exactly this amount.
+func (plan *bridgingPlan) sourceTotal() *big.Int {
+	total := new(big.Int).Add(plan.bridgingFee, plan.operationFee)
+
+	if !plan.isFeeReceiver && plan.tokenPair != nil && plan.tokenPair.TrackSourceToken {
+		total.Add(total, plan.receiverAmount)
+	}
+
+	return total
+}
+
 type bridgingPlan struct {
 	srcConfig     *oCore.BitcoinChainConfig
 	destChain     oUtils.ChainConfigResult
@@ -108,6 +122,15 @@ func (p *BridgingRequestedProcessorImpl) validate(
 		return nil, err
 	}
 
+	return p.plan(tx, metadata, appConfig)
+}
+
+// plan validates the request and works out what it credits and tracks. It does not depend on the
+// processor's state, so the refund processor uses it to find the source total of a request whose
+// bridging claim was valid.
+func (p *BridgingRequestedProcessorImpl) plan(
+	tx *core.BitcoinTx, metadata *core.BridgingRequestBtcMetadata, appConfig *oCore.AppConfig,
+) (*bridgingPlan, error) {
 	srcChain := oUtils.GetChainConfigResult(appConfig, tx.OriginChainID)
 	if srcChain.IsNone() || srcChain.Bitcoin == nil {
 		return nil, fmt.Errorf("unsupported chain id found in tx. chain id: %v", tx.OriginChainID)
@@ -407,7 +430,7 @@ func (p *BridgingRequestedProcessorImpl) addBridgingRequestClaim(
 	}
 
 	// everything the transaction pays is accounted on the source chain: the fees, the rounding
-	// remainder and the operation fee stay in the bridge address
+	// remainder and the operation fee stay in the bridge address (see bridgingPlan.sourceTotal)
 	totalTokensAmount.TotalAmountCurrencySrc = new(big.Int).Add(
 		totalTokensAmount.TotalAmountCurrencySrc, plan.bridgingFee)
 	totalTokensAmount.TotalAmountCurrencySrc.Add(totalTokensAmount.TotalAmountCurrencySrc, plan.operationFee)

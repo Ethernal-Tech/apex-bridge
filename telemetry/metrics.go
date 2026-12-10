@@ -95,7 +95,10 @@ const (
 	BitcoinAlertStaleExpectedTx      = "stale_expected_tx"
 	BitcoinAlertBlockWaitsForTx      = "block_waits_for_tx"
 	BitcoinAlertFeeAddressPayment    = "fee_address_payment"
-	BitcoinAlertHistoricalBatch      = "historical_batch_unverified"
+	// BitcoinAlertHistoricalBatch counts executed older batches accepted without a txid check.
+	BitcoinAlertHistoricalBatch = "historical_batch_unverified"
+	// BitcoinAlertBatchAlreadyExecuted counts the tx of the last batch seen after the batch executed.
+	BitcoinAlertBatchAlreadyExecuted = "batch_already_executed"
 )
 
 // UpdateOracleBitcoinAlertCounter counts an event of the Bitcoin oracle that needs attention, by kind.
