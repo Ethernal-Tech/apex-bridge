@@ -60,6 +60,11 @@ func LoadBatcherBitcoinWallet(mngr secrets.SecretsManager, chain string) (*ApexB
 // opposed to a read that failed (ported from the bitcoin-infrastructure wallet package, where it
 // is not exported). HasSecret is not used for this: on every backend it is GetSecret()==nil, so
 // a transient or permission error would look like "absent" and a custody key could be overwritten.
+//
+// Backend limit: the AWS SSM backend of cardano-infrastructure returns ErrSecretNotFound for ANY
+// GetParameter error, so a transient error reads as "absent" there. That is still safe: its
+// SetSecret uses Overwrite: false, so an existing parameter is never replaced, and the force path
+// removes a secret only when the read found it.
 func secretMissing(err error) bool {
 	if errors.Is(err, secrets.ErrSecretNotFound) || errors.Is(err, os.ErrNotExist) {
 		return true

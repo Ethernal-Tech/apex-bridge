@@ -254,3 +254,20 @@ func TestNoBatchPeriodLeavesActiveBlocks(t *testing.T) {
 			"threshold %d percent %v", tc.threshold, tc.percent)
 	}
 }
+
+// AD-1268: the lower bound of the relay fees is observable only without the defaulting step, as
+// ApplyDefaults turns 0 into the default 1000.
+func TestFeeRateRelayFeeLowerBound(t *testing.T) {
+	t.Parallel()
+
+	valid := validConfig().FeeRate
+	require.NoError(t, valid.validate())
+
+	f := valid
+	f.MinRelayFeeSatPerKvB = 0
+	require.ErrorContains(t, f.validate(), "minRelayFeeSatPerKvB")
+
+	f = valid
+	f.IncrementalRelayFeeSatPerKvB = 0
+	require.ErrorContains(t, f.validate(), "incrementalRelayFeeSatPerKvB")
+}
