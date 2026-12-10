@@ -109,12 +109,8 @@ func (ip *registerChainParams) validateFlags() error {
 		return fmt.Errorf("failed to connect to the bridge node: %w", err)
 	}
 
-	if _, ok := new(big.Int).SetString(ip.initialTokenSupply, 0); !ok {
-		return errors.New("invalid initial token supply")
-	}
-
-	if v, ok := new(big.Int).SetString(ip.initialWrappedTokenSupply, 0); !ok || v.Sign() < 0 {
-		return errors.New("invalid initial wrapped token supply")
+	if err := validateSupplies(ip.initialTokenSupply, ip.initialWrappedTokenSupply); err != nil {
+		return err
 	}
 
 	ip.ethTxHelper = ethTxHelper
@@ -382,4 +378,19 @@ func bitcoinChainData(
 	}
 
 	return data, signature, signatureFee, nil
+}
+
+// validateSupplies checks the initial supplies. The token supply is checked as before (it is
+// parsed, any sign passes); the wrapped token supply must not be negative, a rule that applies to
+// every chain type.
+func validateSupplies(tokenSupply, wrappedTokenSupply string) error {
+	if _, ok := new(big.Int).SetString(tokenSupply, 0); !ok {
+		return errors.New("invalid initial token supply")
+	}
+
+	if v, ok := new(big.Int).SetString(wrappedTokenSupply, 0); !ok || v.Sign() < 0 {
+		return errors.New("invalid initial wrapped token supply")
+	}
+
+	return nil
 }

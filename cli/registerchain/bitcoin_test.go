@@ -61,3 +61,14 @@ func TestBitcoinChainData_NoWallet(t *testing.T) {
 	require.ErrorContains(t, err, "failed to load bitcoin wallet")
 	require.Nil(t, data.Key[0])
 }
+
+// AD-1270: a negative wrapped token supply is refused (shared path, all chain types).
+func TestValidateSupplies(t *testing.T) {
+	t.Parallel()
+
+	require.NoError(t, validateSupplies("1000", "0"))
+	require.NoError(t, validateSupplies("1000", "0x10"))
+	require.ErrorContains(t, validateSupplies("1000", "-1"), "wrapped")
+	require.ErrorContains(t, validateSupplies("1000", "abc"), "wrapped")
+	require.ErrorContains(t, validateSupplies("abc", "0"), "token supply")
+}
