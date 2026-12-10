@@ -168,7 +168,8 @@ type FeeRate struct {
 	NoBatchPeriodPercent float64 `json:"noBatchPeriodPercent"`
 	// TipOffset: indexer.FeeRateConfig.TipOffset, 1..12, default 1.
 	TipOffset uint64 `json:"tipOffset"`
-	// Window: indexer.FeeRateConfig.Window, 1..12, default 1.
+	// Window: indexer.FeeRateConfig.Window, 1..12, default 1. On mainnet use at least 3: the fee rate
+	// is a percentile over this many blocks, so a single block cannot move it (AD-1273 review).
 	Window uint `json:"window"`
 	// MaxTipLag: indexer.FeeRateConfig.MaxTipLag, 1..12, default 2.
 	MaxTipLag uint64 `json:"maxTipLag"`
@@ -177,7 +178,9 @@ type FeeRate struct {
 	// MaxFeeRateSatPerKvB: indexer.FeeRateConfig.MaxFeeRate. REQUIRED, no default: it is the
 	// spending cap. At most 10,000,000 and not below the minimum. The ceiling also applies AFTER the
 	// multipliers: maxFeeRate x cancelMultiplierPct/100 (and x batchMultiplierPct/100) must stay
-	// within 10,000,000, because the builders pay the multiplied rate.
+	// within 10,000,000, because the builders pay the multiplied rate. The 10,000,000 is a ceiling, not
+	// a recommendation: on mainnet set this far below it (a few times the usual fee rate), because every
+	// validator pays up to this rate from the fee pool when the network is congested or the source lies.
 	MaxFeeRateSatPerKvB int64 `json:"maxFeeRateSatPerKvB"`
 	// MinRelayFeeSatPerKvB: txbuilder.BatchParams.MinRelayFee, at least 1. In the library 0 means
 	// "default", so here 0 is replaced by the default 1000 before validation.

@@ -108,6 +108,11 @@ key[1], each with a BIP340 proof of possession), and generate its config with `g
 `--chain-ids-config` adds the chain entry with its `bitcoinNetwork`; changing the network of an existing entry needs
 `--btc-allow-network-change`).
 
+**Fee rate settings (mainnet).** `--btc-max-fee-rate` is the spending cap of the bridge. The accepted ceiling of
+10,000,000 sat/kvB is not a recommendation: set it far below it (a few times the usual rate), because the multiplied rate
+(x1.20 batch, x1.75 cancel) is paid from the fee pool. Use a fee window (`feeRate.window`) of at least 3 so one block
+cannot move the rate. Keep `minFeeForBridging` equal in the oracle and batcher configs (they share one `BitcoinChainConfig`).
+
 **Node credentials.** Use the node's cookie file: `--btc-node-auth cookie:/path/to/.cookie`. `user:password` given on the
 command line ends up in shell history; pass it as `--btc-node-auth env:VARIABLE` or with `--btc-node-auth-file <path>`
 instead. Whatever the source, a `user:password` is written in plain text into the generated configs, so

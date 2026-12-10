@@ -93,17 +93,27 @@ func mineToActiveTip(t *testing.T, node *regtest.Node, db *indexerbbolt.BBoltDat
 	waitBtcIndexed(t, node, db)
 }
 
-// The batcher builds a batch from the UTXOs its indexer saw on a real node, and the node accepts the
-// batch signed by a quorum of validators: b immediately, cancel_b once its lock time is reached.
-// The next batch (built after b confirmed) spends the change of b and is accepted too.
-func TestIntegrationBitcoinBatchAcceptedByNode(t *testing.T) {
+type regtestFixture struct {
+	t        *testing.T
+	node     *regtest.Node
+	data     []eth.ValidatorChainData
+	scripts  *bitcointx.BridgeScripts
+	secrets  []secrets.SecretsManager
+	db       *indexerbbolt.BBoltDatabase
+	rawCfg   []byte
+	bridgeAd string
+	feeAd    string
+}
+
+// newRegtestFixture starts a node, funds the bridging address with one coin per value and the fee
+// address with two, and runs the indexer of the validators (one database is enough: they only read it).
+func newRegtestFixture(t *testing.T, maxInputs int, bridgeCoins []int64) *regtestFixture {
+	t.Helper()
+
 	node := regtest.StartLocal(t)
+	f := &regtestFixture{t: t, node: node}
 
 	// the bridge: 4 validators, 3-of-4
-	data := make([]eth.ValidatorChainData, 0, 4)
-	wallets := make([]*btcwallet.Wallet, 0, 4)
-	secretsMngrs := make([]secrets.SecretsManager, 0, 4)
-
 	for i := range 4 {
 		w, err := btcwallet.GenerateWallet()
 		require.NoError(t, err)
@@ -114,19 +124,20 @@ func TestIntegrationBitcoinBatchAcceptedByNode(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, btcwallet.StoreWallet(mngr, btcTestChainID, w), "validator %d", i)
 
-		wallets = append(wallets, w)
-		secretsMngrs = append(secretsMngrs, mngr)
-		data = append(data, eth.ValidatorChainData{Key: [4]*big.Int{
+		f.secrets = append(f.secrets, mngr)
+		f.data = append(f.data, eth.ValidatorChainData{Key: [4]*big.Int{
 			new(big.Int).SetBytes(w.MultiSig.PublicKey().Bytes()),
 			new(big.Int).SetBytes(w.Fee.PublicKey().Bytes()),
 			big.NewInt(0), big.NewInt(0),
 		}})
 	}
 
-	scripts, err := bitcointx.DeriveBridgeScripts(data)
+	var err error
+
+	f.scripts, err = bitcointx.DeriveBridgeScripts(f.data)
 	require.NoError(t, err)
 
-	bridgeAddr, feeAddr, err := scripts.Addresses(btccommon.NetworkRegtest)
+	f.bridgeAd, f.feeAd, err = f.scripts.Addresses(btccommon.NetworkRegtest)
 	require.NoError(t, err)
 
 	// the funder needs mature coins first (this mines 101 blocks)
@@ -134,34 +145,33 @@ func TestIntegrationBitcoinBatchAcceptedByNode(t *testing.T) {
 
 	startHeight := node.BlockCount(t) + 1
 
-	for range 4 {
-		node.Send(t, bridgeAddr, 1_000_000)
+	for _, v := range bridgeCoins {
+		node.Send(t, f.bridgeAd, v)
 	}
 
 	for range 2 {
-		node.Send(t, feeAddr, 200_000)
+		node.Send(t, f.feeAd, 200_000)
 	}
 
 	node.Mine(t, 1)
 
 	fundedAt := node.BlockCount(t)
 
-	// the indexer of the validators (one database is enough: they only read it)
 	client, err := provider.NewBitcoindClient(provider.BitcoindConfig{
 		Network: btccommon.NetworkRegtest, URL: node.RPCURL, User: node.RPCUser, Password: node.RPCPassword,
 		Retry: provider.RetryConfig{RetryCount: 2},
 	})
 	require.NoError(t, err)
 
-	db, err := indexerbbolt.NewDatabase(filepath.Join(t.TempDir(), "indexer.db"))
+	f.db, err = indexerbbolt.NewDatabase(filepath.Join(t.TempDir(), "indexer.db"))
 	require.NoError(t, err)
 
 	idx, err := indexer.NewBlockIndexer(indexer.BlockIndexerConfig{
 		Network:                btccommon.NetworkRegtest,
 		ConfirmationBlockCount: 1,
-		AddressesOfInterest:    []string{bridgeAddr, feeAddr},
+		AddressesOfInterest:    []string{f.bridgeAd, f.feeAd},
 		StartHeight:            startHeight,
-	}, db, nil, hclog.NewNullLogger())
+	}, f.db, nil, hclog.NewNullLogger())
 	require.NoError(t, err)
 
 	syncer := indexer.NewBlockSyncer(client, idx, indexer.BlockSyncerConfig{PollInterval: 20 * time.Millisecond},
@@ -169,11 +179,11 @@ func TestIntegrationBitcoinBatchAcceptedByNode(t *testing.T) {
 	require.NoError(t, syncer.Sync())
 	t.Cleanup(func() {
 		_ = syncer.Close()
-		_ = db.Close()
+		_ = f.db.Close()
 	})
 
 	// the tip at the offset 2 of its window, a few blocks above the funding
-	mineToActiveTip(t, node, db, fundedAt+3)
+	mineToActiveTip(t, node, f.db, fundedAt+3)
 
 	minFee, err := common.SatsToWei(big.NewInt(1000))
 	require.NoError(t, err)
@@ -181,18 +191,36 @@ func TestIntegrationBitcoinBatchAcceptedByNode(t *testing.T) {
 	cfg := bitcointx.BitcoinChainConfig{
 		Network:                string(btccommon.NetworkRegtest),
 		ConfirmationBlockCount: 1,
+		MaxInputsPerBatch:      maxInputs,
 		MinFeeForBridging:      minFee,
 		NodeRPC:                bitcointx.NodeRPC{URL: node.RPCURL, User: node.RPCUser, Password: node.RPCPassword},
 		FeeRate:                bitcointx.FeeRate{MaxFeeRateSatPerKvB: 1_000_000},
 		StuckTx:                bitcointx.StuckTx{MaxBoostFeeRateSatPerKvB: 1_000_000, MaxBoostFeeSats: 100_000},
 	}
 
-	rawCfg, err := cfg.Serialize()
+	f.rawCfg, err = cfg.Serialize()
 	require.NoError(t, err)
 
-	newOps := func(i int, last *eth.ConfirmedBatch) *BitcoinChainOperations {
+	return f
+}
+
+// round is what the validators do for one batch: the first three each build the record from the
+// indexer's view (they must agree byte for byte), sign it, and the witnesses are assembled into b and
+// cancel_b as the relayer does.
+func (f *regtestFixture) round(
+	last *eth.ConfirmedBatch, txs []eth.ConfirmedTransaction, id uint64,
+) (*core.GeneratedBatchTxData, *btcwallet.Batch, *wire.MsgTx, *wire.MsgTx) {
+	f.t.Helper()
+
+	var (
+		generated  *core.GeneratedBatchTxData
+		witnesses  []*btcwallet.BitcoinKeyWitness
+		firstBytes []byte
+	)
+
+	for i := range 3 {
 		bridge := &eth.BridgeSmartContractMock{}
-		bridge.On("GetValidatorsChainData", mock.Anything, btcTestChainID).Return(data, nil)
+		bridge.On("GetValidatorsChainData", mock.Anything, btcTestChainID).Return(f.data, nil)
 
 		if last == nil {
 			last = &eth.ConfirmedBatch{}
@@ -200,99 +228,116 @@ func TestIntegrationBitcoinBatchAcceptedByNode(t *testing.T) {
 
 		bridge.On("GetConfirmedBatch", mock.Anything, btcTestChainID).Return(last, nil)
 
-		ops, err := NewBitcoinChainOperations(rawCfg, nil, db, secretsMngrs[i], btcTestChainID, bridge, hclog.NewNullLogger())
-		require.NoError(t, err)
+		ops, err := NewBitcoinChainOperations(f.rawCfg, nil, f.db, f.secrets[i], btcTestChainID, bridge,
+			hclog.NewNullLogger())
+		require.NoError(f.t, err)
 
-		return ops
-	}
+		generated = mustGenerate(f.t, ops, txs, id)
 
-	// signAndAssemble has a quorum of validators sign the record, as Blade collects them, and builds
-	// the transactions the relayer would broadcast
-	signAndAssemble := func(opsList []*BitcoinChainOperations, generated []byte, txid string,
-	) (*btcwallet.Batch, *wire.MsgTx, *wire.MsgTx) {
-		batch, err := btcwallet.DecodeBatch(generated)
-		require.NoError(t, err)
-
-		var witnesses []*btcwallet.BitcoinKeyWitness
-
-		for _, ops := range opsList {
-			sigs, err := ops.SignBatchTransaction(&core.GeneratedBatchTxData{TxRaw: generated, TxHash: txid})
-			require.NoError(t, err)
-
-			for _, raw := range [][]byte{sigs.Multisig, sigs.Fee} {
-				w, err := btcwallet.DecodeBitcoinKeyWitness(raw)
-				require.NoError(t, err)
-
-				witnesses = append(witnesses, w)
-			}
+		if firstBytes == nil {
+			firstBytes = generated.TxRaw
 		}
 
-		signed, err := btcwallet.AssembleTxWitnesses(batch, witnesses)
-		require.NoError(t, err)
+		require.Equal(f.t, firstBytes, generated.TxRaw, "validators agree byte for byte")
 
-		cancel, err := btcwallet.AssembleCancelWitnesses(batch, witnesses)
-		require.NoError(t, err)
+		sigs, err := ops.SignBatchTransaction(generated)
+		require.NoError(f.t, err)
 
-		return batch, signed, cancel
+		for _, raw := range [][]byte{sigs.Multisig, sigs.Fee} {
+			w, err := btcwallet.DecodeBitcoinKeyWitness(raw)
+			require.NoError(f.t, err)
+
+			witnesses = append(witnesses, w)
+		}
 	}
 
-	receiverA, receiverB := node.NewAddress(t), node.NewAddress(t)
+	batch, err := btcwallet.DecodeBatch(generated.TxRaw)
+	require.NoError(f.t, err)
+
+	signed, err := btcwallet.AssembleTxWitnesses(batch, witnesses)
+	require.NoError(f.t, err)
+
+	cancel, err := btcwallet.AssembleCancelWitnesses(batch, witnesses)
+	require.NoError(f.t, err)
+
+	return generated, batch, signed, cancel
+}
+
+// acceptBatch checks what the node says of b and of cancel_b: b is accepted with the vsize and the fee
+// the batcher computed; cancel_b is not final before its lock time and accepted after it.
+func (f *regtestFixture) acceptBatch(batch *btcwallet.Batch, signed, cancel *wire.MsgTx) {
+	f.t.Helper()
+
+	accept := testMempoolAccept(f.t, f.node, signed)
+	require.True(f.t, accept.Allowed, "b: %s", accept.RejectReason)
+
+	predictedVSize, _, err := batch.SignedVSize()
+	require.NoError(f.t, err)
+	require.EqualValues(f.t, predictedVSize, accept.VSize, "the vsize the fee was computed on is the real one")
+
+	fee, _, err := txbuilder.Fees(batch)
+	require.NoError(f.t, err)
+	require.Equal(f.t, regtest.FormatBTC(fee), accept.Fees.Base.String())
+
+	early := testMempoolAccept(f.t, f.node, cancel)
+	require.False(f.t, early.Allowed)
+	require.Contains(f.t, early.RejectReason, "non-final")
+
+	f.node.Mine(f.t, int(cancel.LockTime)-int(f.node.BlockCount(f.t)))
+
+	late := testMempoolAccept(f.t, f.node, cancel)
+	require.True(f.t, late.Allowed, "cancel_b once its lock time is reached: %s", late.RejectReason)
+}
+
+// confirm broadcasts b, mines it, waits for the indexer and moves the tip to an active height.
+func (f *regtestFixture) confirm(signed *wire.MsgTx, wantTxHash string) int64 {
+	f.t.Helper()
+
+	var sent string
+
+	f.node.Call(f.t, "sendrawtransaction", &sent, hexOf(f.t, signed))
+	require.Equal(f.t, wantTxHash, sent)
+
+	f.node.Mine(f.t, 1)
+	waitBtcIndexed(f.t, f.node, f.db)
+
+	tx, err := f.db.GetTx(signed.TxHash())
+	require.NoError(f.t, err, "the indexer saw b")
+
+	mineToActiveTip(f.t, f.node, f.db, tx.Height+3)
+
+	return tx.Height
+}
+
+// The batcher builds a batch from the UTXOs its indexer saw on a real node, and the node accepts the
+// batch signed by a quorum of validators: b immediately, cancel_b once its lock time is reached.
+// The next batch (built after b confirmed) spends the change of b and is accepted too.
+func TestIntegrationBitcoinBatchAcceptedByNode(t *testing.T) {
+	f := newRegtestFixture(t, 0, []int64{1_000_000, 1_000_000, 1_000_000, 1_000_000})
+
+	receiverA, receiverB := f.node.NewAddress(t), f.node.NewAddress(t)
 	txs := []eth.ConfirmedTransaction{
 		btcTx(1, common.BridgingConfirmedTxType, btcRecv(receiverA, 300_000), btcRecv(common.EthZeroAddr, 2_000)),
 		btcTx(2, common.BridgingConfirmedTxType, btcRecv(receiverB, 150_000)),
 	}
 
-	// ----- batch 1 -----
-	opsList := []*BitcoinChainOperations{newOps(0, nil), newOps(1, nil), newOps(2, nil)}
+	first, batch, signed, cancel := f.round(nil, txs, 1)
+	f.acceptBatch(batch, signed, cancel)
 
-	first := mustGenerate(t, opsList[0], txs, 1)
-	require.Equal(t, first.TxRaw, mustGenerate(t, opsList[1], txs, 1).TxRaw, "validators agree byte for byte")
+	height := f.confirm(signed, first.TxHash)
 
-	batch, signed, cancel := signAndAssemble(opsList, first.TxRaw, first.TxHash)
+	next, nextBatch, nextSigned, _ := f.round(&eth.ConfirmedBatch{ID: 1, RawTransaction: first.TxRaw}, txs[1:], 2)
+	require.GreaterOrEqual(t, int64(nextBatch.Tx.LockTime), height, "H is not below the block of the previous batch")
 
-	accept := testMempoolAccept(t, node, signed)
-	require.True(t, accept.Allowed, "b: %s", accept.RejectReason)
+	feeChange := wire.OutPoint{}
 
-	predictedVSize, _, err := batch.SignedVSize()
-	require.NoError(t, err)
-	require.EqualValues(t, predictedVSize, accept.VSize, "the vsize the fee was computed on is the real one")
+	for i, out := range batch.Tx.TxOut {
+		if bytes.Equal(out.PkScript, f.scripts.Fee.PkScript()) {
+			feeChange = wire.OutPoint{Hash: signed.TxHash(), Index: uint32(i)}
+		}
+	}
 
-	fee, _, err := txbuilder.Fees(batch)
-	require.NoError(t, err)
-	require.Equal(t, regtest.FormatBTC(fee), accept.Fees.Base.String())
-
-	// cancel_b is not final yet: its lock time is H_b + CancelAfterBlocks
-	early := testMempoolAccept(t, node, cancel)
-	require.False(t, early.Allowed)
-	require.Contains(t, early.RejectReason, "non-final")
-
-	node.Mine(t, int(cancel.LockTime)-int(node.BlockCount(t)))
-
-	late := testMempoolAccept(t, node, cancel)
-	require.True(t, late.Allowed, "cancel_b once its lock time is reached: %s", late.RejectReason)
-
-	// ----- b is broadcast and confirms; the next batch spends its change -----
-	var sent string
-
-	node.Call(t, "sendrawtransaction", &sent, hexOf(t, signed))
-	require.Equal(t, first.TxHash, sent)
-
-	node.Mine(t, 1)
-	waitBtcIndexed(t, node, db)
-
-	tx, err := db.GetTx(signed.TxHash())
-	require.NoError(t, err, "the indexer saw b")
-
-	mineToActiveTip(t, node, db, tx.Height+3)
-
-	prev := &eth.ConfirmedBatch{ID: 1, RawTransaction: first.TxRaw}
-	opsList = []*BitcoinChainOperations{newOps(0, prev), newOps(1, prev), newOps(2, prev)}
-
-	next := mustGenerate(t, opsList[0], txs[1:], 2)
-	require.Equal(t, next.TxRaw, mustGenerate(t, opsList[1], txs[1:], 2).TxRaw)
-
-	nextBatch, nextSigned, _ := signAndAssemble(opsList, next.TxRaw, next.TxHash)
-	require.GreaterOrEqual(t, int64(nextBatch.Tx.LockTime), tx.Height, "H is not below the block of the previous batch")
+	require.True(t, spendsOutpoint(nextBatch, feeChange), "batch 2 spends the fee change of batch 1 (ADR-6)")
 
 	spentByB := map[wire.OutPoint]bool{}
 	for _, in := range batch.Tx.TxIn {
@@ -300,11 +345,45 @@ func TestIntegrationBitcoinBatchAcceptedByNode(t *testing.T) {
 	}
 
 	for _, in := range nextBatch.Tx.TxIn {
-		require.False(t, spentByB[in.PreviousOutPoint], "an input of the previous batch is spent again")
+		if in.PreviousOutPoint != feeChange {
+			require.False(t, spentByB[in.PreviousOutPoint], "an input of the previous batch is spent again")
+		}
 	}
 
-	accept = testMempoolAccept(t, node, nextSigned)
+	accept := testMempoolAccept(t, f.node, nextSigned)
 	require.True(t, accept.Allowed, "the second batch: %s", accept.RejectReason)
+	require.Equal(t, next.TxHash, nextSigned.TxHash().String())
+}
+
+// A payout that needs more coins than one batch may spend is preceded by a consolidation batch: it
+// merges the largest bridging coins into one, the node accepts it like any batch (b, and cancel_b after
+// its lock time), and once it has confirmed the payout is built over the merged coin.
+func TestIntegrationBitcoinConsolidationThenPayout(t *testing.T) {
+	// at most two bridging inputs per batch; four coins of 500,000 sat
+	f := newRegtestFixture(t, 2, []int64{500_000, 500_000, 500_000, 500_000})
+
+	receiver := f.node.NewAddress(t)
+	payout := []eth.ConfirmedTransaction{btcTx(1, common.BridgingConfirmedTxType, btcRecv(receiver, 1_200_000))}
+
+	// three coins are needed: more than the cap, so batch 1 is a consolidation of the two largest
+	first, batch, signed, cancel := f.round(nil, payout, 1)
+	require.Equal(t, eth.BatchTypeConsolidation, first.BatchType)
+	require.Equal(t, 2, countGroup(batch, btcwallet.GroupBridging))
+	require.Equal(t, f.scripts.Bridge.PkScript(), batch.Tx.TxOut[0].PkScript, "one output: the merged coin")
+
+	f.acceptBatch(batch, signed, cancel)
+	f.confirm(signed, first.TxHash)
+
+	// the payout of the same transactions now fits two inputs (the merged 1,000,000 and one of 500,000)
+	next, nextBatch, nextSigned, _ := f.round(&eth.ConfirmedBatch{ID: 1, RawTransaction: first.TxRaw}, payout, 2)
+	require.Equal(t, eth.BatchTypeNormal, next.BatchType)
+	require.Equal(t, 2, countGroup(nextBatch, btcwallet.GroupBridging))
+
+	merged := wire.OutPoint{Hash: signed.TxHash(), Index: 0}
+	require.True(t, spendsOutpoint(nextBatch, merged), "the payout spends the merged coin")
+
+	accept := testMempoolAccept(t, f.node, nextSigned)
+	require.True(t, accept.Allowed, "the payout over the merged coin: %s", accept.RejectReason)
 }
 
 func hexOf(t *testing.T, tx *wire.MsgTx) string {

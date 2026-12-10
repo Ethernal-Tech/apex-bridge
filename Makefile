@@ -1,6 +1,7 @@
 .PHONY: lint
 lint: check-lint
 	golangci-lint run --config .golangci.yml
+	golangci-lint run --config .golangci.yml --build-tags integration
 
 .PHONY: build
 build: check-go check-git
