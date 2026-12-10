@@ -73,6 +73,20 @@ $ go run ./main.go wallet-create --chain nexus --validator-data-dir /home/bbs/ca
 ```shell
 $ go run ./main.go wallet-create --chain solana --validator-data-dir /home/bbs/cardano --type batcher-solana --show-pk
 ```
+
+Bitcoin (BIP340 keys; the private keys are never printed, so `--show-pk` is refused). `batcher-bitcoin` creates the
+multisig (payment) and fee keys, `relayer-bitcoin` the relayer boost key and prints the P2TR address to fund. The
+network comes from `--btc-network` or from `--chain-ids-config` (`bitcoinNetwork` of the chain):
+
+```shell
+$ go run ./main.go wallet-create --chain bitcoin --validator-data-dir /home/bbs/cardano --type batcher-bitcoin
+$ go run ./main.go wallet-create --chain bitcoin --validator-data-dir /home/bbs/cardano --type relayer-bitcoin --btc-network regtest
+```
+
+Register it with `register-chain --chain bitcoin --type 3` (the payment key goes to key[0], the fee key to key[1], each with a
+BIP340 proof of possession), and generate its config with `generate-configs bitcoin-chain` (`--btc-node-url`,
+`--btc-network`, `--btc-max-fee-rate` and `--btc-max-boost-fee-sats` are required; `--btc-node-auth user:password` or
+`cookie:<path>`; `--chain-ids-config` adds the chain entry with its `bitcoinNetwork`).
 - instead of using `--validator-data-dir`, it is possible to set the blade configuration file with 
 `--validator-config path_to_config/config.json`
 
