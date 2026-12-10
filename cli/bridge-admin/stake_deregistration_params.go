@@ -51,7 +51,7 @@ func (params *stakeDeregParams) ValidateFlags() error {
 func (params *stakeDeregParams) Execute(outputter common.OutputFormatter) (common.ICommandResult, error) {
 	ctx := context.Background()
 
-	chainIDsConfig, err := common.LoadConfig[common.ChainIDsConfigFile](params.chainIDsConfig, "")
+	chainIDsConfig, err := common.LoadChainIDsConfig(params.chainIDsConfig, "")
 	if err != nil {
 		return nil, fmt.Errorf("failed to load chain IDs config: %w", err)
 	}

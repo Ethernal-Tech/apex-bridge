@@ -208,7 +208,7 @@ func (ip *registerChainParams) Execute(outputter common.OutputFormatter) (common
 		return nil, fmt.Errorf("failed to create message hash: %w", err)
 	}
 
-	chainIDsConfig, err := common.LoadConfig[common.ChainIDsConfigFile](ip.chainIDsConfig, "")
+	chainIDsConfig, err := common.LoadChainIDsConfig(ip.chainIDsConfig, "")
 	if err != nil {
 		return nil, fmt.Errorf("failed to load chain IDs config: %w", err)
 	}

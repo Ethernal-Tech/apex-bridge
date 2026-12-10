@@ -420,6 +420,38 @@ func (v *ValidatorComponentsImpl) Dispose() error {
 	return nil
 }
 
+// prepareBitcoinChain fills in, defaults and validates the config of a registered Bitcoin chain.
+// The network of the chain config must equal the one of the chain ids config (the one the address
+// validation uses); a chain without a network in the chain ids config is refused as well, so the
+// two sources can never disagree silently.
+func prepareBitcoinChain(
+	converter *common.ChainIDConverter, chainID string, cfg *oracleCommonCore.BitcoinChainConfig,
+) error {
+	cfg.ChainID = chainID
+	cfg.ApplyDefaults()
+
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("invalid bitcoin config for chain %s: %w", chainID, err)
+	}
+
+	idsNetwork, ok := converter.BitcoinNetworks[chainID]
+	if !ok {
+		return fmt.Errorf("bitcoin chain %s has no valid bitcoinNetwork in the chain ids config", chainID)
+	}
+
+	cfgNetwork, err := cfg.ParsedNetwork()
+	if err != nil {
+		return fmt.Errorf("bitcoin chain %s: %w", chainID, err)
+	}
+
+	if cfgNetwork != idsNetwork {
+		return fmt.Errorf("bitcoin chain %s: network %s in the chain config differs from %s in the chain ids config",
+			chainID, cfgNetwork, idsNetwork)
+	}
+
+	return nil
+}
+
 func fixChainsInConfig(
 	ctx context.Context,
 	config *core.AppConfig,
@@ -447,6 +479,7 @@ func fixChainsInConfig(
 	cardanoChains := make(map[string]*oracleCommonCore.CardanoChainConfig)
 	ethChains := make(map[string]*oracleCommonCore.EthChainConfig)
 	solanaChains := make(map[string]*oracleCommonCore.SolanaChainConfig)
+	bitcoinChains := make(map[string]*oracleCommonCore.BitcoinChainConfig)
 
 	// handle config for oracles
 	for _, regChain := range allRegisteredChains {
@@ -494,6 +527,19 @@ func fixChainsInConfig(
 
 			solanaChainConfig.ChainID = chainID
 			solanaChains[chainID] = solanaChainConfig
+		case common.ChainTypeBitcoin:
+			bitcoinChainConfig, exists := config.BitcoinChains[chainID]
+			if !exists {
+				logger.Warn("No configuration for registered chain", "chainID", chainID, "chainType", regChain.ChainType)
+
+				continue
+			}
+
+			if err := prepareBitcoinChain(config.ChainIDConverter, chainID, bitcoinChainConfig); err != nil {
+				return err
+			}
+
+			bitcoinChains[chainID] = bitcoinChainConfig
 		default:
 			logger.Debug("Do not know how to handle chain type", "chainID", chainID, "type", regChain.ChainType)
 		}
@@ -502,6 +548,7 @@ func fixChainsInConfig(
 	config.CardanoChains = cardanoChains
 	config.EthChains = ethChains
 	config.SolanaChains = solanaChains
+	config.BitcoinChains = bitcoinChains
 
 	return nil
 }

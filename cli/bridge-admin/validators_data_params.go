@@ -101,7 +101,7 @@ func (v *validatorsDataParams) Execute(outputter common.OutputFormatter) (common
 		return nil, err
 	}
 
-	chainIDsConfig, err := common.LoadConfig[common.ChainIDsConfigFile](v.chainIDsConfig, "")
+	chainIDsConfig, err := common.LoadChainIDsConfig(v.chainIDsConfig, "")
 	if err != nil {
 		return nil, fmt.Errorf("failed to load chain IDs config: %w", err)
 	}

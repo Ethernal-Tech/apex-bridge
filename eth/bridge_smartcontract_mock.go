@@ -43,6 +43,12 @@ func (m *BridgeSmartContractMock) SubmitSignedBatchSolana(
 	return m.Called(ctx, signedBatch, gasLimit).Error(0)
 }
 
+func (m *BridgeSmartContractMock) SubmitSignedBatchBitcoin(
+	ctx context.Context, signedBatch SignedBatch, gasLimit uint64,
+) error {
+	return m.Called(ctx, signedBatch, gasLimit).Error(0)
+}
+
 func (m *BridgeSmartContractMock) ShouldCreateBatch(ctx context.Context, destinationChain string) (bool, error) {
 	args := m.Called(ctx, destinationChain)
 	arg0, _ := args.Get(0).(bool)

@@ -1,7 +1,10 @@
 package common
 
 import (
+	"fmt"
 	"math/big"
+
+	btccommon "github.com/Ethernal-Tech/bitcoin-infrastructure/common"
 )
 
 type EcosystemToken struct {
@@ -28,6 +31,23 @@ type ChainIDConfig struct {
 	ChainID    string     `json:"chainID"`
 	ChainIDNum ChainIDNum `json:"chainIDNum"`
 	ChainType  string     `json:"chainType,omitempty"`
+	// BitcoinNetwork is required for chainType "bitcoin" (mainnet, testnet4, signet, regtest).
+	BitcoinNetwork string `json:"bitcoinNetwork,omitempty"`
+}
+
+// Validate checks that every bitcoin chain names a supported network.
+func (c *ChainIDsConfigFile) Validate() error {
+	for _, chainIDConfig := range c.ChainIDConfig {
+		if chainIDConfig.ChainType != ChainTypeBitcoinStr {
+			continue
+		}
+
+		if _, err := btccommon.ParseNetwork(chainIDConfig.BitcoinNetwork); err != nil {
+			return fmt.Errorf("chain %s: %w", chainIDConfig.ChainID, err)
+		}
+	}
+
+	return nil
 }
 
 func (c *ChainIDsConfigFile) ToChainIDConverter() *ChainIDConverter {
@@ -35,6 +55,8 @@ func (c *ChainIDsConfigFile) ToChainIDConverter() *ChainIDConverter {
 	strToInt := make(map[string]ChainIDNum, len(c.ChainIDConfig))
 	cardanoChains := make([]string, 0)
 	evmChains := make([]string, 0)
+	bitcoinChains := make([]string, 0)
+	bitcoinNetworks := make(map[string]btccommon.Network)
 
 	for _, chainIDConfig := range c.ChainIDConfig {
 		intToStr[chainIDConfig.ChainIDNum] = chainIDConfig.ChainID
@@ -45,14 +67,23 @@ func (c *ChainIDsConfigFile) ToChainIDConverter() *ChainIDConverter {
 			cardanoChains = append(cardanoChains, chainIDConfig.ChainID)
 		case ChainTypeEVMStr:
 			evmChains = append(evmChains, chainIDConfig.ChainID)
+		case ChainTypeBitcoinStr:
+			bitcoinChains = append(bitcoinChains, chainIDConfig.ChainID)
+
+			// an invalid network is reported by Validate; here the chain simply has no network
+			if network, err := btccommon.ParseNetwork(chainIDConfig.BitcoinNetwork); err == nil {
+				bitcoinNetworks[chainIDConfig.ChainID] = network
+			}
 		}
 	}
 
 	return &ChainIDConverter{
-		StrToInt:      strToInt,
-		IntToStr:      intToStr,
-		CardanoChains: cardanoChains,
-		EvmChains:     evmChains,
+		StrToInt:        strToInt,
+		IntToStr:        intToStr,
+		CardanoChains:   cardanoChains,
+		EvmChains:       evmChains,
+		BitcoinChains:   bitcoinChains,
+		BitcoinNetworks: bitcoinNetworks,
 	}
 }
 

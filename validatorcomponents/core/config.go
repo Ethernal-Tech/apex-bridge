@@ -5,6 +5,7 @@ import (
 
 	apiCore "github.com/Ethernal-Tech/apex-bridge/api/core"
 	batcherCore "github.com/Ethernal-Tech/apex-bridge/batcher/core"
+	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
 	cardanotx "github.com/Ethernal-Tech/apex-bridge/cardano"
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	oracleCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
@@ -23,6 +24,7 @@ type AppConfig struct {
 	CardanoChains                map[string]*oracleCore.CardanoChainConfig `json:"cardanoChains"`
 	EthChains                    map[string]*oracleCore.EthChainConfig     `json:"ethChains"`
 	SolanaChains                 map[string]*oracleCore.SolanaChainConfig  `json:"solanaChains"`
+	BitcoinChains                map[string]*oracleCore.BitcoinChainConfig `json:"bitcoinChains"`
 	DirectionConfig              map[string]common.DirectionConfig         `json:"directionConfig"`
 	Bridge                       oracleCore.BridgeConfig                   `json:"bridge"`
 	BridgingSettings             oracleCore.BridgingSettings               `json:"bridgingSettings"`
@@ -78,6 +80,16 @@ func (appConfig *AppConfig) SetupDirectionConfig(directionConfig *common.Directi
 			data.DestinationChains = directionConfig.DestinationChains
 			data.Tokens = directionConfig.Tokens
 			appConfig.SolanaChains[chainID] = data
+		case appConfig.ChainIDConverter.IsBitcoinChainID(chainID):
+			if _, ok := appConfig.BitcoinChains[chainID]; !ok {
+				// skip if no configuration for registered chain
+				continue
+			}
+
+			data := appConfig.BitcoinChains[chainID]
+			data.DestinationChains = directionConfig.DestinationChains
+			data.Tokens = directionConfig.Tokens
+			appConfig.BitcoinChains[chainID] = data
 		default:
 			return fmt.Errorf("invalid chain while setting up direction config. %s", chainID)
 		}
@@ -91,9 +103,11 @@ func (appConfig *AppConfig) SeparateConfigs() (
 ) {
 	oracleCardanoChains := make(map[string]*oracleCore.CardanoChainConfig, len(appConfig.CardanoChains))
 	batcherChains := make(
-		[]batcherCore.ChainConfig, 0, len(appConfig.CardanoChains)+len(appConfig.EthChains)+len(appConfig.SolanaChains))
+		[]batcherCore.ChainConfig, 0, len(appConfig.CardanoChains)+len(appConfig.EthChains)+
+			len(appConfig.SolanaChains)+len(appConfig.BitcoinChains))
 	oracleEthChains := make(map[string]*oracleCore.EthChainConfig, len(appConfig.EthChains))
 	oracleSolanaChains := make(map[string]*oracleCore.SolanaChainConfig, len(appConfig.SolanaChains))
+	oracleBitcoinChains := make(map[string]*oracleCore.BitcoinChainConfig, len(appConfig.BitcoinChains))
 
 	for _, ccConfig := range appConfig.CardanoChains {
 		oracleCardanoChains[ccConfig.ChainID] = ccConfig
@@ -140,6 +154,17 @@ func (appConfig *AppConfig) SeparateConfigs() (
 		})
 	}
 
+	for _, bcConfig := range appConfig.BitcoinChains {
+		oracleBitcoinChains[bcConfig.ChainID] = bcConfig
+
+		chainSpecificJSONRaw, _ := bcConfig.BitcoinChainConfig.Serialize()
+		batcherChains = append(batcherChains, batcherCore.ChainConfig{
+			ChainID:       bcConfig.ChainID,
+			ChainType:     common.ChainTypeBitcoinStr,
+			ChainSpecific: chainSpecificJSONRaw,
+		})
+	}
+
 	oracleConfig := &oracleCore.AppConfig{
 		RunMode:                  appConfig.RunMode,
 		RefundEnabled:            appConfig.RefundEnabled,
@@ -153,6 +178,7 @@ func (appConfig *AppConfig) SeparateConfigs() (
 		CardanoChains:            oracleCardanoChains,
 		EthChains:                oracleEthChains,
 		SolanaChains:             oracleSolanaChains,
+		BitcoinChains:            oracleBitcoinChains,
 		ChainIDConverter:         appConfig.ChainIDConverter,
 	}
 
@@ -180,7 +206,8 @@ func (appConfig *AppConfig) ValidateDirectionConfig() error {
 		ecosystemTokensMap[tok.ID] = tok.Name
 	}
 
-	allChains := make([]string, 0, len(appConfig.CardanoChains)+len(appConfig.EthChains)+len(appConfig.SolanaChains))
+	allChains := make([]string, 0, len(appConfig.CardanoChains)+len(appConfig.EthChains)+
+		len(appConfig.SolanaChains)+len(appConfig.BitcoinChains))
 	for _, cc := range appConfig.CardanoChains {
 		allChains = append(allChains, cc.ChainID)
 	}
@@ -191,6 +218,10 @@ func (appConfig *AppConfig) ValidateDirectionConfig() error {
 
 	for _, sc := range appConfig.SolanaChains {
 		allChains = append(allChains, sc.ChainID)
+	}
+
+	for _, bc := range appConfig.BitcoinChains {
+		allChains = append(allChains, bc.ChainID)
 	}
 
 	for _, chainID := range allChains {
@@ -205,8 +236,13 @@ func (appConfig *AppConfig) ValidateDirectionConfig() error {
 
 		var foundCurrency bool
 
+		currencyName := wallet.AdaTokenName
+		if _, isBitcoin := appConfig.BitcoinChains[chainID]; isBitcoin {
+			currencyName = bitcointx.CurrencyTokenName
+		}
+
 		for tokID, tok := range dirConfig.Tokens {
-			if tok.ChainSpecific == wallet.AdaTokenName {
+			if tok.ChainSpecific == currencyName {
 				foundCurrency = true
 			}
 
@@ -256,6 +292,17 @@ func (appConfig *AppConfig) ValidateDirectionConfig() error {
 					return fmt.Errorf("invalid solana token address %s in direction config for chain: %s",
 						tok.ChainSpecific, sc.ChainID)
 				}
+			}
+		}
+	}
+
+	for _, bc := range appConfig.BitcoinChains {
+		dirConfig := appConfig.DirectionConfig[bc.ChainID]
+
+		for _, tok := range dirConfig.Tokens {
+			if tok.ChainSpecific != bitcointx.CurrencyTokenName {
+				return fmt.Errorf("invalid bitcoin token %s in direction config for chain: %s",
+					tok.ChainSpecific, bc.ChainID)
 			}
 		}
 	}

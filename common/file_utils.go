@@ -91,3 +91,18 @@ func SaveJSON[TObj any](path string, obj TObj, pretty bool) error {
 
 	return nil
 }
+
+// LoadChainIDsConfig loads the chain ids config like LoadConfig and validates it (a bitcoin chain
+// must name a supported network). Every place that reads the chain ids file must use it.
+func LoadChainIDsConfig(configPath string, configPrefix string) (*ChainIDsConfigFile, error) {
+	config, err := LoadConfig[ChainIDsConfigFile](configPath, configPrefix)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := config.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid chain ids config: %w", err)
+	}
+
+	return config, nil
+}
