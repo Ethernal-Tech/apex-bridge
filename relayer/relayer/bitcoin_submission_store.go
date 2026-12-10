@@ -25,7 +25,9 @@ type BitcoinSubmission struct {
 	TxID string `json:"txId"`
 	// Accepted is set once a broadcaster took b (or already knew it), and, for a fallback, the
 	// node itself knows b. false means UNKNOWN, not rejected: a record written before the
-	// broadcast, or after an attempt that failed, has it unset.
+	// broadcast, or after an attempt that failed, has it unset, and the tx can still be live on
+	// the network (a fallback may have relayed it). The stuck-tx routine needs its own rule for
+	// such a record (ask its node) and must not use AttemptHeight as HSubmit.
 	Accepted bool `json:"accepted,omitempty"`
 	// AcceptedBy is the index of the broadcaster that accepted b (0 is the node, 1.. the
 	// fallbacks); meaningful only when Accepted.
@@ -107,7 +109,8 @@ func (s *BitcoinSubmissionStore) Get() (*BitcoinSubmission, error) {
 // txid as the stored record, an acceptance is never lost and its height is never replaced: the
 // first accepted HSubmit and AcceptedBy are kept, a later attempt only updates AttemptHeight.
 // A record that is not accepted carries no HSubmit (a height taken before an acceptance is
-// not one), and an accepted one carries no Conflict.
+// not one) and keeps the Conflict of the stored record of the same tx; an accepted one carries no
+// Conflict.
 func (s *BitcoinSubmissionStore) Put(sub *BitcoinSubmission) error {
 	return s.db.Update(func(tx *bbolt.Tx) error {
 		bucket := tx.Bucket(bitcoinSubmissionBucket)
@@ -119,8 +122,14 @@ func (s *BitcoinSubmissionStore) Put(sub *BitcoinSubmission) error {
 				return fmt.Errorf("could not read previous bitcoin submission: %w", err)
 			}
 
-			if prev.BatchID == sub.BatchID && prev.TxID == sub.TxID && prev.Accepted {
-				sub.Accepted, sub.AcceptedBy, sub.HSubmit = true, prev.AcceptedBy, prev.HSubmit
+			if prev.BatchID == sub.BatchID && prev.TxID == sub.TxID {
+				if prev.Accepted {
+					sub.Accepted, sub.AcceptedBy, sub.HSubmit = true, prev.AcceptedBy, prev.HSubmit
+				} else {
+					// a poll in which nothing answered must not forget a conflict; only an
+					// acceptance clears it (below)
+					sub.Conflict = sub.Conflict || prev.Conflict
+				}
 			}
 		}
 

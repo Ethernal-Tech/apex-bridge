@@ -1265,3 +1265,76 @@ func TestBitcoinSubmissionStoreKeepsAcceptance(t *testing.T) {
 	require.Equal(t, int64(10), got.HSubmit)
 	require.Equal(t, 0, got.AcceptedBy)
 }
+
+// AD-1274: an all-timeout poll must not forget a conflict: one Error log in total.
+func TestBitcoinSendTxConflictSurvivesAnAllTimeoutPoll(t *testing.T) {
+	t.Parallel()
+
+	f := newBtcFixture(t)
+	node := &fakeBtcProvider{tip: 10, broadcast: func(*wire.MsgTx) error { return errMissingInputs }}
+	ops, logs := newTestBtcOps(t, node)
+
+	require.Error(t, sendBtc(t, ops, f))
+
+	node.broadcast = func(*wire.MsgTx) error { return errors.New("timeout") }
+
+	require.Error(t, sendBtc(t, ops, f))
+
+	sub, err := ops.store.Get()
+	require.NoError(t, err)
+	require.True(t, sub.Conflict, "the timeout poll keeps the conflict")
+
+	node.broadcast = func(*wire.MsgTx) error { return errMissingInputs }
+
+	require.Error(t, sendBtc(t, ops, f))
+	require.Equal(t, 1, strings.Count(logs.String(), "[ERROR]"))
+}
+
+// AD-1274: an unverifiable fallback does not stop the next fallback from being tried.
+func TestBitcoinSendTxTriesAllFallbacksBeforeFailing(t *testing.T) {
+	t.Parallel()
+
+	f := newBtcFixture(t)
+	down := func(*wire.MsgTx) error { return errors.New("connection refused") }
+	primary := &fakeBtcProvider{tip: 8, broadcast: down}
+	fb1 := &fakeBtcProvider{}
+	fb2 := &fakeBtcProvider{}
+	ops, _ := newTestBtcOps(t, primary, fb1, fb2)
+
+	// the node does not know the tx on the first check and does on the second
+	checks := 0
+	ops.provider = &statusSeqProvider{fakeBtcProvider: primary, answer: func() provider.TxStatus {
+		checks++
+		if checks == 1 {
+			return provider.TxStatus{}
+		}
+
+		return provider.TxStatus{State: provider.TxStateMempool}
+	}}
+
+	require.NoError(t, sendBtc(t, ops, f))
+	require.Len(t, fb1.sent, 1)
+	require.Len(t, fb2.sent, 1)
+
+	sub, err := ops.store.Get()
+	require.NoError(t, err)
+	require.True(t, sub.Accepted)
+	require.Equal(t, 2, sub.AcceptedBy)
+
+	// every fallback unverifiable: an error naming the fallbacks
+	ops2, _ := newTestBtcOps(t, &fakeBtcProvider{tip: 8, broadcast: down}, &fakeBtcProvider{}, &fakeBtcProvider{})
+
+	err = sendBtc(t, ops2, f)
+	require.ErrorContains(t, err, "fallback broadcaster 1")
+	require.ErrorContains(t, err, "fallback broadcaster 2")
+}
+
+type statusSeqProvider struct {
+	*fakeBtcProvider
+
+	answer func() provider.TxStatus
+}
+
+func (p *statusSeqProvider) GetTxStatus(context.Context, chainhash.Hash) (provider.TxStatus, error) {
+	return p.answer(), nil
+}

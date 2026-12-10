@@ -185,7 +185,8 @@ func (o *BitcoinChainOperations) GetRelayerBalance(ctx context.Context) (*big.In
 }
 
 // Close waits for a SendTx in flight, then releases the submission store. A later SendTx
-// returns errBitcoinRelayerClosed.
+// returns errBitcoinRelayerClosed. The wait relies on the providers' own request timeouts (the
+// relayer manager cancels the context first, which ends the requests as well).
 func (o *BitcoinChainOperations) Close() error {
 	o.closeMu.Lock()
 	defer o.closeMu.Unlock()
@@ -263,7 +264,7 @@ func (o *BitcoinChainOperations) SendTx(
 	// carries no H_submit; an earlier acceptance of the same batch tx is kept by the store.
 	prev, err := o.store.Get()
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to read previous submission: %w", err)
 	}
 
 	conflictKnown := prev != nil && prev.BatchID == submission.BatchID &&
@@ -434,8 +435,11 @@ func (o *BitcoinChainOperations) broadcast(
 					o.logger.Warn("confirmed batch - a fallback accepted the tx, the node does not know it yet",
 						"txid", txid, "broadcaster", i, "err", verifyErr)
 
-					return outcome, fmt.Errorf("batch tx %s: accepted by fallback broadcaster %d, "+
-						"not yet confirmed by the node: %w", txid, i, verifyErr)
+					// not proven yet: try the remaining fallbacks, fail only after all of them
+					errs = append(errs, fmt.Errorf("accepted by fallback broadcaster %d, "+
+						"not yet confirmed by the node: %w", i, verifyErr))
+
+					continue
 				}
 			}
 

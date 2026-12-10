@@ -116,6 +116,12 @@ instead. Whatever the source, a `user:password` is written in plain text into th
 but the validator components config, the relayer config and the chain ids file are not written as one transaction: if
 the command fails in between, the files written so far stay updated, so rerun it.
 
+**Bitcoin relayer broadcasting.** The relayer sends a confirmed batch with `sendrawtransaction` through `nodeRpc`, and
+tries the optional `fallbackBroadcasters` (same format as `nodeRpc`) when the node does not take it. A fallback's
+acceptance counts only when the primary node itself knows the transaction, checked with `getmempoolentry` and then
+`getrawtransaction`. Run the primary node with `-txindex=1`: without it a fallback-accepted transaction that is already
+mined cannot be verified, and the batch is retried until the node's mempool or index shows it.
+
 # How to generate ecdsa keys for evm relayer(s)
 ```shell
 $ go run ./main.go wallet-create --chain nexus --validator-data-dir /home/bbs/cardano --type relayer-evm --show-pk
