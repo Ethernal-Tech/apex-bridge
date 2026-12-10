@@ -52,8 +52,8 @@ github.com/DataDog/sketches-go v1.4.8 h1:pFk9BNn+Rzv8IMIoPUttoOpOr3bJOqU3P6EP5wK
 github.com/DataDog/sketches-go v1.4.8/go.mod h1:a/wjRUqzqtGS8qRHRPDCs4EAQfmvPDZGDlMIF5mxXOE=
 github.com/DataDog/zstd v1.5.8-0.20260421145859-31a7e515a571 h1:zDAogP70WYpLD6MiIjQ9tHZYmkfbFcsfGb26CMf99To=
 github.com/DataDog/zstd v1.5.8-0.20260421145859-31a7e515a571/go.mod h1:oyU0k4j1rV2Cxqy/hdGZzmVg3nJtHahZBImIK9ejcDA=
-github.com/Ethernal-Tech/bitcoin-infrastructure v0.0.0-20261210091913-df5cf42bedec h1:QfLiLhmgevIsaoU+tnb5VbUVhohWFMNFD9u+HpLJz4I=
-github.com/Ethernal-Tech/bitcoin-infrastructure v0.0.0-20261210091913-df5cf42bedec/go.mod h1:qTBM0NxQb9x0f9AbwgEAI7u05VoI9P/+z3njhS7mYs4=
+github.com/Ethernal-Tech/bitcoin-infrastructure v0.0.0-20261210125915-cb744766336a h1:K0W9UhqoPYaHbFIWYUERWJIx6+xGZGxLbtZ3DDQzGJ0=
+github.com/Ethernal-Tech/bitcoin-infrastructure v0.0.0-20261210125915-cb744766336a/go.mod h1:qTBM0NxQb9x0f9AbwgEAI7u05VoI9P/+z3njhS7mYs4=
 github.com/Ethernal-Tech/blockchain-event-tracker v0.0.0-20261023113908-ed976452bc2d h1:yJp+jYFHGiPrFf8EmjI/kJOg5SrQ8peW6JDO86sLDKI=
 github.com/Ethernal-Tech/blockchain-event-tracker v0.0.0-20261023113908-ed976452bc2d/go.mod h1:PVyFIDYImtT8fzpX5Q9xLi0TqAVENf5oif0uxvBQbXU=
 github.com/Ethernal-Tech/bn256 v0.0.0-20240711150404-47c82e53dd19 h1:a96KsZz67W/Nn6Kx55A4eaMngFNsm5A5A6MRYF2xu8U=
@@ -104,10 +104,14 @@ github.com/btcsuite/btcd/address/v2 v2.0.1 h1:JUZpR5mFTkkOH0qYlp9Z9WEIFTVqvuLv1M
 github.com/btcsuite/btcd/address/v2 v2.0.1/go.mod h1:gTEw79h3lHtpojc7eZCKJRPLYs7HFmVsF6rKMzNVD+g=
 github.com/btcsuite/btcd/btcec/v2 v2.5.1 h1:zDnj4h0PTlFz69xIhoGGXYkkkYxPgTv/AfjBxQQLlnE=
 github.com/btcsuite/btcd/btcec/v2 v2.5.1/go.mod h1:jCw+V1Y+1y1AruEuF21h2wkWXiPBlAPE78UJHxwqdDk=
+github.com/btcsuite/btcd/btcutil/v2 v2.0.0 h1:77pgf/4tjWaSBLdos8yiWVWL3rSphxWNqkLwcyONExA=
+github.com/btcsuite/btcd/btcutil/v2 v2.0.0/go.mod h1:ZF8MMdsx1JGgvHJUanxbigekSO+8bN/ai34LBk/lg3c=
 github.com/btcsuite/btcd/chaincfg/v2 v2.0.0 h1:M/RTtXfXA9odC1RUEOyZFXj/NXKVHPYZXVjb60xTOok=
 github.com/btcsuite/btcd/chaincfg/v2 v2.0.0/go.mod h1:rHgHIXYYfn70m25a+BJ9f9z7VZAsTiDQGB2XYaippGQ=
 github.com/btcsuite/btcd/chainhash/v2 v2.0.0 h1:PMLlSloHJuEeB80XG9EjpXWNEKAZAMLl6YHZ6YsEuoA=
 github.com/btcsuite/btcd/chainhash/v2 v2.0.0/go.mod h1:mKxcZ7oGTXE7IRV+sS9hP4EVBwc/SzfNR+52IsOP9j8=
+github.com/btcsuite/btcd/psbt/v2 v2.0.1 h1:4blJToAqtpIm8wPUD21tnqo4qqiRTmcb7lub3mZlxa4=
+github.com/btcsuite/btcd/psbt/v2 v2.0.1/go.mod h1:O7URUVrhi6aC5+Qhl0vhtqo2KdltG+vRv44ecPlan+E=
 github.com/btcsuite/btcd/txscript/v2 v2.0.1 h1:CtcL8D70HTWsR956TqRxkqX+EsmHulXEegjhBJwizI0=
 github.com/btcsuite/btcd/txscript/v2 v2.0.1/go.mod h1:/IYy6xXBmbI0KW6I2ohEhVXPboOUhRrZmCVDr4NfqBg=
 github.com/btcsuite/btcd/wire/v2 v2.0.2 h1:cvBEg/e6rqRTLGTw+BRajdjOKypoa0+ZLxgzfJ7rnnY=
@@ -383,6 +387,8 @@ github.com/json-iterator/go v1.1.12 h1:PV8peI4a0ysnczrg+LtxykD8LfKY9ML6u2jnxaEnr
 github.com/json-iterator/go v1.1.12/go.mod h1:e30LSqwooZae/UwlEbR2852Gd8hjQvJoHmT4TnhNGBo=
 github.com/julienschmidt/httprouter v1.2.0/go.mod h1:SYymIcj16QtmaHHD7aYtjjsJG7VTCxuUUipMqKk8s4w=
 github.com/julienschmidt/httprouter v1.3.0/go.mod h1:JR6WtHb+2LUe8TCKY3cZOxFyyO8IZAc4RVcycCCAKdM=
+github.com/kcalvinalvin/anet v0.0.0-20251112173137-d8ddc1f6dbee h1:FPP9HDkBbPyniu+u7FHZg+kKFX1WW0gxOGteJ0h3AJk=
+github.com/kcalvinalvin/anet v0.0.0-20251112173137-d8ddc1f6dbee/go.mod h1:N6sz6HwJAenJ6d+/xmSl0ikfV05ZrVGmjt1ryy/WOtE=
 github.com/klauspost/compress v1.11.4/go.mod h1:aoV0uJVorq1K+umq18yTdKaF57EivdYsUV+/s2qKfXs=
 github.com/klauspost/compress v1.20.4 h1:dD0v/bvxtjCBqQu6sx1TNWkalEY5lNTIe+HY9w8TeNI=
 github.com/klauspost/compress v1.20.4/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=

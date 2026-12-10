@@ -108,7 +108,16 @@ type BitcoinChainConfig struct {
 	ChainID               string `json:"-"`
 	FeeAddrBridgingAmount uint64 `json:"feeAddressBridgingAmount"` // in satoshis
 	TreasuryAddress       string `json:"treasuryAddress"`
+	// MinOperationFee and MinColCoinsAllowedToBridge are in satoshis.
+	MinOperationFee            uint64 `json:"minOperationFee"`
+	MinColCoinsAllowedToBridge uint64 `json:"minColCoinsAllowedToBridge"`
+	// RestartSyncerPullCheck is how often the chain observer checks that the indexer still makes
+	// progress and restarts it when it does not; DefaultRestartSyncerPullCheck when zero.
+	RestartSyncerPullCheck time.Duration `json:"restartSyncerPullCheck"`
 }
+
+// DefaultRestartSyncerPullCheck is the watchdog period of the Bitcoin chain observer.
+const DefaultRestartSyncerPullCheck = time.Minute
 
 type SubmitConfig struct {
 	ConfirmedBlocksThreshold  int             `json:"confirmedBlocksThreshold"`

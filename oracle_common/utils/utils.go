@@ -26,6 +26,7 @@ type ChainConfigResult struct {
 	Cardano *core.CardanoChainConfig
 	Eth     *core.EthChainConfig
 	Solana  *core.SolanaChainConfig
+	Bitcoin *core.BitcoinChainConfig
 }
 
 func GetChainConfigResult(appConfig *core.AppConfig, chainID string) ChainConfigResult {
@@ -41,11 +42,15 @@ func GetChainConfigResult(appConfig *core.AppConfig, chainID string) ChainConfig
 		return ChainConfigResult{Solana: cfg}
 	}
 
+	if cfg, exists := appConfig.BitcoinChains[chainID]; exists {
+		return ChainConfigResult{Bitcoin: cfg}
+	}
+
 	return ChainConfigResult{}
 }
 
 func (ccr *ChainConfigResult) IsNone() bool {
-	return ccr.Cardano == nil && ccr.Eth == nil && ccr.Solana == nil
+	return ccr.Cardano == nil && ccr.Eth == nil && ccr.Solana == nil && ccr.Bitcoin == nil
 }
 
 func (ccr *ChainConfigResult) GetChainType() string {
@@ -59,6 +64,10 @@ func (ccr *ChainConfigResult) GetChainType() string {
 
 	if ccr.Solana != nil {
 		return common.ChainTypeSolanaStr
+	}
+
+	if ccr.Bitcoin != nil {
+		return common.ChainTypeBitcoinStr
 	}
 
 	return ""
@@ -229,9 +238,37 @@ func GetDestChainInfoResult(
 			MinColCoinsAllowedToBridge: common.LamportToWei(
 				new(big.Int).SetUint64(destChainConfig.Solana.MinColCoinsAllowedToBridge)),
 		}, nil
+	case destChainConfig.Bitcoin != nil:
+		return getBitcoinDestChainInfo(destChainID, destChainConfig.Bitcoin, appConfig)
 	default:
 		return nil, fmt.Errorf("unknown destination chain config")
 	}
+}
+
+func getBitcoinDestChainInfo(
+	destChainID string, config *core.BitcoinChainConfig, appConfig *core.AppConfig,
+) (*DestChainInfo, error) {
+	currencyDestID, err := config.GetCurrencyID()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get currency ID for destination chain %s: %w", destChainID, err)
+	}
+
+	feeAddrBridgingWei, err := common.SatsToWei(new(big.Int).SetUint64(config.FeeAddrBridgingAmount))
+	if err != nil {
+		return nil, fmt.Errorf("fee address bridging amount of chain %s: %w", destChainID, err)
+	}
+
+	minColCoinsWei, err := common.SatsToWei(new(big.Int).SetUint64(config.MinColCoinsAllowedToBridge))
+	if err != nil {
+		return nil, fmt.Errorf("min amount allowed to bridge of chain %s: %w", destChainID, err)
+	}
+
+	return &DestChainInfo{
+		FeeAddress:                 appConfig.GetFeeMultisigAddress(destChainID),
+		FeeAddrBridgingWei:         feeAddrBridgingWei,
+		CurrencyTokenID:            currencyDestID,
+		MinColCoinsAllowedToBridge: minColCoinsWei,
+	}, nil
 }
 
 func NormalizeAddr(addr string) string {
