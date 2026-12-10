@@ -105,6 +105,17 @@ func LoadArtifacts(directory string, names ...string) (map[string]*Artifact, err
 	return result, nil
 }
 
+// NpmInstallArgs returns the npm arguments that install the dependencies of the repository in dir:
+// `ci` when it has a package-lock.json, so a tracked lock file is never rewritten, otherwise `install`.
+// Warnings are silenced because ExecuteCLICommand treats any stderr output as a failure.
+func NpmInstallArgs(dir string) []string {
+	if _, err := os.Stat(filepath.Join(dir, "package-lock.json")); err == nil {
+		return []string{"ci", "--loglevel=error"}
+	}
+
+	return []string{"install", "--loglevel=error"}
+}
+
 // CloneAndBuildContracts clones and builds smart contracts
 // Note: git and npm must be in the path, repository must use hardhat
 func CloneAndBuildContracts(
@@ -135,7 +146,7 @@ func CloneAndBuildContracts(
 		}
 	}
 
-	_, err := common.ExecuteCLICommand("npm", []string{"install"}, dir)
+	_, err := common.ExecuteCLICommand("npm", NpmInstallArgs(dir), dir)
 	if err != nil && !strings.Contains(strings.ToLower(err.Error()), npmInstallDeprecatedErr) {
 		return "", fmt.Errorf("failed to install npm dependencies: %w", err)
 	}

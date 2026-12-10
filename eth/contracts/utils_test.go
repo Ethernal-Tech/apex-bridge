@@ -6,7 +6,9 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -250,4 +252,14 @@ func TestRunGit(t *testing.T) {
 	require.NoError(t, runGit(dir, "symbolic-ref", "-q", "HEAD"))
 	require.NoError(t, runGit(dir, "checkout", "--quiet", "v1"))
 	require.Error(t, runGit(dir, "symbolic-ref", "-q", "HEAD"))
+}
+
+func TestNpmInstallArgs(t *testing.T) {
+	dir := t.TempDir()
+
+	require.Equal(t, []string{"install", "--loglevel=error"}, NpmInstallArgs(dir))
+
+	// with a lock file npm ci installs exactly what it pins and never rewrites it
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "package-lock.json"), []byte("{}"), 0600))
+	require.Equal(t, []string{"ci", "--loglevel=error"}, NpmInstallArgs(dir))
 }

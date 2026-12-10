@@ -308,8 +308,8 @@ func cloneAndBuildRepo(
 }
 
 func buildRepo(contractDir string, outputter common.OutputFormatter) error {
-	if _, err := common.ExecuteCLICommand("npm", []string{"install"}, contractDir); err != nil {
-		_, _ = outputter.Write(fmt.Appendf(nil, "Failed to execute npm install: %s", err.Error()))
+	if _, err := common.ExecuteCLICommand("npm", ethcontracts.NpmInstallArgs(contractDir), contractDir); err != nil {
+		_, _ = outputter.Write(fmt.Appendf(nil, "Failed to install npm dependencies: %s", err.Error()))
 		outputter.WriteOutput()
 	}
 
