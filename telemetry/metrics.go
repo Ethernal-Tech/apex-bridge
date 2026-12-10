@@ -82,3 +82,23 @@ func UpdateRelayerBalance(chain string, val uint64) {
 func UpdateRelayerSendTxFailed(chain string) {
 	metrics.IncrCounter([]string{relayerMetricsPrefix, "send_tx_failed_counter", chain}, 1)
 }
+
+// Kinds of the Bitcoin oracle alert counter.
+const (
+	BitcoinAlertUnknownBridgeSpend   = "unknown_bridge_spend"
+	BitcoinAlertBatchTxMismatch      = "batch_txid_mismatch"
+	BitcoinAlertIgnoredPayment       = "ignored_payment"
+	BitcoinAlertNonRefundableDeposit = "non_refundable_deposit"
+	BitcoinAlertUnclassifiableTx     = "unclassifiable_tx"
+	BitcoinAlertDeferredBridgeSpend  = "deferred_bridge_spend"
+	BitcoinAlertDeferralExpired      = "deferral_expired"
+	BitcoinAlertStaleExpectedTx      = "stale_expected_tx"
+	BitcoinAlertBlockWaitsForTx      = "block_waits_for_tx"
+	BitcoinAlertFeeAddressPayment    = "fee_address_payment"
+	BitcoinAlertHistoricalBatch      = "historical_batch_unverified"
+)
+
+// UpdateOracleBitcoinAlertCounter counts an event of the Bitcoin oracle that needs attention, by kind.
+func UpdateOracleBitcoinAlertCounter(chain, kind string) {
+	metrics.IncrCounter([]string{oracleMetricsPrefix, "bitcoin_alert_counter", chain, kind}, 1)
+}

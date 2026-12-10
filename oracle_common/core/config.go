@@ -114,10 +114,57 @@ type BitcoinChainConfig struct {
 	// RestartSyncerPullCheck is how often the chain observer checks that the indexer still makes
 	// progress and restarts it when it does not; DefaultRestartSyncerPullCheck when zero.
 	RestartSyncerPullCheck time.Duration `json:"restartSyncerPullCheck"`
+	// MaxAmountAllowedToBridgeSats is the per-transfer cap in satoshis. It is required (> 0): the
+	// oracle refuses to start without it. The shared MaxAmountAllowedToBridge (wei) is a second bound.
+	MaxAmountAllowedToBridgeSats uint64 `json:"maxAmountAllowedToBridgeSats"`
+	// MinHotWalletIncrementSats is the least value of a fund (hot wallet increment) deposit in
+	// satoshis; the minimum bridging fee when zero.
+	MinHotWalletIncrementSats uint64 `json:"minHotWalletIncrementSats"`
+	// DeferredBatchTxMaxBlocks is how many confirmed blocks a spend of bridge UTXOs that carries a
+	// batch id the bridge has not reached yet waits for the batch; DefaultDeferredBatchTxMaxBlocks
+	// when zero. After that it is a critical alert.
+	DeferredBatchTxMaxBlocks uint `json:"deferredBatchTxMaxBlocks"`
+	// StaleExpectedTxBlocks is the age in confirmed blocks after which an expected batch tx that
+	// was not seen on chain raises a warning; DefaultStaleExpectedTxBlocks when zero.
+	StaleExpectedTxBlocks uint `json:"staleExpectedTxBlocks"`
 }
 
-// DefaultRestartSyncerPullCheck is the watchdog period of the Bitcoin chain observer.
-const DefaultRestartSyncerPullCheck = time.Minute
+const (
+	// DefaultRestartSyncerPullCheck is the watchdog period of the Bitcoin chain observer.
+	DefaultRestartSyncerPullCheck = time.Minute
+	// DefaultDeferredBatchTxMaxBlocks bounds how long a tagged bridge spend waits for its batch.
+	DefaultDeferredBatchTxMaxBlocks = uint(6)
+	// DefaultStaleExpectedTxBlocks is the age of an expected batch tx that is worth a warning.
+	DefaultStaleExpectedTxBlocks = uint(36)
+)
+
+// ValidateOracleSettings checks the settings the Bitcoin oracle needs on top of the shared ones.
+func (config BitcoinChainConfig) ValidateOracleSettings() error {
+	if config.MaxAmountAllowedToBridgeSats == 0 {
+		return fmt.Errorf("bitcoin chain %s: maxAmountAllowedToBridgeSats is required and must be positive",
+			config.ChainID)
+	}
+
+	return nil
+}
+
+// DeferredBatchTxMaxBlocksOrDefault is DeferredBatchTxMaxBlocks with its default applied.
+func (config BitcoinChainConfig) DeferredBatchTxMaxBlocksOrDefault() uint {
+	if config.DeferredBatchTxMaxBlocks == 0 {
+		return DefaultDeferredBatchTxMaxBlocks
+	}
+
+	return config.DeferredBatchTxMaxBlocks
+}
+
+// StaleExpectedTxBlocksOrDefault is StaleExpectedTxBlocks with its default applied.
+func (config BitcoinChainConfig) StaleExpectedTxBlocksOrDefault() uint {
+	if config.StaleExpectedTxBlocks == 0 {
+		return DefaultStaleExpectedTxBlocks
+	}
+
+	return config.StaleExpectedTxBlocks
+}
 
 type SubmitConfig struct {
 	ConfirmedBlocksThreshold  int             `json:"confirmedBlocksThreshold"`
