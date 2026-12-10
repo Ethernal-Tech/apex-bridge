@@ -50,7 +50,7 @@ func NewTypeRegisterWithChains(
 	return reg
 }
 
-// RegisterBitcoinChains registers bitcoinType for every configured Bitcoin chain. It is separate
+// RegisterBitcoinChains registers (groundwork: the Bitcoin oracle wiring follows in a later change) bitcoinType for every configured Bitcoin chain. It is separate
 // from NewTypeRegisterWithChains so that the signature of the latter stays unchanged.
 func RegisterBitcoinChains(reg common.TypeRegister, appConfig *AppConfig, bitcoinType reflect.Type) {
 	if bitcoinType == nil {
@@ -166,6 +166,7 @@ type ReceiverValidationContext struct {
 	CardanoDestConfig *CardanoChainConfig
 	EthDestConfig     *EthChainConfig
 	SolanaDestConfig  *SolanaChainConfig
+	// BitcoinDestConfig is groundwork; the Bitcoin receiver validation that uses it follows.
 	BitcoinDestConfig *BitcoinChainConfig
 
 	BridgingSettings           *BridgingSettings

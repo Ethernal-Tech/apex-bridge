@@ -1,7 +1,5 @@
 {
   "confirmationBlockCount": 6,
-  "heightRoundingThreshold": 6,
-  "noBatchPeriodPercent": 0.2,
   "maxInputsPerBatch": 50,
   "minBridgingInputs": 0,
   "maxFeeUtxoCount": 1,

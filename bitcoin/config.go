@@ -28,6 +28,9 @@ const (
 
 	DefaultConfirmationBlockCount = uint(6)
 	MaxConfirmationBlockCount     = uint(144)
+	// MinMainnetConfirmationBlockCount is the least confirmations accepted on mainnet; other
+	// networks accept 1.
+	MinMainnetConfirmationBlockCount = uint(6)
 
 	DefaultHeightRoundingThreshold = uint64(6)
 	MinHeightRoundingThreshold     = uint64(3)
@@ -62,7 +65,10 @@ const (
 	DefaultBatchMultiplierPct  = int64(120)
 	DefaultCancelMultiplierPct = int64(175)
 	MinMultiplierPct           = int64(100)
-	MaxMultiplierPct           = int64(1000)
+	// MaxMultiplierPct is an apex-bridge rule, tighter than the library's 1000.
+	MaxMultiplierPct = int64(300)
+	// MaxBoostFeeSatsLimit bounds StuckTx.MaxBoostFeeSats (0.1 BTC).
+	MaxBoostFeeSatsLimit = int64(10_000_000)
 
 	DefaultBoostAfterBlocks  = uint32(3)
 	DefaultCancelAfterBlocks = uint32(6)
@@ -84,14 +90,6 @@ type BitcoinChainConfig struct {
 	// ConfirmationBlockCount is the number of blocks after which a deposit/payout is confirmed
 	// (indexer confirmed view). IDENTICAL. Default 6.
 	ConfirmationBlockCount uint `json:"confirmationBlockCount"`
-	// HeightRoundingThreshold rounds the tip height down to a multiple of it to get the reference
-	// height of a batch (indexer.FeeRateConfig.HeightRoundingThreshold, txbuilder.BatchParams.Height).
-	// 3..144, default 6. IDENTICAL. Must equal FeeRate.HeightRoundingThreshold.
-	HeightRoundingThreshold uint64 `json:"heightRoundingThreshold"`
-	// NoBatchPeriodPercent is the share of the rounding window at each end in which no batch is
-	// made (indexer.FeeRateConfig.NoBatchPeriodPercent). In (0, 0.5), default 0.2. IDENTICAL.
-	// Must equal FeeRate.NoBatchPeriodPercent.
-	NoBatchPeriodPercent float64 `json:"noBatchPeriodPercent"`
 	// MaxInputsPerBatch caps the bridging inputs of a batch. 0 means only the transaction size
 	// limit of the library applies; at most MaxInputsPerBatchLimit. IDENTICAL.
 	MaxInputsPerBatch int `json:"maxInputsPerBatch"`
@@ -154,13 +152,19 @@ type AnchorConfig struct {
 	BlockHash string `json:"blockHash"`
 }
 
+// The ordering rules cancelMultiplierPct >= batchMultiplierPct, boostAfterBlocks < cancelAfterBlocks and
+// cancelAfterBlocks <= 144, and the multiplier maximum of 300, are apex-bridge rules, not library ones.
+//
 // FeeRate configures the deterministic base fee rate and the multipliers. The first group feeds
 // indexer.FeeRateConfig, the second txbuilder.BatchParams/CancelParams. Every field is
 // IDENTICAL on all validators. The percentile is fixed at P75 (FeePercentile).
 type FeeRate struct {
-	// HeightRoundingThreshold: indexer.FeeRateConfig.HeightRoundingThreshold. Default 6.
+	// HeightRoundingThreshold rounds the tip height down to a multiple of it to get the reference
+	// height of a batch (indexer.FeeRateConfig.HeightRoundingThreshold, txbuilder.BatchParams.Height).
+	// 3..144, default 6. The single source: the batcher reads it from here.
 	HeightRoundingThreshold uint64 `json:"heightRoundingThreshold"`
-	// NoBatchPeriodPercent: indexer.FeeRateConfig.NoBatchPeriodPercent. Default 0.2.
+	// NoBatchPeriodPercent is the share of the rounding window at each end in which no batch is
+	// made (indexer.FeeRateConfig.NoBatchPeriodPercent). In (0, 0.5), default 0.2. The single source.
 	NoBatchPeriodPercent float64 `json:"noBatchPeriodPercent"`
 	// TipOffset: indexer.FeeRateConfig.TipOffset, 1..12, default 1.
 	TipOffset uint64 `json:"tipOffset"`
@@ -171,11 +175,15 @@ type FeeRate struct {
 	// MinFeeRateSatPerKvB: indexer.FeeRateConfig.MinFeeRate, default 1000.
 	MinFeeRateSatPerKvB int64 `json:"minFeeRateSatPerKvB"`
 	// MaxFeeRateSatPerKvB: indexer.FeeRateConfig.MaxFeeRate. REQUIRED, no default: it is the
-	// spending cap. At most 10,000,000 and not below the minimum.
+	// spending cap. At most 10,000,000 and not below the minimum. The ceiling also applies AFTER the
+	// multipliers: maxFeeRate x cancelMultiplierPct/100 (and x batchMultiplierPct/100) must stay
+	// within 10,000,000, because the builders pay the multiplied rate.
 	MaxFeeRateSatPerKvB int64 `json:"maxFeeRateSatPerKvB"`
-	// MinRelayFeeSatPerKvB: txbuilder.BatchParams.MinRelayFee, default 1000.
+	// MinRelayFeeSatPerKvB: txbuilder.BatchParams.MinRelayFee, at least 1. In the library 0 means
+	// "default", so here 0 is replaced by the default 1000 before validation.
 	MinRelayFeeSatPerKvB int64 `json:"minRelayFeeSatPerKvB"`
-	// IncrementalRelayFeeSatPerKvB: txbuilder.BatchParams.IncrementalRelayFee, default 1000.
+	// IncrementalRelayFeeSatPerKvB: txbuilder.BatchParams.IncrementalRelayFee, at least 1; 0 means
+	// the default 1000 (as in the library).
 	IncrementalRelayFeeSatPerKvB int64 `json:"incrementalRelayFeeSatPerKvB"`
 	// BatchMultiplierPct: txbuilder.BatchParams.BatchFeeMultiplierPct, 100..1000, default 120.
 	BatchMultiplierPct int64 `json:"batchMultiplierPct"`
@@ -231,14 +239,6 @@ func (config *BitcoinChainConfig) ApplyDefaults() {
 
 	setU(&config.ConfirmationBlockCount, DefaultConfirmationBlockCount)
 
-	if config.HeightRoundingThreshold == 0 {
-		config.HeightRoundingThreshold = DefaultHeightRoundingThreshold
-	}
-
-	if config.NoBatchPeriodPercent == 0 {
-		config.NoBatchPeriodPercent = DefaultNoBatchPeriodPercent
-	}
-
 	if config.MaxFeeUtxoCount == 0 {
 		config.MaxFeeUtxoCount = DefaultMaxFeeUtxoCount
 	}
@@ -246,11 +246,11 @@ func (config *BitcoinChainConfig) ApplyDefaults() {
 	f := &config.FeeRate
 
 	if f.HeightRoundingThreshold == 0 {
-		f.HeightRoundingThreshold = config.HeightRoundingThreshold
+		f.HeightRoundingThreshold = DefaultHeightRoundingThreshold
 	}
 
 	if f.NoBatchPeriodPercent == 0 {
-		f.NoBatchPeriodPercent = config.NoBatchPeriodPercent
+		f.NoBatchPeriodPercent = DefaultNoBatchPeriodPercent
 	}
 
 	if f.TipOffset == 0 {
@@ -294,7 +294,7 @@ func (config BitcoinChainConfig) Validate() error {
 		return err
 	}
 
-	if err := config.FeeRate.validate(config); err != nil {
+	if err := config.FeeRate.validate(); err != nil {
 		return err
 	}
 
@@ -306,12 +306,9 @@ func (config BitcoinChainConfig) validateChain() error {
 	case config.ConfirmationBlockCount < 1 || config.ConfirmationBlockCount > MaxConfirmationBlockCount:
 		return fmt.Errorf("confirmationBlockCount %d is not in [1, %d]",
 			config.ConfirmationBlockCount, MaxConfirmationBlockCount)
-	case config.HeightRoundingThreshold < MinHeightRoundingThreshold ||
-		config.HeightRoundingThreshold > MaxHeightRoundingThreshold:
-		return fmt.Errorf("heightRoundingThreshold %d is not in [%d, %d]", config.HeightRoundingThreshold,
-			MinHeightRoundingThreshold, MaxHeightRoundingThreshold)
-	case !(config.NoBatchPeriodPercent > 0 && config.NoBatchPeriodPercent < 0.5):
-		return fmt.Errorf("noBatchPeriodPercent %v is not in (0, 0.5)", config.NoBatchPeriodPercent)
+	case isMainnet(config.Network) && config.ConfirmationBlockCount < MinMainnetConfirmationBlockCount:
+		return fmt.Errorf("confirmationBlockCount %d is below %d, the minimum on mainnet",
+			config.ConfirmationBlockCount, MinMainnetConfirmationBlockCount)
 	case config.MaxInputsPerBatch < 0 || config.MaxInputsPerBatch > MaxInputsPerBatchLimit:
 		return fmt.Errorf("maxInputsPerBatch %d is not in [0, %d]", config.MaxInputsPerBatch, MaxInputsPerBatchLimit)
 	case config.MinBridgingInputs < 0 ||
@@ -372,14 +369,13 @@ func (n NodeRPC) validate() error {
 	return nil
 }
 
-func (f FeeRate) validate(c BitcoinChainConfig) error {
+func (f FeeRate) validate() error {
 	switch {
-	case f.HeightRoundingThreshold != c.HeightRoundingThreshold:
-		return fmt.Errorf("feeRate.heightRoundingThreshold %d differs from heightRoundingThreshold %d",
-			f.HeightRoundingThreshold, c.HeightRoundingThreshold)
-	case f.NoBatchPeriodPercent != c.NoBatchPeriodPercent:
-		return fmt.Errorf("feeRate.noBatchPeriodPercent %v differs from noBatchPeriodPercent %v",
-			f.NoBatchPeriodPercent, c.NoBatchPeriodPercent)
+	case f.HeightRoundingThreshold < MinHeightRoundingThreshold || f.HeightRoundingThreshold > MaxHeightRoundingThreshold:
+		return fmt.Errorf("feeRate.heightRoundingThreshold %d is not in [%d, %d]", f.HeightRoundingThreshold,
+			MinHeightRoundingThreshold, MaxHeightRoundingThreshold)
+	case !(f.NoBatchPeriodPercent > 0 && f.NoBatchPeriodPercent < 0.5):
+		return fmt.Errorf("feeRate.noBatchPeriodPercent %v is not in (0, 0.5)", f.NoBatchPeriodPercent)
 	case f.TipOffset < 1 || f.TipOffset > MaxTipOffset:
 		return fmt.Errorf("feeRate.tipOffset %d is not in [1, %d]", f.TipOffset, MaxTipOffset)
 	case f.Window < 1 || f.Window > MaxWindow:
@@ -395,10 +391,10 @@ func (f FeeRate) validate(c BitcoinChainConfig) error {
 	case f.MaxFeeRateSatPerKvB < f.MinFeeRateSatPerKvB:
 		return fmt.Errorf("feeRate.maxFeeRateSatPerKvB %d is below the minimum %d",
 			f.MaxFeeRateSatPerKvB, f.MinFeeRateSatPerKvB)
-	case f.MinRelayFeeSatPerKvB < 0 || f.MinRelayFeeSatPerKvB > MaxFeeRateCeiling:
-		return fmt.Errorf("feeRate.minRelayFeeSatPerKvB %d is not in [0, %d]", f.MinRelayFeeSatPerKvB, MaxFeeRateCeiling)
-	case f.IncrementalRelayFeeSatPerKvB < 0 || f.IncrementalRelayFeeSatPerKvB > MaxFeeRateCeiling:
-		return fmt.Errorf("feeRate.incrementalRelayFeeSatPerKvB %d is not in [0, %d]",
+	case f.MinRelayFeeSatPerKvB < 1 || f.MinRelayFeeSatPerKvB > MaxFeeRateCeiling:
+		return fmt.Errorf("feeRate.minRelayFeeSatPerKvB %d is not in [1, %d]", f.MinRelayFeeSatPerKvB, MaxFeeRateCeiling)
+	case f.IncrementalRelayFeeSatPerKvB < 1 || f.IncrementalRelayFeeSatPerKvB > MaxFeeRateCeiling:
+		return fmt.Errorf("feeRate.incrementalRelayFeeSatPerKvB %d is not in [1, %d]",
 			f.IncrementalRelayFeeSatPerKvB, MaxFeeRateCeiling)
 	case f.BatchMultiplierPct < MinMultiplierPct || f.BatchMultiplierPct > MaxMultiplierPct:
 		return fmt.Errorf("feeRate.batchMultiplierPct %d is not in [%d, %d]",
@@ -409,6 +405,12 @@ func (f FeeRate) validate(c BitcoinChainConfig) error {
 	case f.CancelMultiplierPct < f.BatchMultiplierPct:
 		return fmt.Errorf("feeRate.cancelMultiplierPct %d is below batchMultiplierPct %d",
 			f.CancelMultiplierPct, f.BatchMultiplierPct)
+	case f.MaxFeeRateSatPerKvB*f.CancelMultiplierPct/100 > MaxFeeRateCeiling:
+		return fmt.Errorf("feeRate.maxFeeRateSatPerKvB %d times cancelMultiplierPct %d%% is above %d",
+			f.MaxFeeRateSatPerKvB, f.CancelMultiplierPct, MaxFeeRateCeiling)
+	case f.MaxFeeRateSatPerKvB*f.BatchMultiplierPct/100 > MaxFeeRateCeiling:
+		return fmt.Errorf("feeRate.maxFeeRateSatPerKvB %d times batchMultiplierPct %d%% is above %d",
+			f.MaxFeeRateSatPerKvB, f.BatchMultiplierPct, MaxFeeRateCeiling)
 	}
 
 	if !noBatchPeriodLeavesActiveBlocks(f.HeightRoundingThreshold, f.NoBatchPeriodPercent) {
@@ -419,8 +421,10 @@ func (f FeeRate) validate(c BitcoinChainConfig) error {
 	return nil
 }
 
-// noBatchPeriodLeavesActiveBlocks mirrors indexer.noBatchPeriodOnBothSides: the no-batch period must
+// noBatchPeriodLeavesActiveBlocks mirrors indexer.noBatchPeriodOnBothSides (bitcoin-infrastructure,
+// indexer/fee_rate.go): the no-batch period must
 // be non-empty at both ends of the window and leave at least one active block.
+// TODO: replace with indexer.FeeRateConfig.Validate once the library release is merged.
 func noBatchPeriodLeavesActiveBlocks(threshold uint64, percent float64) bool {
 	if threshold < 3 {
 		return false
@@ -445,6 +449,8 @@ func (s StuckTx) validate() error {
 		return fmt.Errorf("stuckTx.maxBoostFeeRateSatPerKvB %d is above %d", s.MaxBoostFeeRateSatPerKvB, MaxFeeRateCeiling)
 	case s.MaxBoostFeeSats <= 0:
 		return errors.New("stuckTx.maxBoostFeeSats is required")
+	case s.MaxBoostFeeSats > MaxBoostFeeSatsLimit:
+		return fmt.Errorf("stuckTx.maxBoostFeeSats %d is above %d", s.MaxBoostFeeSats, MaxBoostFeeSatsLimit)
 	}
 
 	return nil
@@ -463,4 +469,15 @@ func (config BitcoinChainConfig) GetTokenID(chainSpecific string) (uint16, error
 // GetCurrencyID returns the id of the Bitcoin currency token (ChainSpecific CurrencyTokenName).
 func (config BitcoinChainConfig) GetCurrencyID() (uint16, error) {
 	return config.GetTokenID(CurrencyTokenName)
+}
+
+func isMainnet(name string) bool {
+	n, err := btccommon.ParseNetwork(name)
+
+	return err == nil && n == btccommon.NetworkMainnet
+}
+
+// ParsedNetwork returns the parsed Network of the config.
+func (config BitcoinChainConfig) ParsedNetwork() (btccommon.Network, error) {
+	return btccommon.ParseNetwork(config.Network)
 }

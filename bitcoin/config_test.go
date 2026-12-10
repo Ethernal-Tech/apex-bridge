@@ -39,8 +39,6 @@ func TestDefaults(t *testing.T) {
 	require.NoError(t, cfg.Validate())
 
 	assert.Equal(t, uint(6), cfg.ConfirmationBlockCount)
-	assert.Equal(t, uint64(6), cfg.HeightRoundingThreshold)
-	assert.Equal(t, 0.2, cfg.NoBatchPeriodPercent)
 	assert.Equal(t, 1, cfg.MaxFeeUtxoCount)
 	assert.Equal(t, uint64(6), cfg.FeeRate.HeightRoundingThreshold)
 	assert.Equal(t, 0.2, cfg.FeeRate.NoBatchPeriodPercent)
@@ -54,15 +52,6 @@ func TestDefaults(t *testing.T) {
 	assert.Equal(t, int64(175), cfg.FeeRate.CancelMultiplierPct)
 	assert.Equal(t, uint32(3), cfg.StuckTx.BoostAfterBlocks)
 	assert.Equal(t, uint32(6), cfg.StuckTx.CancelAfterBlocks)
-
-	// the fee rate part follows the top level rounding values when only those are set
-	cfg = minimalConfig()
-	cfg.HeightRoundingThreshold = 12
-	cfg.NoBatchPeriodPercent = 0.25
-	cfg.ApplyDefaults()
-	require.NoError(t, cfg.Validate())
-	assert.Equal(t, uint64(12), cfg.FeeRate.HeightRoundingThreshold)
-	assert.Equal(t, 0.25, cfg.FeeRate.NoBatchPeriodPercent)
 }
 
 func TestValidateRequired(t *testing.T) {
@@ -96,49 +85,57 @@ func TestValidateBounds(t *testing.T) {
 		mutate func(c *BitcoinChainConfig)
 		errSub string
 	}{
-		"confirmations zero":         {func(c *BitcoinChainConfig) { c.ConfirmationBlockCount = 0 }, "confirmationBlockCount"},
-		"confirmations high":         {func(c *BitcoinChainConfig) { c.ConfirmationBlockCount = 145 }, "confirmationBlockCount"},
-		"threshold low":              {func(c *BitcoinChainConfig) { c.HeightRoundingThreshold = 2 }, "heightRoundingThreshold"},
-		"threshold high":             {func(c *BitcoinChainConfig) { c.HeightRoundingThreshold = 145 }, "heightRoundingThreshold"},
-		"no batch zero":              {func(c *BitcoinChainConfig) { c.NoBatchPeriodPercent = 0 }, "noBatchPeriodPercent"},
-		"no batch half":              {func(c *BitcoinChainConfig) { c.NoBatchPeriodPercent = 0.5 }, "noBatchPeriodPercent"},
-		"max inputs high":            {func(c *BitcoinChainConfig) { c.MaxInputsPerBatch = 81 }, "maxInputsPerBatch"},
-		"max inputs negative":        {func(c *BitcoinChainConfig) { c.MaxInputsPerBatch = -1 }, "maxInputsPerBatch"},
-		"min bridging above max":     {func(c *BitcoinChainConfig) { c.MaxInputsPerBatch = 5; c.MinBridgingInputs = 6 }, "minBridgingInputs"},
-		"fee utxo count high":        {func(c *BitcoinChainConfig) { c.MaxFeeUtxoCount = 41 }, "maxFeeUtxoCount"},
-		"min fee zero":               {func(c *BitcoinChainConfig) { c.MinFeeForBridging = big.NewInt(0) }, "minFeeForBridging"},
-		"min fee not whole sats":     {func(c *BitcoinChainConfig) { c.MinFeeForBridging = big.NewInt(1_000_000_000_001) }, "minFeeForBridging"},
-		"network unknown":            {func(c *BitcoinChainConfig) { c.Network = "testnet3" }, "unsupported bitcoin network"},
-		"anchor half":                {func(c *BitcoinChainConfig) { c.AnchorConfig.Height = 5 }, "anchorConfig"},
-		"foreign token":              {func(c *BitcoinChainConfig) { c.Tokens = map[uint16]common.Token{2: {ChainSpecific: "lovelace"}} }, "token 2"},
-		"fee window zero":            {func(c *BitcoinChainConfig) { c.FeeRate.Window = 0 }, "feeRate.window"},
-		"fee window high":            {func(c *BitcoinChainConfig) { c.FeeRate.Window = 13 }, "feeRate.window"},
-		"tip offset zero":            {func(c *BitcoinChainConfig) { c.FeeRate.TipOffset = 0 }, "feeRate.tipOffset"},
-		"tip offset high":            {func(c *BitcoinChainConfig) { c.FeeRate.TipOffset = 13 }, "feeRate.tipOffset"},
-		"tip lag zero":               {func(c *BitcoinChainConfig) { c.FeeRate.MaxTipLag = 0 }, "feeRate.maxTipLag"},
-		"tip lag high":               {func(c *BitcoinChainConfig) { c.FeeRate.MaxTipLag = 13 }, "feeRate.maxTipLag"},
-		"min fee rate zero":          {func(c *BitcoinChainConfig) { c.FeeRate.MinFeeRateSatPerKvB = 0 }, "minFeeRateSatPerKvB"},
-		"max fee rate above ceiling": {func(c *BitcoinChainConfig) { c.FeeRate.MaxFeeRateSatPerKvB = 10_000_001 }, "above"},
-		"max fee rate below min":     {func(c *BitcoinChainConfig) { c.FeeRate.MaxFeeRateSatPerKvB = 999 }, "below the minimum"},
-		"rounding mismatch":          {func(c *BitcoinChainConfig) { c.FeeRate.HeightRoundingThreshold = 12 }, "differs"},
-		"no batch mismatch":          {func(c *BitcoinChainConfig) { c.FeeRate.NoBatchPeriodPercent = 0.3 }, "differs"},
-		"rounding without active":    {func(c *BitcoinChainConfig) { c.HeightRoundingThreshold = 3; c.FeeRate.HeightRoundingThreshold = 3 }, "no active block"},
-		"min relay negative":         {func(c *BitcoinChainConfig) { c.FeeRate.MinRelayFeeSatPerKvB = -1 }, "minRelayFee"},
-		"incremental high":           {func(c *BitcoinChainConfig) { c.FeeRate.IncrementalRelayFeeSatPerKvB = 10_000_001 }, "incrementalRelayFee"},
-		"batch multiplier low":       {func(c *BitcoinChainConfig) { c.FeeRate.BatchMultiplierPct = 99 }, "batchMultiplierPct"},
-		"batch multiplier high":      {func(c *BitcoinChainConfig) { c.FeeRate.BatchMultiplierPct = 1001 }, "batchMultiplierPct"},
-		"cancel multiplier low":      {func(c *BitcoinChainConfig) { c.FeeRate.CancelMultiplierPct = 99 }, "cancelMultiplierPct"},
-		"cancel multiplier high":     {func(c *BitcoinChainConfig) { c.FeeRate.CancelMultiplierPct = 1001 }, "cancelMultiplierPct"},
-		"cancel below batch":         {func(c *BitcoinChainConfig) { c.FeeRate.CancelMultiplierPct = 110 }, "below batchMultiplierPct"},
-		"cancel after zero":          {func(c *BitcoinChainConfig) { c.StuckTx.CancelAfterBlocks = 0 }, "cancelAfterBlocks"},
-		"cancel after high":          {func(c *BitcoinChainConfig) { c.StuckTx.CancelAfterBlocks = 145 }, "cancelAfterBlocks"},
-		"boost zero":                 {func(c *BitcoinChainConfig) { c.StuckTx.BoostAfterBlocks = 0 }, "boostAfterBlocks"},
-		"boost not before cancel":    {func(c *BitcoinChainConfig) { c.StuckTx.BoostAfterBlocks = 6 }, "boostAfterBlocks"},
-		"boost rate above ceiling":   {func(c *BitcoinChainConfig) { c.StuckTx.MaxBoostFeeRateSatPerKvB = 10_000_001 }, "maxBoostFeeRateSatPerKvB"},
-		"node url empty":             {func(c *BitcoinChainConfig) { c.NodeRPC.URL = "" }, "nodeRpc.url"},
-		"node url scheme":            {func(c *BitcoinChainConfig) { c.NodeRPC.URL = "ftp://host" }, "nodeRpc.url"},
-		"node user without password": {func(c *BitcoinChainConfig) { c.NodeRPC.Password = "" }, "together"},
-		"node user and cookie":       {func(c *BitcoinChainConfig) { c.NodeRPC.CookieFile = "/x/.cookie" }, "either"},
+		"confirmations zero":          {func(c *BitcoinChainConfig) { c.ConfirmationBlockCount = 0 }, "confirmationBlockCount"},
+		"confirmations high":          {func(c *BitcoinChainConfig) { c.ConfirmationBlockCount = 145 }, "confirmationBlockCount"},
+		"threshold low":               {func(c *BitcoinChainConfig) { c.FeeRate.HeightRoundingThreshold = 2 }, "feeRate.heightRoundingThreshold"},
+		"threshold high":              {func(c *BitcoinChainConfig) { c.FeeRate.HeightRoundingThreshold = 145 }, "feeRate.heightRoundingThreshold"},
+		"no batch high":               {func(c *BitcoinChainConfig) { c.FeeRate.NoBatchPeriodPercent = 0.5 }, "noBatchPeriodPercent"},
+		"no batch negative":           {func(c *BitcoinChainConfig) { c.FeeRate.NoBatchPeriodPercent = -0.1 }, "noBatchPeriodPercent"},
+		"max inputs high":             {func(c *BitcoinChainConfig) { c.MaxInputsPerBatch = 81 }, "maxInputsPerBatch"},
+		"max inputs negative":         {func(c *BitcoinChainConfig) { c.MaxInputsPerBatch = -1 }, "maxInputsPerBatch"},
+		"min bridging above max":      {func(c *BitcoinChainConfig) { c.MaxInputsPerBatch = 5; c.MinBridgingInputs = 6 }, "minBridgingInputs"},
+		"fee utxo count high":         {func(c *BitcoinChainConfig) { c.MaxFeeUtxoCount = 41 }, "maxFeeUtxoCount"},
+		"min fee zero":                {func(c *BitcoinChainConfig) { c.MinFeeForBridging = big.NewInt(0) }, "minFeeForBridging"},
+		"min fee not whole sats":      {func(c *BitcoinChainConfig) { c.MinFeeForBridging = big.NewInt(1_000_000_000_001) }, "minFeeForBridging"},
+		"network unknown":             {func(c *BitcoinChainConfig) { c.Network = "testnet3" }, "unsupported bitcoin network"},
+		"anchor half":                 {func(c *BitcoinChainConfig) { c.AnchorConfig.Height = 5 }, "anchorConfig"},
+		"foreign token":               {func(c *BitcoinChainConfig) { c.Tokens = map[uint16]common.Token{2: {ChainSpecific: "lovelace"}} }, "token 2"},
+		"fee window zero":             {func(c *BitcoinChainConfig) { c.FeeRate.Window = 0 }, "feeRate.window"},
+		"fee window high":             {func(c *BitcoinChainConfig) { c.FeeRate.Window = 13 }, "feeRate.window"},
+		"tip offset zero":             {func(c *BitcoinChainConfig) { c.FeeRate.TipOffset = 0 }, "feeRate.tipOffset"},
+		"tip offset high":             {func(c *BitcoinChainConfig) { c.FeeRate.TipOffset = 13 }, "feeRate.tipOffset"},
+		"tip lag zero":                {func(c *BitcoinChainConfig) { c.FeeRate.MaxTipLag = 0 }, "feeRate.maxTipLag"},
+		"tip lag high":                {func(c *BitcoinChainConfig) { c.FeeRate.MaxTipLag = 13 }, "feeRate.maxTipLag"},
+		"min fee rate zero":           {func(c *BitcoinChainConfig) { c.FeeRate.MinFeeRateSatPerKvB = 0 }, "minFeeRateSatPerKvB"},
+		"max fee rate above ceiling":  {func(c *BitcoinChainConfig) { c.FeeRate.MaxFeeRateSatPerKvB = 10_000_001 }, "above"},
+		"max fee rate below min":      {func(c *BitcoinChainConfig) { c.FeeRate.MaxFeeRateSatPerKvB = 999 }, "below the minimum"},
+		"rounding without active":     {func(c *BitcoinChainConfig) { c.FeeRate.HeightRoundingThreshold = 3 }, "no active block"},
+		"rounding 5 without active":   {func(c *BitcoinChainConfig) { c.FeeRate.HeightRoundingThreshold = 5 }, "no active block"},
+		"min relay negative":          {func(c *BitcoinChainConfig) { c.FeeRate.MinRelayFeeSatPerKvB = -1 }, "minRelayFee"},
+		"incremental negative":        {func(c *BitcoinChainConfig) { c.FeeRate.IncrementalRelayFeeSatPerKvB = -1 }, "incrementalRelayFee"},
+		"incremental high":            {func(c *BitcoinChainConfig) { c.FeeRate.IncrementalRelayFeeSatPerKvB = 10_000_001 }, "incrementalRelayFee"},
+		"batch multiplier low":        {func(c *BitcoinChainConfig) { c.FeeRate.BatchMultiplierPct = 99 }, "batchMultiplierPct"},
+		"batch multiplier high":       {func(c *BitcoinChainConfig) { c.FeeRate.BatchMultiplierPct = 301 }, "batchMultiplierPct"},
+		"cancel multiplier low":       {func(c *BitcoinChainConfig) { c.FeeRate.CancelMultiplierPct = 99 }, "cancelMultiplierPct"},
+		"cancel multiplier high":      {func(c *BitcoinChainConfig) { c.FeeRate.CancelMultiplierPct = 301 }, "cancelMultiplierPct"},
+		"cancel below batch":          {func(c *BitcoinChainConfig) { c.FeeRate.CancelMultiplierPct = 110 }, "below batchMultiplierPct"},
+		"cap after cancel multiplier": {func(c *BitcoinChainConfig) { c.FeeRate.MaxFeeRateSatPerKvB = 5_714_287 }, "cancelMultiplierPct"},
+		"cap after batch multiplier": {func(c *BitcoinChainConfig) {
+			c.FeeRate.BatchMultiplierPct, c.FeeRate.CancelMultiplierPct = 200, 200
+			c.FeeRate.MaxFeeRateSatPerKvB = 5_000_001
+		}, "above"},
+		"boost fee sats high":           {func(c *BitcoinChainConfig) { c.StuckTx.MaxBoostFeeSats = 10_000_001 }, "maxBoostFeeSats"},
+		"mainnet confirmations 5":       {func(c *BitcoinChainConfig) { c.Network = "mainnet"; c.ConfirmationBlockCount = 5 }, "minimum on mainnet"},
+		"mainnet alias confirmations 1": {func(c *BitcoinChainConfig) { c.Network = "main"; c.ConfirmationBlockCount = 1 }, "minimum on mainnet"},
+		"cancel after zero":             {func(c *BitcoinChainConfig) { c.StuckTx.CancelAfterBlocks = 0 }, "cancelAfterBlocks"},
+		"cancel after high":             {func(c *BitcoinChainConfig) { c.StuckTx.CancelAfterBlocks = 145 }, "cancelAfterBlocks"},
+		"boost zero":                    {func(c *BitcoinChainConfig) { c.StuckTx.BoostAfterBlocks = 0 }, "boostAfterBlocks"},
+		"boost not before cancel":       {func(c *BitcoinChainConfig) { c.StuckTx.BoostAfterBlocks = 6 }, "boostAfterBlocks"},
+		"boost rate above ceiling":      {func(c *BitcoinChainConfig) { c.StuckTx.MaxBoostFeeRateSatPerKvB = 10_000_001 }, "maxBoostFeeRateSatPerKvB"},
+		"node url empty":                {func(c *BitcoinChainConfig) { c.NodeRPC.URL = "" }, "nodeRpc.url"},
+		"node url scheme":               {func(c *BitcoinChainConfig) { c.NodeRPC.URL = "ftp://host" }, "nodeRpc.url"},
+		"node user without password":    {func(c *BitcoinChainConfig) { c.NodeRPC.Password = "" }, "together"},
+		"node user and cookie":          {func(c *BitcoinChainConfig) { c.NodeRPC.CookieFile = "/x/.cookie" }, "either"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -151,15 +148,23 @@ func TestValidateBounds(t *testing.T) {
 
 	// the edges are valid
 	for name, mutate := range map[string]func(c *BitcoinChainConfig){
-		"threshold max":    func(c *BitcoinChainConfig) { c.HeightRoundingThreshold = 144; c.FeeRate.HeightRoundingThreshold = 144 },
-		"threshold 7":      func(c *BitcoinChainConfig) { c.HeightRoundingThreshold = 7; c.FeeRate.HeightRoundingThreshold = 7 },
-		"window max":       func(c *BitcoinChainConfig) { c.FeeRate.Window = 12 },
-		"tip offset max":   func(c *BitcoinChainConfig) { c.FeeRate.TipOffset = 12 },
-		"tip lag max":      func(c *BitcoinChainConfig) { c.FeeRate.MaxTipLag = 12 },
-		"max fee ceiling":  func(c *BitcoinChainConfig) { c.FeeRate.MaxFeeRateSatPerKvB = 10_000_000 },
-		"max fee eq min":   func(c *BitcoinChainConfig) { c.FeeRate.MaxFeeRateSatPerKvB = 1000 },
-		"multipliers 1000": func(c *BitcoinChainConfig) { c.FeeRate.BatchMultiplierPct = 1000; c.FeeRate.CancelMultiplierPct = 1000 },
-		"max inputs 80":    func(c *BitcoinChainConfig) { c.MaxInputsPerBatch = 80; c.MinBridgingInputs = 80 },
+		"threshold max":  func(c *BitcoinChainConfig) { c.FeeRate.HeightRoundingThreshold = 144 },
+		"threshold 6":    func(c *BitcoinChainConfig) { c.FeeRate.HeightRoundingThreshold = 6 },
+		"window max":     func(c *BitcoinChainConfig) { c.FeeRate.Window = 12 },
+		"tip offset max": func(c *BitcoinChainConfig) { c.FeeRate.TipOffset = 12 },
+		"tip lag max":    func(c *BitcoinChainConfig) { c.FeeRate.MaxTipLag = 12 },
+		"max fee ceiling": func(c *BitcoinChainConfig) {
+			c.FeeRate.BatchMultiplierPct, c.FeeRate.CancelMultiplierPct = 100, 100
+			c.FeeRate.MaxFeeRateSatPerKvB = 10_000_000
+		},
+		"max fee eq min": func(c *BitcoinChainConfig) { c.FeeRate.MaxFeeRateSatPerKvB = 1000 },
+		"multipliers 300": func(c *BitcoinChainConfig) {
+			c.FeeRate.BatchMultiplierPct, c.FeeRate.CancelMultiplierPct = 300, 300
+			c.FeeRate.MaxFeeRateSatPerKvB = 3_333_333
+		},
+		"max inputs 80":             func(c *BitcoinChainConfig) { c.MaxInputsPerBatch = 80; c.MinBridgingInputs = 80 },
+		"regtest one confirmation":  func(c *BitcoinChainConfig) { c.ConfirmationBlockCount = 1 },
+		"mainnet six confirmations": func(c *BitcoinChainConfig) { c.Network = "mainnet"; c.ConfirmationBlockCount = 6 },
 		"cookie auth": func(c *BitcoinChainConfig) {
 			c.NodeRPC = NodeRPC{URL: "https://node.example:8332/key", CookieFile: "/x/.cookie"}
 		},
@@ -231,4 +236,21 @@ func TestNodeRPCDoesNotLeak(t *testing.T) {
 	err := NodeRPC{URL: "ftp://host.example/SECRETKEY"}.validate()
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "SECRET")
+}
+
+// AD-1268: boundary values of the rule of indexer.noBatchPeriodOnBothSides (the library has no test of it).
+func TestNoBatchPeriodLeavesActiveBlocks(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		threshold uint64
+		percent   float64
+		want      bool
+	}{
+		{2, 0.2, false}, {3, 0.2, false}, {5, 0.2, false}, {6, 0.2, true}, {7, 0.2, true}, {144, 0.2, true},
+		{3, 0.34, true}, {3, 0.49, true}, {4, 0.25, false}, {6, 0.49, true}, {6, 0.1, false}, {10, 0.05, false},
+	} {
+		assert.Equal(t, tc.want, noBatchPeriodLeavesActiveBlocks(tc.threshold, tc.percent),
+			"threshold %d percent %v", tc.threshold, tc.percent)
+	}
 }
