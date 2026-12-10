@@ -4,9 +4,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 
 	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
+	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -40,15 +42,10 @@ func TestBatcherBitcoin_CreatesTwoDistinctKeys(t *testing.T) {
 	require.Contains(t, out, stored.MultiSig.PublicKey().String())
 	require.Contains(t, out, stored.Fee.PublicKey().String())
 
-	// a second run loads the same keys, --force replaces them
+	// a second run loads the same keys
 	res2, err := newBitcoinParams(dir, batcherBitcoinKeyType, nil).Execute(nopOutputter{})
 	require.NoError(t, err)
 	require.Equal(t, out, res2.GetOutput())
-
-	res3, err := newBitcoinParams(dir, batcherBitcoinKeyType, func(p *walletCreateParams) { p.forceRegenerate = true }).
-		Execute(nopOutputter{})
-	require.NoError(t, err)
-	require.NotEqual(t, out, res3.GetOutput())
 }
 
 func TestRelayerBitcoin_AddressLineFormat(t *testing.T) {
@@ -146,4 +143,117 @@ func TestBitcoinWalletFlagValidation(t *testing.T) {
 		_, err := p.Execute(nopOutputter{})
 		require.Error(t, err)
 	})
+}
+
+func rotatedBackups(t *testing.T, dir string) []string {
+	t.Helper()
+
+	var found []string
+
+	require.NoError(t, filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && strings.Contains(d.Name(), "_rotated_") {
+			found = append(found, path)
+		}
+
+		return err
+	}))
+
+	return found
+}
+
+// AD-1270: --force on a bitcoin wallet needs the old key confirmed, otherwise the keys stay
+// unchanged; with the confirmation the old secret is backed up and new keys are created.
+func TestBitcoinForceRotation(t *testing.T) {
+	t.Parallel()
+
+	for _, walletType := range []string{batcherBitcoinKeyType, relayerBitcoinKeyType} {
+		t.Run(walletType, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			mod := func(confirm string) func(*walletCreateParams) {
+				return func(p *walletCreateParams) {
+					p.forceRegenerate, p.confirmRotate = true, confirm
+					if walletType == relayerBitcoinKeyType {
+						p.bitcoinNetwork = "regtest"
+					}
+				}
+			}
+			run := func(confirm string) (common.ICommandResult, error) {
+				p := newBitcoinParams(dir, walletType, mod(confirm))
+				require.NoError(t, p.validateFlags())
+
+				return p.Execute(nopOutputter{})
+			}
+
+			first, err := run("") // nothing stored yet
+			require.NoError(t, err)
+
+			read := func() string {
+				if walletType == batcherBitcoinKeyType {
+					w, err := bitcointx.LoadBatcherBitcoinWallet(openSecrets(t, dir), "bitcoin")
+					require.NoError(t, err)
+
+					return w.MultiSig.PublicKey().String() + w.Fee.PublicKey().String()
+				}
+
+				k, err := bitcointx.LoadRelayerBitcoinKey(openSecrets(t, dir), "bitcoin")
+				require.NoError(t, err)
+
+				return k.PublicKey().String()
+			}
+
+			before := read()
+
+			require.Empty(t, rotatedBackups(t, dir), "a first creation needs no backup")
+
+			// without and with a wrong confirmation the keys stay
+			for _, confirm := range []string{"", strings.Repeat("ab", 32)} {
+				_, err := run(confirm)
+				require.ErrorContains(t, err, confirmRotateFlag)
+				require.Equal(t, before, read())
+				require.Empty(t, rotatedBackups(t, dir))
+			}
+
+			// the confirmed key is the one printed by the first run
+			oldKey := regexp.MustCompile(`Verifying Key\s+=\s+([0-9a-f]{64})`).FindStringSubmatch(first.GetOutput())[1]
+
+			res, err := run(oldKey)
+			require.NoError(t, err)
+			require.NotEqual(t, before, read())
+			require.Len(t, rotatedBackups(t, dir), 1)
+			require.Contains(t, res.GetOutput(), "[REPLACED KEYS")
+			require.Contains(t, res.GetOutput(), oldKey)
+
+			backup, err := os.ReadFile(rotatedBackups(t, dir)[0])
+			require.NoError(t, err)
+			require.NotEmpty(t, backup)
+		})
+	}
+}
+
+func TestConfirmRotateNeedsForceAndBitcoin(t *testing.T) {
+	t.Parallel()
+
+	require.Error(t, newBitcoinParams(t.TempDir(), batcherBitcoinKeyType,
+		func(p *walletCreateParams) { p.confirmRotate = "aa" }).validateFlags())
+	require.Error(t, newBitcoinParams(t.TempDir(), "evm",
+		func(p *walletCreateParams) { p.confirmRotate, p.forceRegenerate = "aa", true }).validateFlags())
+}
+
+// AD-1270: the chain id is lower-cased once, so wallet-create and register-chain (which lowers
+// it too) address the same secrets.
+func TestChainIDIsLowercased(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	p := newBitcoinParams(dir, batcherBitcoinKeyType, func(p *walletCreateParams) { p.chainID = "Bitcoin" })
+	require.NoError(t, p.validateFlags())
+	require.Equal(t, "bitcoin", p.chainID)
+
+	_, err := p.Execute(nopOutputter{})
+	require.NoError(t, err)
+
+	_, err = bitcointx.LoadBatcherBitcoinWallet(openSecrets(t, dir), "bitcoin")
+	require.NoError(t, err)
 }
