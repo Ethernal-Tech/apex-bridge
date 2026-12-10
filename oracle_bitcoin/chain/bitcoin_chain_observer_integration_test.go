@@ -16,6 +16,7 @@ import (
 	databaseaccess "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/database_access"
 	successtxprocessors "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/processor/tx_processors/success"
 	btctxprocessor "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/processor/txs_processor"
+	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/testutil"
 	cDatabaseaccess "github.com/Ethernal-Tech/apex-bridge/oracle_common/database_access"
 	indexerdb "github.com/Ethernal-Tech/bitcoin-infrastructure/indexer/db/bbolt"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/sendtx"
@@ -32,8 +33,8 @@ import (
 func TestIntegrationDepositIsIndexedAndClassified(t *testing.T) {
 	node := regtest.Start(t)
 
-	addrs := core.NewTestAddresses(t)
-	cfg := core.NewTestAppConfig(t, addrs)
+	addrs := testutil.NewTestAddresses(t)
+	cfg := testutil.NewTestAppConfig(t, addrs)
 	chainCfg := cfg.BitcoinChains[common.ChainIDStrBitcoin]
 	chainCfg.ConfirmationBlockCount = 2
 	chainCfg.RestartSyncerPullCheck = time.Minute
@@ -67,7 +68,7 @@ func TestIntegrationDepositIsIndexedAndClassified(t *testing.T) {
 			successtxprocessors.NewRefundDisabledProcessor(), logger, nil),
 	})
 	receiver := btctxprocessor.NewBtcTxsReceiver(
-		cfg, db, processors, &common.BridgingRequestStateUpdaterMock{ReturnNil: true}, logger)
+		cfg, db, processors, &common.BridgingRequestStateUpdaterMock{ReturnNil: true}, nil, indexerDB, logger)
 
 	observer, err := btcchain.NewBitcoinChainObserver(
 		t.Context(), chainCfg, []string{addrs.Bridge, addrs.Fee}, receiver, indexerDB, logger, logger)
@@ -95,7 +96,7 @@ func TestIntegrationDepositIsIndexedAndClassified(t *testing.T) {
 		Type:        sendtx.TypeBridge,
 		DestChainID: uint8(common.ChainIDIntNexus),
 		Receiver: sendtx.Receiver{
-			Encoding: sendtx.EncodingEVM, Bytes: goEthCommon.HexToAddress(core.TestEthAddr).Bytes(),
+			Encoding: sendtx.EncodingEVM, Bytes: goEthCommon.HexToAddress(testutil.TestEthAddr).Bytes(),
 		},
 		BridgingFee:  1500,
 		OperationFee: 600,
@@ -141,13 +142,13 @@ func TestIntegrationDepositIsIndexedAndClassified(t *testing.T) {
 	txs, err := db.GetAllUnprocessedTxs(common.ChainIDStrBitcoin, 0)
 	require.NoError(t, err)
 	require.Equal(t, depositTxID, common.BitcoinTxHashBytesToString(txs[0].TxID[:]))
-	require.Equal(t, core.SatsWei(paid), txs[0].Value)
+	require.Equal(t, testutil.SatsWei(paid), txs[0].Value)
 
 	md, err := core.UnmarshalBtcMetadata[core.BridgingRequestBtcMetadata](txs[0].Metadata)
 	require.NoError(t, err, fmt.Sprintf("metadata %s", txs[0].Metadata))
 	require.Equal(t, common.BridgingTxTypeBridgingRequest, md.BridgingTxType)
 	require.Equal(t, common.ChainIDStrNexus, md.DestinationChainID)
 	require.Equal(t, userAddr, md.SenderAddr)
-	require.Equal(t, core.TestEthAddr, md.Transactions[0].Address)
-	require.Equal(t, core.SatsWei(paid-2100), md.Transactions[0].Amount)
+	require.Equal(t, testutil.TestEthAddr, md.Transactions[0].Address)
+	require.Equal(t, testutil.SatsWei(paid-2100), md.Transactions[0].Amount)
 }

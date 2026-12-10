@@ -5,6 +5,7 @@ import (
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
+	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/testutil"
 	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/require"
@@ -26,7 +27,7 @@ func batchTx(t *testing.T, batchID uint64) *core.BitcoinTx {
 func TestBatchExecutedProcessor(t *testing.T) {
 	t.Parallel()
 
-	cfg := core.NewTestAppConfig(t, core.NewTestAddresses(t))
+	cfg := testutil.NewTestAppConfig(t, testutil.NewTestAddresses(t))
 	p := NewBitcoinBatchExecutedProcessor(hclog.NewNullLogger())
 
 	require.Equal(t, common.BridgingTxTypeBatchExecution, p.GetType())

@@ -1,6 +1,8 @@
 package processor
 
 import (
+	"bytes"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -9,6 +11,7 @@ import (
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
 	databaseaccess "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/database_access"
 	successtxprocessors "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/processor/tx_processors/success"
+	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/testutil"
 	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	cDatabaseaccess "github.com/Ethernal-Tech/apex-bridge/oracle_common/database_access"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
@@ -19,22 +22,51 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type fakeResolver struct {
+	resolution map[uint64]core.BatchResolution
+	err        error
+	calls      int
+}
+
+func (f *fakeResolver) ResolveBatch(_ string, batchID uint64, _ core.Hash) (core.BatchResolution, error) {
+	f.calls++
+
+	if f.err != nil {
+		return core.BatchFuture, f.err
+	}
+
+	return f.resolution[batchID], nil
+}
+
+type fakeLookup map[indexer.Hash]*indexer.Tx
+
+func (f fakeLookup) GetTx(txid indexer.Hash) (*indexer.Tx, error) {
+	if tx, ok := f[txid]; ok {
+		return tx, nil
+	}
+
+	return nil, indexer.ErrNotFound
+}
+
 type receiverFixture struct {
 	t        *testing.T
-	addrs    core.TestAddresses
+	addrs    testutil.TestAddresses
 	cfg      *oCore.AppConfig
 	db       *databaseaccess.BBoltDatabase
 	receiver *BtcTxsReceiverImpl
-	updater  *common.BridgingRequestStateUpdaterMock
+	resolver *fakeResolver
+	lookup   fakeLookup
+	logs     *bytes.Buffer
 	user     string
 	userPk   []byte
+	latest   int64
 }
 
 func newReceiverFixture(t *testing.T) *receiverFixture {
 	t.Helper()
 
-	addrs := core.NewTestAddresses(t)
-	cfg := core.NewTestAppConfig(t, addrs)
+	addrs := testutil.NewTestAddresses(t)
+	cfg := testutil.NewTestAppConfig(t, addrs)
 
 	boltDB, err := cDatabaseaccess.NewDatabase(filepath.Join(t.TempDir(), "oracle.db"), cfg)
 	require.NoError(t, err)
@@ -47,6 +79,9 @@ func newReceiverFixture(t *testing.T) *receiverFixture {
 	db := &databaseaccess.BBoltDatabase{}
 	db.Init(boltDB, cfg, register)
 
+	logs := &bytes.Buffer{}
+	logger := hclog.New(&hclog.LoggerOptions{Output: logs, Level: hclog.Debug})
+
 	updater := &common.BridgingRequestStateUpdaterMock{ReturnNil: true}
 	processors := NewTxProcessorsCollection([]core.BitcoinTxSuccessProcessor{
 		successtxprocessors.NewRefundRequestProcessor(hclog.NewNullLogger()),
@@ -56,18 +91,21 @@ func newReceiverFixture(t *testing.T) *receiverFixture {
 			successtxprocessors.NewRefundDisabledProcessor(), hclog.NewNullLogger(), nil),
 	})
 
-	user, userPk := core.P2WPKH(t, 7)
+	user, userPk := testutil.P2WPKH(t, 7)
+	resolver := &fakeResolver{resolution: map[uint64]core.BatchResolution{}}
+	lookup := fakeLookup{}
 
 	return &receiverFixture{
-		t: t, addrs: addrs, cfg: cfg, db: db, updater: updater, user: user, userPk: userPk,
-		receiver: NewBtcTxsReceiver(cfg, db, processors, updater, hclog.NewNullLogger()),
+		t: t, addrs: addrs, cfg: cfg, db: db, resolver: resolver, lookup: lookup, logs: logs,
+		user: user, userPk: userPk, latest: 100,
+		receiver: NewBtcTxsReceiver(cfg, db, processors, updater, resolver, lookup, logger),
 	}
 }
 
 func (f *receiverFixture) feed(txs ...*indexer.Tx) []*indexer.Tx {
 	f.t.Helper()
 
-	handled, err := f.receiver.NewUnprocessedTxs(common.ChainIDStrBitcoin, txs)
+	handled, err := f.receiver.NewUnprocessedTxs(common.ChainIDStrBitcoin, txs, f.latest)
 	require.NoError(f.t, err)
 
 	return handled
@@ -82,6 +120,15 @@ func (f *receiverFixture) unprocessed() []*core.BitcoinTx {
 	return txs
 }
 
+func (f *receiverFixture) processed(tx *indexer.Tx) *core.ProcessedBitcoinTx {
+	f.t.Helper()
+
+	processed, err := f.db.GetProcessedTx(oCore.DBTxID{ChainID: common.ChainIDStrBitcoin, DBKey: tx.TxID[:]})
+	require.NoError(f.t, err)
+
+	return processed
+}
+
 func (f *receiverFixture) bridgeOut(value int64) indexer.TxOutput {
 	return indexer.TxOutput{Value: value, PkScript: f.addrs.BridgeScript}
 }
@@ -90,7 +137,7 @@ func evmNote(typ sendtx.NoteType, bridgingFee, operationFee uint64) *sendtx.Note
 	return &sendtx.Note{
 		Type:         typ,
 		DestChainID:  common.ChainIDIntNexus,
-		Receiver:     sendtx.Receiver{Encoding: sendtx.EncodingEVM, Bytes: goEthCommon.HexToAddress(core.TestEthAddr).Bytes()},
+		Receiver:     sendtx.Receiver{Encoding: sendtx.EncodingEVM, Bytes: goEthCommon.HexToAddress(testutil.TestEthAddr).Bytes()},
 		BridgingFee:  bridgingFee,
 		OperationFee: operationFee,
 	}
@@ -99,13 +146,13 @@ func evmNote(typ sendtx.NoteType, bridgingFee, operationFee uint64) *sendtx.Note
 func (f *receiverFixture) deposit(seed byte, paid int64, note *sendtx.Note) *indexer.Tx {
 	outs := []indexer.TxOutput{f.bridgeOut(paid)}
 	if note != nil {
-		outs = append(outs, core.NoteOutput(f.t, note))
+		outs = append(outs, testutil.NoteOutput(f.t, note))
 	}
 
-	return core.NewTestTx(seed, 100, []indexer.TxInput{core.UserInput(seed, f.user, f.userPk, paid+5000)}, outs)
+	return testutil.NewTestTx(seed, 100, []indexer.TxInput{testutil.UserInput(seed, f.user, f.userPk, paid+5000)}, outs)
 }
 
-func (f *receiverFixture) expectBatch(tx *indexer.Tx, batchID uint64) {
+func (f *receiverFixture) expectBatch(hash indexer.Hash, batchID uint64) {
 	f.t.Helper()
 
 	md, err := core.MarshalBtcMetadata(core.BatchExecutedBtcMetadata{
@@ -114,17 +161,32 @@ func (f *receiverFixture) expectBatch(tx *indexer.Tx, batchID uint64) {
 	require.NoError(f.t, err)
 
 	require.NoError(f.t, f.db.AddExpectedTxs([]*core.BridgeExpectedBitcoinTx{{
-		ChainID: common.ChainIDStrBitcoin, Hash: core.Hash(tx.TxID), Metadata: md,
+		ChainID: common.ChainIDStrBitcoin, Hash: core.Hash(hash), Metadata: md,
 	}}))
 }
 
-func (f *receiverFixture) bridgeSpend(seed byte, outs ...indexer.TxOutput) *indexer.Tx {
-	in := indexer.TxInput{
+func (f *receiverFixture) bridgeInput(seed byte) indexer.TxInput {
+	return indexer.TxInput{
 		TxID:    indexer.Hash{0xbb, seed},
 		Prevout: &indexer.TxOutput{Value: 1_000_000, PkScript: f.addrs.BridgeScript, Address: f.addrs.Bridge},
 	}
+}
 
-	return core.NewTestTx(seed, 101, []indexer.TxInput{in}, outs)
+func (f *receiverFixture) bridgeSpend(seed byte, height int64, outs ...indexer.TxOutput) *indexer.Tx {
+	return testutil.NewTestTx(seed, height, []indexer.TxInput{f.bridgeInput(seed)}, outs)
+}
+
+func (f *receiverFixture) taggedSpend(seed byte, height int64, batchID uint64) *indexer.Tx {
+	return f.bridgeSpend(seed, height, indexer.TxOutput{PkScript: txbuilder.BatchTagScript(batchID)}, f.bridgeOut(900_000))
+}
+
+func mustType(t *testing.T, md []byte) common.BridgingTxType {
+	t.Helper()
+
+	base, err := core.UnmarshalBtcMetadata[core.BaseBtcMetadata](md)
+	require.NoError(t, err)
+
+	return base.BridgingTxType
 }
 
 func TestReceiverDeposit(t *testing.T) {
@@ -139,7 +201,7 @@ func TestReceiverDeposit(t *testing.T) {
 	got := f.unprocessed()
 	require.Len(t, got, 1)
 	require.Equal(t, core.Hash(tx.TxID), got[0].TxID)
-	require.Equal(t, core.SatsWei(102_100), got[0].Value)
+	require.Equal(t, testutil.SatsWei(102_100), got[0].Value)
 
 	md, err := core.UnmarshalBtcMetadata[core.BridgingRequestBtcMetadata](got[0].Metadata)
 	require.NoError(t, err)
@@ -147,10 +209,10 @@ func TestReceiverDeposit(t *testing.T) {
 	require.Equal(t, common.ChainIDStrNexus, md.DestinationChainID)
 	require.Equal(t, f.user, md.SenderAddr)
 	require.Len(t, md.Transactions, 1)
-	require.Equal(t, core.TestEthAddr, md.Transactions[0].Address)
-	require.Equal(t, core.SatsWei(100_000), md.Transactions[0].Amount)
-	require.Equal(t, core.SatsWei(1500), md.BridgingFee)
-	require.Equal(t, core.SatsWei(600), md.OperationFee)
+	require.Equal(t, testutil.TestEthAddr, md.Transactions[0].Address)
+	require.Equal(t, testutil.SatsWei(100_000), md.Transactions[0].Amount)
+	require.Equal(t, testutil.SatsWei(1500), md.BridgingFee)
+	require.Equal(t, testutil.SatsWei(600), md.OperationFee)
 
 	// the same tx offered again after a reindex is not stored twice
 	require.Len(t, f.feed(tx), 1)
@@ -160,15 +222,57 @@ func TestReceiverDeposit(t *testing.T) {
 func TestReceiverFund(t *testing.T) {
 	t.Parallel()
 
-	f := newReceiverFixture(t)
-	tx := f.deposit(2, 50_000, evmNote(sendtx.TypeFund, 0, 0))
+	t.Run("fund", func(t *testing.T) {
+		t.Parallel()
 
-	require.Len(t, f.feed(tx), 1)
+		f := newReceiverFixture(t)
+		tx := f.deposit(2, 50_000, evmNote(sendtx.TypeFund, 0, 0))
 
-	got := f.unprocessed()
-	require.Len(t, got, 1)
-	require.Empty(t, got[0].Metadata)
-	require.Equal(t, core.SatsWei(50_000), got[0].Value)
+		require.Len(t, f.feed(tx), 1)
+
+		got := f.unprocessed()
+		require.Len(t, got, 1)
+		require.Empty(t, got[0].Metadata)
+		require.Equal(t, testutil.SatsWei(50_000), got[0].Value)
+	})
+
+	// AD-1271: a fund below the minimum is dust; it is ignored with a warning, not an error alert
+	t.Run("below the default minimum (the minimum bridging fee) is ignored", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		tx := f.deposit(3, testutil.TestMinFeeSats-1, evmNote(sendtx.TypeFund, 0, 0))
+
+		require.Len(t, f.feed(tx), 1)
+		require.Empty(t, f.unprocessed())
+		require.NotNil(t, f.processed(tx))
+		require.Contains(t, f.logs.String(), "[WARN]")
+		require.NotContains(t, f.logs.String(), "[ERROR]")
+	})
+
+	t.Run("exactly the minimum is a fund", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		tx := f.deposit(4, testutil.TestMinFeeSats, evmNote(sendtx.TypeFund, 0, 0))
+
+		require.Len(t, f.feed(tx), 1)
+		require.Len(t, f.unprocessed(), 1)
+	})
+
+	t.Run("below a configured minimum is refunded when it can be", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		f.cfg.BitcoinChains[common.ChainIDStrBitcoin].MinHotWalletIncrementSats = 20_000
+		tx := f.deposit(5, 19_999, evmNote(sendtx.TypeFund, 0, 0))
+
+		require.Len(t, f.feed(tx), 1)
+
+		got := f.unprocessed()
+		require.Len(t, got, 1)
+		require.Equal(t, common.TxTypeRefundRequest, mustType(t, got[0].Metadata))
+	})
 }
 
 func TestReceiverNoNote(t *testing.T) {
@@ -209,14 +313,14 @@ func TestReceiverNoNote(t *testing.T) {
 		t.Parallel()
 
 		f := newReceiverFixture(t)
-		tx := f.deposit(5, core.TestMinFeeSats-1, nil)
+		tx := f.deposit(5, testutil.TestMinFeeSats-1, nil)
 
 		require.Len(t, f.feed(tx), 1) // handled, so it leaves the outbox
 		require.Empty(t, f.unprocessed())
-
-		processed, err := f.db.GetProcessedTx(oCore.DBTxID{ChainID: common.ChainIDStrBitcoin, DBKey: tx.TxID[:]})
-		require.NoError(t, err)
-		require.NotNil(t, processed)
+		require.NotNil(t, f.processed(tx))
+		// a dust payment is a warning with a counter, not an error per tx (AD-1271)
+		require.Contains(t, f.logs.String(), "[WARN]")
+		require.NotContains(t, f.logs.String(), "[ERROR]")
 	})
 
 	t.Run("ignored when the sender cannot take a refund", func(t *testing.T) {
@@ -233,13 +337,177 @@ func TestReceiverNoNote(t *testing.T) {
 	})
 }
 
-func mustType(t *testing.T, md []byte) common.BridgingTxType {
-	t.Helper()
+// AD-1271: a valid note with a first input that cannot take a refund is still bridged, and the
+// receiver raises the non-refundable deposit alert.
+func TestReceiverNonRefundableDeposit(t *testing.T) {
+	t.Parallel()
 
-	base, err := core.UnmarshalBtcMetadata[core.BaseBtcMetadata](md)
-	require.NoError(t, err)
+	f := newReceiverFixture(t)
+	tx := f.deposit(7, 102_100, evmNote(sendtx.TypeBridge, 1500, 600))
+	tx.Inputs[0].Prevout.PkScript = []byte{0x51}
+	tx.Inputs[0].Prevout.Address = ""
 
-	return base.BridgingTxType
+	require.Len(t, f.feed(tx), 1)
+
+	got := f.unprocessed()
+	require.Len(t, got, 1)
+	require.Equal(t, common.BridgingTxTypeBridgingRequest, mustType(t, got[0].Metadata))
+	require.Contains(t, f.logs.String(), "non_refundable_deposit")
+}
+
+// AD-1271: txs that pay the bridge in unusual shapes never credit more than one bridge output.
+func TestReceiverDepositShapes(t *testing.T) {
+	t.Parallel()
+
+	note := evmNote(sendtx.TypeBridge, 1500, 600)
+
+	t.Run("two bridge outputs are refunded as their sum, no bridging claim", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		tx := f.deposit(10, 60_000, note)
+		tx.Outputs = append(tx.Outputs, f.bridgeOut(42_100))
+
+		require.Len(t, f.feed(tx), 1)
+
+		got := f.unprocessed()
+		require.Len(t, got, 1)
+		require.Equal(t, common.TxTypeRefundRequest, mustType(t, got[0].Metadata))
+		require.Equal(t, testutil.SatsWei(102_100), got[0].Value)
+	})
+
+	t.Run("a deposit that also pays the fee address credits the bridge output only", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		tx := f.deposit(11, 102_100, note)
+		tx.Outputs = append(tx.Outputs, indexer.TxOutput{Value: 7_000, PkScript: f.addrs.FeeScript})
+
+		require.Len(t, f.feed(tx), 1)
+
+		got := f.unprocessed()
+		require.Len(t, got, 1)
+		require.Equal(t, common.BridgingTxTypeBridgingRequest, mustType(t, got[0].Metadata))
+		require.Equal(t, testutil.SatsWei(102_100), got[0].Value)
+	})
+
+	t.Run("two notes are refunded", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		tx := f.deposit(12, 102_100, note)
+		tx.Outputs = append(tx.Outputs, testutil.NoteOutput(t, note))
+
+		require.Len(t, f.feed(tx), 1)
+
+		got := f.unprocessed()
+		require.Len(t, got, 1)
+		require.Equal(t, common.TxTypeRefundRequest, mustType(t, got[0].Metadata))
+	})
+
+	t.Run("a batch tag in a deposit is refunded", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		tx := f.deposit(13, 102_100, note)
+		tx.Outputs = append(tx.Outputs, indexer.TxOutput{PkScript: txbuilder.BatchTagScript(3)})
+
+		require.Len(t, f.feed(tx), 1)
+
+		got := f.unprocessed()
+		require.Len(t, got, 1)
+		require.Equal(t, common.TxTypeRefundRequest, mustType(t, got[0].Metadata))
+		require.Zero(t, f.resolver.calls) // a deposit is not a batch: the bridge is not asked
+	})
+
+	t.Run("a valid note that also spends a bridge UTXO is a critical alert, no credit", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		tx := f.deposit(14, 102_100, note)
+		tx.Inputs = append(tx.Inputs, f.bridgeInput(14))
+
+		require.Len(t, f.feed(tx), 1)
+		require.Empty(t, f.unprocessed())
+		require.Contains(t, f.logs.String(), "CRITICAL ALERT")
+		require.Contains(t, f.logs.String(), "unknown_bridge_spend")
+	})
+}
+
+// AD-1271: the fee address is controlled by the validators too; its coins never make a deposit.
+func TestReceiverFeeAddressInput(t *testing.T) {
+	t.Parallel()
+
+	for _, withNote := range []bool{true, false} {
+		name := "without a note"
+		if withNote {
+			name = "with a note"
+		}
+
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newReceiverFixture(t)
+
+			var note *sendtx.Note
+			if withNote {
+				note = evmNote(sendtx.TypeBridge, 1500, 600)
+			}
+
+			outs := []indexer.TxOutput{f.bridgeOut(102_100)}
+			if note != nil {
+				outs = append(outs, testutil.NoteOutput(t, note))
+			}
+
+			tx := testutil.NewTestTx(20, 100, []indexer.TxInput{{
+				TxID: indexer.Hash{0xcc},
+				Prevout: &indexer.TxOutput{
+					Value: 200_000, PkScript: f.addrs.FeeScript, Address: f.addrs.Fee,
+				},
+			}}, outs)
+
+			require.Len(t, f.feed(tx), 1)
+			require.Empty(t, f.unprocessed())
+			require.NotNil(t, f.processed(tx))
+			require.Contains(t, f.logs.String(), "fee_address_payment")
+		})
+	}
+
+	t.Run("a spend of the fee address that pays the bridge nothing is irrelevant", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		tx := testutil.NewTestTx(21, 100, []indexer.TxInput{{
+			TxID:    indexer.Hash{0xcd},
+			Prevout: &indexer.TxOutput{Value: 200_000, PkScript: f.addrs.FeeScript, Address: f.addrs.Fee},
+		}}, []indexer.TxOutput{{Value: 190_000, PkScript: f.userPk}})
+
+		require.Len(t, f.feed(tx), 1)
+		require.Empty(t, f.unprocessed())
+		require.NotContains(t, f.logs.String(), "fee_address_payment")
+	})
+}
+
+// AD-1271: a spend of a bridge output is found by its outpoint in the indexer store even when the
+// prevout script the node reported says otherwise.
+func TestReceiverBridgeSpendByOutpoint(t *testing.T) {
+	t.Parallel()
+
+	f := newReceiverFixture(t)
+	prevID := indexer.Hash{0xdd}
+	f.lookup[prevID] = &indexer.Tx{
+		TxID:    prevID,
+		Outputs: []indexer.TxOutput{{Value: 500_000, PkScript: f.addrs.BridgeScript}},
+	}
+
+	note := evmNote(sendtx.TypeBridge, 1500, 600)
+	tx := f.deposit(30, 102_100, note)
+	// the node reports the prevout as the user's, the store says it is a bridge output
+	tx.Inputs[0].TxID, tx.Inputs[0].Vout = prevID, 0
+
+	require.Len(t, f.feed(tx), 1)
+	require.Empty(t, f.unprocessed())
+	require.Contains(t, f.logs.String(), "unknown_bridge_spend")
 }
 
 func TestReceiverBatchExecuted(t *testing.T) {
@@ -249,8 +517,8 @@ func TestReceiverBatchExecuted(t *testing.T) {
 		t.Parallel()
 
 		f := newReceiverFixture(t)
-		tx := f.bridgeSpend(10, indexer.TxOutput{PkScript: txbuilder.BatchTagScript(5)}, f.bridgeOut(900_000))
-		f.expectBatch(tx, 5)
+		tx := f.taggedSpend(10, 101, 5)
+		f.expectBatch(tx.TxID, 5)
 
 		require.Len(t, f.feed(tx), 1)
 
@@ -258,33 +526,120 @@ func TestReceiverBatchExecuted(t *testing.T) {
 		require.Len(t, got, 1)
 		require.Equal(t, core.Hash(tx.TxID), got[0].InnerActionHash)
 		require.Equal(t, common.BridgingTxTypeBatchExecution, mustType(t, got[0].Metadata))
+		require.Zero(t, f.resolver.calls)
 	})
 
-	t.Run("tag of another batch is an unknown spend", func(t *testing.T) {
+	// AD-1271: the batch id exists with another txid. Hard stop that needs an operator.
+	t.Run("tag of an expected batch on another txid is a hard stop", func(t *testing.T) {
 		t.Parallel()
 
 		f := newReceiverFixture(t)
-		tx := f.bridgeSpend(11, indexer.TxOutput{PkScript: txbuilder.BatchTagScript(6)}, f.bridgeOut(900_000))
-		f.expectBatch(tx, 5)
+		tx := f.taggedSpend(11, 101, 6)
+		f.expectBatch(tx.TxID, 5) // same txid, other id
 
 		require.Len(t, f.feed(tx), 1)
 		require.Empty(t, f.unprocessed())
+		require.NotNil(t, f.processed(tx))
+		require.Contains(t, f.logs.String(), "HARD STOP")
+		require.Contains(t, f.logs.String(), "operator")
+		require.Contains(t, f.logs.String(), "batch_txid_mismatch")
 	})
 
-	t.Run("tagged spend of an unknown batch waits in the outbox", func(t *testing.T) {
+	t.Run("the bridge has the batch with another txid is a hard stop", func(t *testing.T) {
 		t.Parallel()
 
 		f := newReceiverFixture(t)
-		tx := f.bridgeSpend(12, indexer.TxOutput{PkScript: txbuilder.BatchTagScript(5)}, f.bridgeOut(900_000))
+		f.resolver.resolution[5] = core.BatchMismatch
+		tx := f.taggedSpend(12, 101, 5)
+
+		require.Len(t, f.feed(tx), 1)
+		require.Empty(t, f.unprocessed())
+		require.NotNil(t, f.processed(tx))
+		require.Contains(t, f.logs.String(), "HARD STOP")
+	})
+}
+
+// AD-1271: the oracle knows only the last batch; older executed batches must not stall the chain.
+func TestReceiverHistoricalBatches(t *testing.T) {
+	t.Parallel()
+
+	t.Run("two historical batches with only the last one expected", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		old1, old2, last := f.taggedSpend(40, 90, 7), f.taggedSpend(41, 91, 8), f.taggedSpend(42, 99, 9)
+		f.expectBatch(last.TxID, 9)
+		f.resolver.resolution[7] = core.BatchFinalised
+		f.resolver.resolution[8] = core.BatchFinalised
+
+		require.Len(t, f.feed(old1, old2, last), 3)
+
+		// the old ones are processed with no claim, the last one is the batch execution
+		require.NotNil(t, f.processed(old1))
+		require.NotNil(t, f.processed(old2))
+
+		got := f.unprocessed()
+		require.Len(t, got, 1)
+		require.Equal(t, core.Hash(last.TxID), got[0].TxID)
+	})
+
+	t.Run("the last batch not fetched yet is claimed and its expected tx stored", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		f.resolver.resolution[9] = core.BatchMatches
+		tx := f.taggedSpend(43, 99, 9)
+
+		require.Len(t, f.feed(tx), 1)
+
+		got := f.unprocessed()
+		require.Len(t, got, 1)
+		require.Equal(t, core.Hash(tx.TxID), got[0].InnerActionHash)
+
+		expected, err := f.db.GetAllExpectedTxs(common.ChainIDStrBitcoin, 0)
+		require.NoError(t, err)
+		require.Len(t, expected, 1)
+		require.Equal(t, core.Hash(tx.TxID), expected[0].Hash)
+	})
+
+	t.Run("a finalised batch is processed without a claim", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		f.resolver.resolution[3] = core.BatchFinalised
+		tx := f.taggedSpend(44, 90, 3)
+
+		require.Len(t, f.feed(tx), 1)
+		require.Empty(t, f.unprocessed())
+		require.NotNil(t, f.processed(tx))
+	})
+
+	t.Run("a batch id the bridge has not reached waits, but only for a bounded number of blocks", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		tx := f.taggedSpend(45, 100, 50) // the resolver says future for every id
+
+		f.latest = 105 // 5 blocks after the tx: still waiting
+		require.Empty(t, f.feed(tx))
+		require.Nil(t, f.processed(tx))
+
+		f.latest = 106 // the bound (6, the default): critical alert and processed
+		require.Len(t, f.feed(tx), 1)
+		require.Empty(t, f.unprocessed())
+		require.NotNil(t, f.processed(tx))
+		require.Contains(t, f.logs.String(), "deferral_expired")
+	})
+
+	t.Run("a bridge that cannot be reached defers", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		f.resolver.err = errors.New("rpc down")
+		tx := f.taggedSpend(46, 100, 5)
 
 		require.Empty(t, f.feed(tx))
-		require.Empty(t, f.unprocessed())
-
-		// once the batch is known the same tx is classified
-		f.expectBatch(tx, 5)
-
-		require.Len(t, f.feed(tx), 1)
-		require.Len(t, f.unprocessed(), 1)
+		require.Nil(t, f.processed(tx))
 	})
 }
 
@@ -293,14 +648,44 @@ func TestReceiverUnknownSpend(t *testing.T) {
 
 	f := newReceiverFixture(t)
 	// spends bridge UTXOs and carries no tag: nothing is claimed
-	tx := f.bridgeSpend(20, indexer.TxOutput{Value: 900_000, PkScript: f.userPk})
+	tx := f.bridgeSpend(20, 101, indexer.TxOutput{Value: 900_000, PkScript: f.userPk})
 
 	require.Len(t, f.feed(tx), 1)
 	require.Empty(t, f.unprocessed())
+	require.NotNil(t, f.processed(tx))
+	require.Contains(t, f.logs.String(), "CRITICAL ALERT")
+	require.Contains(t, f.logs.String(), "unknown_bridge_spend")
+}
 
-	processed, err := f.db.GetProcessedTx(oCore.DBTxID{ChainID: common.ChainIDStrBitcoin, DBKey: tx.TxID[:]})
-	require.NoError(t, err)
-	require.NotNil(t, processed)
+// AD-1271: a tx that cannot be read completely is a critical alert and stored invalid, not deferred.
+func TestReceiverUnclassifiable(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil prevout", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		tx := f.deposit(50, 102_100, evmNote(sendtx.TypeBridge, 1500, 600))
+		tx.Inputs[0].Prevout = nil
+
+		require.Len(t, f.feed(tx), 1)
+		require.Empty(t, f.unprocessed())
+
+		processed := f.processed(tx)
+		require.NotNil(t, processed)
+		require.True(t, processed.IsInvalid)
+		require.Contains(t, f.logs.String(), "unclassifiable_tx")
+	})
+
+	t.Run("no inputs does not panic", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		tx := testutil.NewTestTx(51, 100, nil, []indexer.TxOutput{f.bridgeOut(50_000)})
+
+		require.Len(t, f.feed(tx), 1)
+		require.True(t, f.processed(tx).IsInvalid)
+	})
 }
 
 func TestReceiverIrrelevant(t *testing.T) {
@@ -308,7 +693,7 @@ func TestReceiverIrrelevant(t *testing.T) {
 
 	f := newReceiverFixture(t)
 	// pays the fee address only
-	tx := core.NewTestTx(30, 100, []indexer.TxInput{core.UserInput(30, f.user, f.userPk, 10_000)},
+	tx := testutil.NewTestTx(30, 100, []indexer.TxInput{testutil.UserInput(30, f.user, f.userPk, 10_000)},
 		[]indexer.TxOutput{{Value: 9_000, PkScript: f.addrs.FeeScript}})
 
 	require.Len(t, f.feed(tx), 1)
@@ -317,7 +702,7 @@ func TestReceiverIrrelevant(t *testing.T) {
 	t.Run("chain not registered", func(t *testing.T) {
 		t.Parallel()
 
-		_, err := f.receiver.NewUnprocessedTxs("unknown", []*indexer.Tx{tx})
+		_, err := f.receiver.NewUnprocessedTxs("unknown", []*indexer.Tx{tx}, 100)
 		require.Error(t, err)
 	})
 }

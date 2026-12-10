@@ -1,4 +1,4 @@
-package core
+package testutil
 
 import (
 	"math/big"
@@ -12,11 +12,14 @@ import (
 	btccommon "github.com/Ethernal-Tech/bitcoin-infrastructure/common"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/sendtx"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/txbuilder"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/wallet"
 	cardanowallet "github.com/Ethernal-Tech/cardano-infrastructure/wallet"
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -38,6 +41,7 @@ const (
 	TestMinFeeSats       = int64(1000)
 	TestMinOperationSats = int64(500)
 	TestMinAmountSats    = int64(10_000)
+	TestMaxAmountSats    = uint64(1_000_000_000)
 )
 
 // SatsWei converts satoshis to wei for the fixtures.
@@ -65,7 +69,7 @@ type TestAddresses struct {
 	BridgeScript, FeeScript []byte
 }
 
-func testScript(tb testing.TB, seed byte) (string, []byte) {
+func testScriptObj(tb testing.TB, seed byte) *wallet.MultiATaprootScript {
 	tb.Helper()
 
 	keys := make([]wallet.XOnlyPubKey, 3)
@@ -82,6 +86,14 @@ func testScript(tb testing.TB, seed byte) (string, []byte) {
 
 	script, err := wallet.NewBridgeMultiATaprootScript(keys)
 	require.NoError(tb, err)
+
+	return script
+}
+
+func testScript(tb testing.TB, seed byte) (string, []byte) {
+	tb.Helper()
+
+	script := testScriptObj(tb, seed)
 
 	addr, err := script.Address(btccommon.NetworkRegtest)
 	require.NoError(tb, err)
@@ -148,9 +160,10 @@ func NewTestAppConfig(tb testing.TB, addrs TestAddresses) *oCore.AppConfig {
 						}},
 					},
 				},
-				FeeAddrBridgingAmount:      2000,
-				MinOperationFee:            uint64(TestMinOperationSats),
-				MinColCoinsAllowedToBridge: uint64(TestMinAmountSats),
+				FeeAddrBridgingAmount:        2000,
+				MinOperationFee:              uint64(TestMinOperationSats),
+				MinColCoinsAllowedToBridge:   uint64(TestMinAmountSats),
+				MaxAmountAllowedToBridgeSats: TestMaxAmountSats,
 			},
 		},
 		CardanoChains: map[string]*oCore.CardanoChainConfig{
@@ -214,4 +227,40 @@ func NoteOutput(tb testing.TB, note *sendtx.Note) indexer.TxOutput {
 	require.NoError(tb, err)
 
 	return indexer.TxOutput{PkScript: script}
+}
+
+// NewBatch builds a valid unsigned batch of the test bridge: one bridging input, a change output to
+// the bridge address and the batch tag output (SKYB, batchID). utxoSeed makes the txid unique.
+func NewBatch(tb testing.TB, batchID uint64, utxoSeed byte) *wallet.Batch {
+	tb.Helper()
+
+	bridge, fee := testScriptObj(tb, 1), testScriptObj(tb, 2)
+
+	msg := wire.NewMsgTx(wallet.BatchTxVersion)
+	prev := chainhash.Hash{0xee, utxoSeed}
+
+	in := wire.NewTxIn(wire.NewOutPoint(&prev, 0), nil, nil)
+	in.Sequence = 0xfffffffd
+
+	msg.AddTxIn(in)
+	msg.AddTxOut(wire.NewTxOut(90_000, bridge.PkScript()))
+	msg.AddTxOut(wire.NewTxOut(0, txbuilder.BatchTagScript(batchID)))
+
+	batch := &wallet.Batch{
+		Tx: msg, Amounts: []int64{100_000}, Groups: []wallet.InputGroup{wallet.GroupBridging},
+		Bridge: bridge, Fee: fee,
+	}
+	require.NoError(tb, batch.Validate())
+
+	return batch
+}
+
+// NewBatchRecord is the compact record of NewBatch, as the bridge contract stores it.
+func NewBatchRecord(tb testing.TB, batchID uint64, utxoSeed byte) []byte {
+	tb.Helper()
+
+	record, err := wallet.EncodeBatch(NewBatch(tb, batchID, utxoSeed))
+	require.NoError(tb, err)
+
+	return record
 }

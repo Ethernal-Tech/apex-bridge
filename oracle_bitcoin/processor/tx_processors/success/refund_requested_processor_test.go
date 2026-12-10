@@ -5,6 +5,7 @@ import (
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
+	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/testutil"
 	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/require"
@@ -19,16 +20,16 @@ func refundTx(t *testing.T, sender string, valueSats int64) *core.BitcoinTx {
 	require.NoError(t, err)
 
 	return &core.BitcoinTx{
-		OriginChainID: common.ChainIDStrBitcoin, TxID: core.Hash{5}, Value: core.SatsWei(valueSats), Metadata: data,
+		OriginChainID: common.ChainIDStrBitcoin, TxID: core.Hash{5}, Value: testutil.SatsWei(valueSats), Metadata: data,
 	}
 }
 
 func TestRefundRequestProcessor(t *testing.T) {
 	t.Parallel()
 
-	addrs := core.NewTestAddresses(t)
-	cfg := core.NewTestAppConfig(t, addrs)
-	user, _ := core.P2WPKH(t, testUserAddrSeed)
+	addrs := testutil.NewTestAddresses(t)
+	cfg := testutil.NewTestAppConfig(t, addrs)
+	user, _ := testutil.P2WPKH(t, testUserAddrSeed)
 	p := NewRefundRequestProcessor(hclog.NewNullLogger())
 
 	require.Equal(t, common.TxTypeRefundRequest, p.GetType())
@@ -45,8 +46,8 @@ func TestRefundRequestProcessor(t *testing.T) {
 		claim := claims.RefundRequestClaims[0]
 		require.Equal(t, user, claim.OriginSenderAddress)
 		require.Equal(t, tx.TxID[:], claim.OriginTransactionHash)
-		require.Equal(t, core.SatsWei(50_000), claim.OriginAmount) // tracked path
-		require.Equal(t, core.SatsWei(50_000), claim.TokenAmounts[0].AmountCurrency)
+		require.Equal(t, testutil.SatsWei(50_000), claim.OriginAmount) // tracked path
+		require.Equal(t, testutil.SatsWei(50_000), claim.TokenAmounts[0].AmountCurrency)
 		require.False(t, claim.ShouldDecrementHotWallet)
 	})
 
@@ -61,11 +62,45 @@ func TestRefundRequestProcessor(t *testing.T) {
 		require.True(t, claims.RefundRequestClaims[0].ShouldDecrementHotWallet)
 	})
 
+	// AD-1271: the refund tracks at the source what the bridging claim would: the fees always, the
+	// whole value only on a tracked path
+	t.Run("untracked path tracks the fees only", func(t *testing.T) {
+		t.Parallel()
+
+		cfg2 := testutil.NewTestAppConfig(t, addrs)
+		cfg2.BitcoinChains[common.ChainIDStrBitcoin].DestinationChains[common.ChainIDStrNexus][0].TrackSourceToken = false
+
+		tx := refundTx(t, user, 50_000)
+		tx.BatchTryCount = 1 // refund after a failed batch
+		md := core.RefundBridgingRequestBtcMetadata{
+			BridgingTxType: common.TxTypeRefundRequest, SenderAddr: user, DestinationChainID: common.ChainIDStrNexus,
+			BridgingFee: testutil.SatsWei(1_500), OperationFee: testutil.SatsWei(600),
+		}
+		data, err := core.MarshalBtcMetadata(md)
+		require.NoError(t, err)
+
+		tx.Metadata = data
+		claims := &oCore.BridgeClaims{}
+
+		require.NoError(t, p.ValidateAndAddClaim(claims, tx, cfg2))
+		claim := claims.RefundRequestClaims[0]
+		require.Equal(t, testutil.SatsWei(2_100), claim.OriginAmount)
+		require.True(t, claim.ShouldDecrementHotWallet)
+		require.Equal(t, testutil.SatsWei(50_000), claim.TokenAmounts[0].AmountCurrency)
+
+		// without fees in the metadata nothing is tracked
+		tx = refundTx(t, user, 50_000)
+		claims = &oCore.BridgeClaims{}
+
+		require.NoError(t, p.ValidateAndAddClaim(claims, tx, cfg2))
+		require.Zero(t, claims.RefundRequestClaims[0].OriginAmount.Sign())
+	})
+
 	t.Run("refund below the dust limit", func(t *testing.T) {
 		t.Parallel()
 
 		// what is left after the minimum bridging fee is dust
-		tx := refundTx(t, user, core.TestMinFeeSats+100)
+		tx := refundTx(t, user, testutil.TestMinFeeSats+100)
 
 		require.Error(t, p.ValidateAndAddClaim(&oCore.BridgeClaims{}, tx, cfg))
 	})
@@ -73,7 +108,7 @@ func TestRefundRequestProcessor(t *testing.T) {
 	t.Run("value does not cover the fee", func(t *testing.T) {
 		t.Parallel()
 
-		require.Error(t, p.ValidateAndAddClaim(&oCore.BridgeClaims{}, refundTx(t, user, core.TestMinFeeSats), cfg))
+		require.Error(t, p.ValidateAndAddClaim(&oCore.BridgeClaims{}, refundTx(t, user, testutil.TestMinFeeSats), cfg))
 	})
 
 	t.Run("non standard or invalid refund address", func(t *testing.T) {

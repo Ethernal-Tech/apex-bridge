@@ -1,9 +1,18 @@
 package chain
 
 import (
+	"bytes"
+	"errors"
 	"testing"
 
+	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
+	"github.com/Ethernal-Tech/apex-bridge/common"
+	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
+	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/testutil"
+	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
+	btccommon "github.com/Ethernal-Tech/bitcoin-infrastructure/common"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
+	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/require"
 )
 
@@ -39,4 +48,31 @@ func TestIsStalled(t *testing.T) {
 		// the chain is not deep enough yet
 		require.False(t, IsStalled(before, nil, 6, 3, 5))
 	})
+}
+
+// AD-1271: the observer logs the node endpoint without its credentials, in the JSON format too.
+func TestObserverStartDoesNotLogCredentials(t *testing.T) {
+	t.Parallel()
+
+	addrs := testutil.NewTestAddresses(t)
+	cfg := testutil.NewTestAppConfig(t, addrs).BitcoinChains[common.ChainIDStrBitcoin]
+	cfg.NodeRPC = bitcointx.NodeRPC{URL: "https://node.example/SECRETKEY", User: "SECRETUSER", Password: "SECRETPASS"}
+
+	for _, json := range []bool{false, true} {
+		var buf bytes.Buffer
+
+		logger := hclog.New(&hclog.LoggerOptions{Output: &buf, JSONFormat: json, Level: hclog.Debug})
+
+		observer, err := NewBitcoinChainObserver(
+			t.Context(), cfg, []string{addrs.Bridge}, &core.BitcoinTxsReceiverMock{}, nil, logger, logger)
+		require.NoError(t, err)
+
+		observer.newSource = func(*oCore.BitcoinChainConfig, btccommon.Network, hclog.Logger) (nodeSource, error) {
+			return nil, errors.New("no node in a unit test")
+		}
+
+		require.Error(t, observer.Start())
+		require.Contains(t, buf.String(), "Starting bitcoin chain observer")
+		require.NotContains(t, buf.String(), "SECRET", "json=%v", json)
+	}
 }

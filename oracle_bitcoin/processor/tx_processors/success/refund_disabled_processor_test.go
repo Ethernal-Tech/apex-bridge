@@ -6,6 +6,7 @@ import (
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
+	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/testutil"
 	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	"github.com/stretchr/testify/require"
 )
@@ -13,7 +14,7 @@ import (
 func TestRefundDisabledProcessor(t *testing.T) {
 	t.Parallel()
 
-	cfg := core.NewTestAppConfig(t, core.NewTestAddresses(t))
+	cfg := testutil.NewTestAppConfig(t, testutil.NewTestAddresses(t))
 	p := NewRefundDisabledProcessor()
 	tx := &core.BitcoinTx{OriginChainID: common.ChainIDStrBitcoin}
 
