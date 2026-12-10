@@ -10,6 +10,7 @@ const skylineUse = "skyline"
 const cardanoChainUse = "cardano-chain"
 const evmChainUse = "evm-chain"
 const solanaChainUse = "solana-chain"
+const bitcoinChainUse = "bitcoin-chain"
 
 var (
 	paramsData        = &generateConfigsParams{}
@@ -18,6 +19,7 @@ var (
 	cardanoChainParamsData = &cardanoChainGenerateConfigsParams{}
 	evmChainParamsData     = &evmChainGenerateConfigsParams{}
 	solanaChainParamsData  = &solanaChainGenerateConfigsParams{}
+	bitcoinChainParamsData = &bitcoinChainGenerateConfigsParams{}
 )
 
 func GetGenerateConfigsCommand() *cobra.Command {
@@ -53,18 +55,27 @@ func GetGenerateConfigsCommand() *cobra.Command {
 		Run:     common.GetCliRunCommand(solanaChainParamsData),
 	}
 
+	cmdBitcoinChain := &cobra.Command{
+		Use:     bitcoinChainUse,
+		Short:   "add bitcoin chain config to config json file",
+		PreRunE: runPreRun,
+		Run:     common.GetCliRunCommand(bitcoinChainParamsData),
+	}
+
 	paramsData.setFlags(cmd)
 	skylineParamsData.setFlags(cmdSkyline)
 
 	cardanoChainParamsData.setFlags(cmdCardanoChain)
 	evmChainParamsData.setFlags(cmdEvmChain)
 	solanaChainParamsData.setFlags(cmdSolanaChain)
+	bitcoinChainParamsData.setFlags(cmdBitcoinChain)
 
 	cmd.AddCommand(cmdSkyline)
 
 	cmd.AddCommand(cmdCardanoChain)
 	cmd.AddCommand(cmdEvmChain)
 	cmd.AddCommand(cmdSolanaChain)
+	cmd.AddCommand(cmdBitcoinChain)
 
 	return cmd
 }
@@ -79,6 +90,8 @@ func runPreRun(cb *cobra.Command, _ []string) error {
 		return evmChainParamsData.validateFlags()
 	case solanaChainUse:
 		return solanaChainParamsData.validateFlags()
+	case bitcoinChainUse:
+		return bitcoinChainParamsData.validateFlags()
 	default:
 		return paramsData.validateFlags()
 	}
