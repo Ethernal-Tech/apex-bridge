@@ -48,7 +48,8 @@ const (
 
 	confirmRotateFlag     = "confirm-rotate"
 	confirmRotateFlagDesc = "bitcoin types with --force only: x-only public key (hex) of the key being replaced " +
-		"(for batcher-bitcoin the multisig key); --force refuses without it. The old secret is copied to " +
+		"(for batcher-bitcoin the multisig key; BOTH batcher keys, multisig and fee, are replaced); " +
+		"--force refuses without it. The old secret is copied to " +
 		"<name>_rotated_<unix time>. Rotate the old key out of the validator set on Blade first: replacing it " +
 		"alone breaks signing. relayer-bitcoin keys may hold boost funds: move them first"
 

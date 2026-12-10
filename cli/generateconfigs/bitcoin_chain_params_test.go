@@ -370,3 +370,72 @@ func TestBitcoinChainParams_OutputLoadsInValidatorComponents(t *testing.T) {
 	require.True(t, cfg.ChainIDConverter.IsBitcoinChainID("bitcoin"))
 	require.Equal(t, "rpcuser", btc.NodeRPC.User)
 }
+
+// AD-1270: an existing config keeps its mode unless it holds node credentials; new files are 0600.
+func TestBitcoinChainParams_ConfigModeRules(t *testing.T) {
+	t.Parallel()
+
+	modeOf := func(dir, name string) os.FileMode {
+		info, err := os.Stat(filepath.Join(dir, name))
+		require.NoError(t, err)
+
+		return info.Mode().Perm()
+	}
+
+	t.Run("cookie auth keeps the existing mode", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		p := newBitcoinParams(t, dir, "--"+btcNodeAuthFlag, "cookie:/data/.cookie")
+
+		for _, name := range []string{"vc.json", "relayer.json"} {
+			require.NoError(t, os.Chmod(filepath.Join(dir, name), 0o640))
+		}
+
+		require.NoError(t, p.validateFlags())
+
+		_, err := p.Execute(nil)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o640), modeOf(dir, "vc.json"))
+		require.Equal(t, os.FileMode(0o640), modeOf(dir, "relayer.json"))
+	})
+
+	t.Run("user and password force 0600", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		p := newBitcoinParams(t, dir)
+
+		for _, name := range []string{"vc.json", "relayer.json"} {
+			require.NoError(t, os.Chmod(filepath.Join(dir, name), 0o644))
+		}
+
+		require.NoError(t, p.validateFlags())
+
+		_, err := p.Execute(nil)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o600), modeOf(dir, "vc.json"))
+		require.Equal(t, os.FileMode(0o600), modeOf(dir, "relayer.json"))
+	})
+
+	t.Run("a symlinked config is replaced at its target path", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		p := newBitcoinParams(t, dir, "--"+btcNodeAuthFlag, "cookie:/data/.cookie")
+		target := filepath.Join(dir, "target.json")
+		link := filepath.Join(dir, "vc.json")
+
+		require.NoError(t, os.Rename(link, target))
+		require.NoError(t, os.Symlink(target, link))
+		require.NoError(t, p.validateFlags())
+
+		_, err := p.Execute(nil)
+		require.NoError(t, err)
+
+		info, err := os.Lstat(link)
+		require.NoError(t, err)
+		require.NotZero(t, info.Mode()&os.ModeSymlink, "the link stays")
+		require.Contains(t, string(mustReadFile(t, target)), "bitcoinChains")
+	})
+}

@@ -92,8 +92,9 @@ $ go run ./main.go wallet-create --chain bitcoin --validator-data-dir /home/bbs/
 
 **Replacing keys (`--force`).** Rotate the old key out of the validator set on Blade first: replacing the key alone
 breaks batch signing for the chain. `--force` is refused unless `--confirm-rotate <old x-only public key>` matches the
-stored key (for `batcher-bitcoin` the multisig key). The old secret is copied to `<name>_rotated_<unix time>` before it
-is replaced, and the replaced public keys are printed. A `relayer-bitcoin` key may hold boost funds: move them before
+stored key (for `batcher-bitcoin` the multisig key; confirming it replaces BOTH batcher keys, multisig and fee). The old
+secret is copied to `<name>_rotated_<unix time>` before it is replaced, and the replaced public keys are printed. To
+undo a rotation, copy `<name>_rotated_<unix time>` back to `<name>` in the secrets backend before re-registering. A `relayer-bitcoin` key may hold boost funds: move them before
 rotating.
 
 ```shell
@@ -110,8 +111,10 @@ key[1], each with a BIP340 proof of possession), and generate its config with `g
 **Node credentials.** Use the node's cookie file: `--btc-node-auth cookie:/path/to/.cookie`. `user:password` given on the
 command line ends up in shell history; pass it as `--btc-node-auth env:VARIABLE` or with `--btc-node-auth-file <path>`
 instead. Whatever the source, a `user:password` is written in plain text into the generated configs, so
-`generate-configs bitcoin-chain` writes the validator components and relayer configs with mode 0600 (replacing the
-files atomically).
+`generate-configs bitcoin-chain` writes the validator components and relayer configs with mode 0600 when they hold a
+`user:password` (new files are 0600 too; an existing file keeps its mode otherwise). Each file is replaced atomically,
+but the validator components config, the relayer config and the chain ids file are not written as one transaction: if
+the command fails in between, the files written so far stay updated, so rerun it.
 
 # How to generate ecdsa keys for evm relayer(s)
 ```shell

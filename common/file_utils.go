@@ -95,8 +95,14 @@ func SaveJSON[TObj any](path string, obj TObj, pretty bool) error {
 // SaveJSONAtomic writes the JSON to a temporary file next to path and renames it over path, so a
 // reader never sees a half written file and a failed write keeps the old content. The file gets
 // exactly the given mode (the temp file is created 0600 and never wider than mode while it holds
-// data). Use it for files that carry credentials.
+// data). Use it for files that carry credentials. A symlink at path is resolved first, so the
+// file it points to is replaced and the link stays. The parent directory is not fsynced: after a
+// crash the rename may be lost, never half applied.
 func SaveJSONAtomic[TObj any](path string, obj TObj, pretty bool, mode os.FileMode) (err error) {
+	if resolved, resolveErr := filepath.EvalSymlinks(path); resolveErr == nil {
+		path = resolved
+	}
+
 	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("failed to create temporary file for %v. error: %w", path, err)

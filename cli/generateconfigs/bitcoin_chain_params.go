@@ -333,8 +333,22 @@ func (p *bitcoinChainGenerateConfigsParams) setFlags(cmd *cobra.Command) {
 	cmd.MarkFlagsMutuallyExclusive(btcNodeAuthFlag, btcNodeAuthFileFlag)
 }
 
-// configFileMode is the mode of the generated configs: they can hold the node credentials.
+// configFileMode is the mode of new configs and of configs that hold the node credentials.
 const configFileMode = os.FileMode(0o600)
+
+// configMode keeps the mode of an existing file unless the config holds node credentials
+// (user/password): then it is owner-only. A new file is owner-only as well.
+func (p *bitcoinChainGenerateConfigsParams) configMode(path string) os.FileMode {
+	if p.chainConfig.NodeRPC.User != "" || p.chainConfig.NodeRPC.Password != "" {
+		return configFileMode
+	}
+
+	if info, err := os.Stat(path); err == nil {
+		return info.Mode().Perm()
+	}
+
+	return configFileMode
+}
 
 func (p *bitcoinChainGenerateConfigsParams) Execute(_ common.OutputFormatter) (common.ICommandResult, error) {
 	if p.chainConfig == nil {
@@ -395,12 +409,13 @@ func (p *bitcoinChainGenerateConfigsParams) Execute(_ common.OutputFormatter) (c
 		RelayerConfigPath: cleanPath(p.relayerConfigPath),
 	}
 
-	// both files carry the node credentials: owner only, replaced atomically
-	if err := common.SaveJSONAtomic(vcConfigPath, vcConfig, true, configFileMode); err != nil {
+	// each file is replaced atomically, but the two configs and the chain ids file are not written
+	// as one transaction: a failure in between leaves the earlier files updated
+	if err := common.SaveJSONAtomic(vcConfigPath, vcConfig, true, p.configMode(vcConfigPath)); err != nil {
 		return nil, fmt.Errorf("failed to update validator components config json: %w", err)
 	}
 
-	if err := common.SaveJSONAtomic(rConfigPath, rConfig, true, configFileMode); err != nil {
+	if err := common.SaveJSONAtomic(rConfigPath, rConfig, true, p.configMode(rConfigPath)); err != nil {
 		return nil, fmt.Errorf("failed to update relayer config json: %w", err)
 	}
 

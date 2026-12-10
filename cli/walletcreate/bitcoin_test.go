@@ -225,9 +225,31 @@ func TestBitcoinForceRotation(t *testing.T) {
 			require.Contains(t, res.GetOutput(), "[REPLACED KEYS")
 			require.Contains(t, res.GetOutput(), oldKey)
 
+			// AD-1270: the backup decodes with the normal loaders and holds the OLD keys, so it can be
+			// restored by copying it back to the secret name
 			backup, err := os.ReadFile(rotatedBackups(t, dir)[0])
 			require.NoError(t, err)
-			require.NotEmpty(t, backup)
+
+			restoreDir := t.TempDir()
+			restored := openSecrets(t, restoreDir)
+
+			if walletType == batcherBitcoinKeyType {
+				name, err := bitcointx.GetKeyNameForBatcherBitcoin("bitcoin")
+				require.NoError(t, err)
+				require.NoError(t, restored.SetSecret(name, backup))
+
+				w, err := bitcointx.LoadBatcherBitcoinWallet(restored, "bitcoin")
+				require.NoError(t, err)
+				require.Equal(t, before, w.MultiSig.PublicKey().String()+w.Fee.PublicKey().String())
+			} else {
+				name, err := bitcointx.GetKeyNameForRelayerBitcoin("bitcoin")
+				require.NoError(t, err)
+				require.NoError(t, restored.SetSecret(name, backup))
+
+				k, err := bitcointx.LoadRelayerBitcoinKey(restored, "bitcoin")
+				require.NoError(t, err)
+				require.Equal(t, before, k.PublicKey().String())
+			}
 		})
 	}
 }
