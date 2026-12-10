@@ -1,6 +1,7 @@
 package batcher
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math/big"
@@ -17,6 +18,7 @@ import (
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
 	btcwallet "github.com/Ethernal-Tech/bitcoin-infrastructure/wallet"
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -37,6 +39,7 @@ type btcTestUtxo struct {
 	vout   uint32
 	value  int64
 	height int64
+	spent  int64 // the height of the block that spends it, 0 when unspent
 }
 
 // fakeBtcStore is the indexer database of a test validator. It records the heights the UTXO set
@@ -47,7 +50,7 @@ type fakeBtcStore struct {
 	mu        sync.Mutex
 	tip       int64
 	utxos     []btcTestUtxo
-	txs       map[chainhash.Hash]int64
+	txs       map[chainhash.Hash]*indexer.Tx
 	utxoCalls []int64
 }
 
@@ -67,7 +70,7 @@ func (s *fakeBtcStore) GetUTXOsByAddress(address string, asOfHeight int64) ([]*i
 	var out []*indexer.UTXO
 
 	for _, u := range s.utxos {
-		if u.addr == address && u.height <= asOfHeight {
+		if u.addr == address && u.height <= asOfHeight && (u.spent == 0 || u.spent > asOfHeight) {
 			out = append(out, &indexer.UTXO{TxID: u.txid, Vout: u.vout, Value: u.value, Height: u.height})
 		}
 	}
@@ -76,11 +79,41 @@ func (s *fakeBtcStore) GetUTXOsByAddress(address string, asOfHeight int64) ([]*i
 }
 
 func (s *fakeBtcStore) GetTx(txid indexer.Hash) (*indexer.Tx, error) {
-	if h, ok := s.txs[txid]; ok && h <= s.tip {
-		return &indexer.Tx{TxID: txid, Height: h}, nil
+	if tx, ok := s.txs[txid]; ok && tx.Height <= s.tip {
+		return tx, nil
 	}
 
 	return nil, indexer.ErrNotFound
+}
+
+func (s *fakeBtcStore) GetConfirmedBlockByHeight(height int64) (*indexer.Block, error) {
+	block := &indexer.Block{Height: height, Hash: btcBlockHash(height)}
+
+	for id, tx := range s.txs {
+		if tx.Height == height {
+			block.TxIDs = append(block.TxIDs, id)
+		}
+	}
+
+	slices.SortFunc(block.TxIDs, func(a, b chainhash.Hash) int { return bytes.Compare(a[:], b[:]) })
+
+	return block, nil
+}
+
+// addTx records a confirmed transaction that created the outputs (with the scripts) and spent the
+// inputs.
+func (s *fakeBtcStore) addTx(txid chainhash.Hash, height int64, spends []wire.OutPoint, scripts [][]byte, values []int64) {
+	tx := &indexer.Tx{TxID: txid, Height: height}
+
+	for _, op := range spends {
+		tx.Inputs = append(tx.Inputs, indexer.TxInput{TxID: op.Hash, Vout: op.Index})
+	}
+
+	for i, sc := range scripts {
+		tx.Outputs = append(tx.Outputs, indexer.TxOutput{Value: values[i], PkScript: sc})
+	}
+
+	s.txs[txid] = tx
 }
 
 // clone makes the store of another validator over the same chain, its UTXOs in reverse order.
@@ -185,13 +218,17 @@ func newBtcEnv(t *testing.T, mutate ...func(*bitcointx.BitcoinChainConfig)) *btc
 // newStore returns a store with the confirmed tip and the standard coins: five bridging UTXOs and
 // one fee UTXO, all confirmed long before H.
 func (e *btcEnv) newStore(tip int64) *fakeBtcStore {
-	s := &fakeBtcStore{tip: tip, txs: map[chainhash.Hash]int64{}}
+	s := &fakeBtcStore{tip: tip, txs: map[chainhash.Hash]*indexer.Tx{}}
 
 	for i := range 5 {
 		s.utxos = append(s.utxos, e.utxo(e.bridgeAddr, i, 200_000, 10))
 	}
 
 	s.utxos = append(s.utxos, e.utxo(e.feeAddr, 100, 100_000, 10))
+
+	for _, u := range s.utxos {
+		s.addTx(u.txid, u.height, nil, nil, nil)
+	}
 
 	return s
 }

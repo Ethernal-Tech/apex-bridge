@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"testing"
 
+	"github.com/Ethernal-Tech/apex-bridge/batcher/core"
 	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/eth"
@@ -66,46 +67,57 @@ func TestBitcoinGenerate_ReceiversOrderDoesNotMatter(t *testing.T) {
 	require.Equal(t, mustGenerate(t, opsA, txs, 1).TxRaw, mustGenerate(t, opsB, reversed, 1).TxRaw)
 }
 
-// previousBatch builds batch 1, settles it at the height and returns the store after it (the
-// spent coins gone, its change confirmed at the height) with the bridge's view of it.
-func previousBatch(t *testing.T, env *btcEnv, settleHeight int64, settleCancel bool,
+// settle records tx as confirmed at the height in the store: its inputs are spent, its outputs to
+// the bridging and the fee address become UTXOs.
+func (e *btcEnv) settle(store *fakeBtcStore, tx *wire.MsgTx, height int64) {
+	spends := make([]wire.OutPoint, 0, len(tx.TxIn))
+	scripts := make([][]byte, 0, len(tx.TxOut))
+	values := make([]int64, 0, len(tx.TxOut))
+
+	for _, in := range tx.TxIn {
+		spends = append(spends, in.PreviousOutPoint)
+
+		for i := range store.utxos {
+			if u := &store.utxos[i]; u.txid == in.PreviousOutPoint.Hash && u.vout == in.PreviousOutPoint.Index {
+				u.spent = height
+			}
+		}
+	}
+
+	for i, out := range tx.TxOut {
+		scripts = append(scripts, out.PkScript)
+		values = append(values, out.Value)
+
+		switch {
+		case bytes.Equal(out.PkScript, e.scripts.Bridge.PkScript()):
+			store.utxos = append(store.utxos, btcTestUtxo{addr: e.bridgeAddr, txid: tx.TxHash(), vout: uint32(i),
+				value: out.Value, height: height})
+		case bytes.Equal(out.PkScript, e.scripts.Fee.PkScript()):
+			store.utxos = append(store.utxos, btcTestUtxo{addr: e.feeAddr, txid: tx.TxHash(), vout: uint32(i),
+				value: out.Value, height: height})
+		}
+	}
+
+	store.addTx(tx.TxHash(), height, spends, scripts, values)
+}
+
+// settledPrevious builds batch 1, settles it (its b, or its cancel) at the height and returns the
+// store after it with the bridge's view of it.
+func settledPrevious(t *testing.T, env *btcEnv, settleHeight int64, settleCancel bool,
 ) (*fakeBtcStore, *eth.ConfirmedBatch, *btcwallet.Batch) {
 	t.Helper()
 
-	ops, _ := env.ops(0, env.newStore(btcActiveTip), btcFeeRef(60, 12_000), nil)
+	store := env.newStore(btcActiveTip)
+	ops, _ := env.ops(0, store.clone(), btcFeeRef(60, 12_000), nil)
 	first := mustGenerate(t, ops, env.simpleTxs(), 1)
 	b := decodeRecord(t, first)
-
-	spent := map[wire.OutPoint]bool{}
-	for _, in := range b.Tx.TxIn {
-		spent[in.PreviousOutPoint] = true
-	}
-
-	store := &fakeBtcStore{tip: btcActiveTip, txs: map[chainhash.Hash]int64{}}
-
-	for _, u := range env.newStore(btcActiveTip).utxos {
-		if !spent[wire.OutPoint{Hash: u.txid, Index: u.vout}] {
-			store.utxos = append(store.utxos, u)
-		}
-	}
 
 	settled := b.Tx
 	if settleCancel {
 		settled = b.Cancel
 	}
 
-	for i, out := range settled.TxOut {
-		switch {
-		case bytes.Equal(out.PkScript, env.scripts.Bridge.PkScript()):
-			store.utxos = append(store.utxos, btcTestUtxo{addr: env.bridgeAddr, txid: settled.TxHash(), vout: uint32(i),
-				value: out.Value, height: settleHeight})
-		case bytes.Equal(out.PkScript, env.scripts.Fee.PkScript()):
-			store.utxos = append(store.utxos, btcTestUtxo{addr: env.feeAddr, txid: settled.TxHash(), vout: uint32(i),
-				value: out.Value, height: settleHeight})
-		}
-	}
-
-	store.txs[settled.TxHash()] = settleHeight
+	env.settle(store, settled, settleHeight)
 
 	return store, &eth.ConfirmedBatch{ID: 1, RawTransaction: first.TxRaw}, b
 }
@@ -120,7 +132,7 @@ func TestBitcoinGenerate_ReferenceHeightNeverBelowPreviousBatch(t *testing.T) {
 			env := newBtcEnv(t)
 			// the tip rounds down to 60, but the previous batch settled at 61: its change is only in the
 			// UTXO set as of 61
-			store, prev, first := previousBatch(t, env, 61, settleCancel)
+			store, prev, first := settledPrevious(t, env, 61, settleCancel)
 
 			ops, _ := env.ops(0, store, btcFeeRef(60, 12_000), prev)
 			txs := []eth.ConfirmedTransaction{
@@ -138,9 +150,12 @@ func TestBitcoinGenerate_ReferenceHeightNeverBelowPreviousBatch(t *testing.T) {
 			require.Equal(t, uint32(61), next.Tx.LockTime, "H is the settling height, not the rounded tip")
 			require.NotEmpty(t, store.utxoCalls)
 
-			for _, h := range store.utxoCalls {
-				require.EqualValues(t, 61, h)
-			}
+			// the last two reads are the coin selection (bridging and fee address); the ones before are the
+			// lookup of the transaction that settled the previous batch
+			calls := store.utxoCalls
+			require.GreaterOrEqual(t, len(calls), 2)
+			require.EqualValues(t, 61, calls[len(calls)-1])
+			require.EqualValues(t, 61, calls[len(calls)-2])
 
 			if !settleCancel {
 				// the first batch spent coins that must not be spent again
@@ -157,12 +172,15 @@ func TestBitcoinGenerate_ReferenceHeightNeverBelowPreviousBatch(t *testing.T) {
 func TestBitcoinGenerate_PreviousBatchChecks(t *testing.T) {
 	t.Parallel()
 
-	t.Run("the previous batch is not indexed yet", func(t *testing.T) {
+	t.Run("the previous batch is not settled yet", func(t *testing.T) {
 		t.Parallel()
 
 		env := newBtcEnv(t)
-		store, prev, _ := previousBatch(t, env, 61, false)
-		store.txs = map[chainhash.Hash]int64{}
+		store, prev, _ := settledPrevious(t, env, 61, false)
+		// undo the settlement: its fee input is unspent again
+		for i := range store.utxos {
+			store.utxos[i].spent = 0
+		}
 
 		ops, _ := env.ops(0, store, btcFeeRef(60, 12_000), prev)
 		_, err := ops.GenerateBatchTransaction(context.Background(), btcTestChainID, env.simpleTxs(), 2)
@@ -173,10 +191,11 @@ func TestBitcoinGenerate_PreviousBatchChecks(t *testing.T) {
 		t.Parallel()
 
 		env := newBtcEnv(t)
-		store, prev, _ := previousBatch(t, env, 61, false)
+		store, prev, _ := settledPrevious(t, env, 61, false)
 
 		ops, _ := env.ops(0, store, btcFeeRef(60, 12_000), prev)
 		_, err := ops.GenerateBatchTransaction(context.Background(), btcTestChainID, env.simpleTxs(), 7)
+		require.ErrorIs(t, err, errBitcoinPreviousBatchIDMismatch)
 		require.ErrorContains(t, err, "the last confirmed batch is 1, expected 6")
 	})
 
@@ -186,6 +205,7 @@ func TestBitcoinGenerate_PreviousBatchChecks(t *testing.T) {
 		env := newBtcEnv(t)
 		ops, _ := env.ops(0, env.newStore(btcActiveTip), btcFeeRef(60, 12_000), nil)
 		_, err := ops.GenerateBatchTransaction(context.Background(), btcTestChainID, env.simpleTxs(), 3)
+		require.ErrorIs(t, err, errBitcoinPreviousBatchIDMismatch)
 		require.ErrorContains(t, err, "no confirmed predecessor")
 	})
 }
@@ -583,7 +603,7 @@ func TestBitcoinGenerate_FeePool(t *testing.T) {
 		env := newBtcEnv(t, func(c *bitcointx.BitcoinChainConfig) { c.MaxFeeUtxoCount = 2 })
 		store := env.newStore(btcActiveTip)
 		store.utxos = store.utxos[:5]
-		store.utxos = append(store.utxos, env.utxo(env.feeAddr, 1, 8_000, 10), env.utxo(env.feeAddr, 2, 8_000, 10))
+		store.utxos = append(store.utxos, env.utxo(env.feeAddr, 1, 8_000, 5), env.utxo(env.feeAddr, 2, 7_500, 10))
 
 		ops, _ := env.ops(0, store, btcFeeRef(60, 12_000), nil)
 		batch := decodeRecord(t, mustGenerate(t, ops, env.simpleTxs(), 1))
@@ -646,7 +666,7 @@ func TestBitcoinGenerate_Receivers(t *testing.T) {
 
 		err := gen(btcTx(1, common.BridgingConfirmedTxType,
 			btcRecv("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq", 100_000)))
-		require.ErrorContains(t, err, "invalid address")
+		require.ErrorContains(t, err, "invalid bitcoin address")
 	})
 
 	t.Run("a refund that does not cover the minimum fee", func(t *testing.T) {
@@ -696,18 +716,20 @@ func TestBitcoinSign(t *testing.T) {
 
 	env := newBtcEnv(t)
 	store := env.newStore(btcActiveTip)
-	data := mustGenerate(t, func() *BitcoinChainOperations {
-		ops, _ := env.ops(0, store, btcFeeRef(60, 12_000), nil)
+	opsOf := func(i int) (*BitcoinChainOperations, *core.GeneratedBatchTxData) {
+		ops, _ := env.ops(i, store, btcFeeRef(60, 12_000), nil)
 
-		return ops
-	}(), env.simpleTxs(), 1)
+		return ops, mustGenerate(t, ops, env.simpleTxs(), 1)
+	}
+
+	_, data := opsOf(0)
 
 	batch := decodeRecord(t, data)
 
 	witnesses := make([]*btcwallet.BitcoinKeyWitness, 0, 2*len(env.wallets))
 
 	for i, w := range env.wallets {
-		ops, _ := env.ops(i, store, btcFeeRef(60, 12_000), nil)
+		ops, _ := opsOf(i)
 
 		sigs, err := ops.SignBatchTransaction(data)
 		require.NoError(t, err)
@@ -745,7 +767,7 @@ func TestBitcoinSign(t *testing.T) {
 	t.Run("refuses a record that is not the batch it was built for", func(t *testing.T) {
 		t.Parallel()
 
-		ops, _ := env.ops(0, store, btcFeeRef(60, 12_000), nil)
+		ops, _ := opsOf(0)
 
 		tampered := *data
 		tampered.TxRaw = append(append([]byte{}, data.TxRaw...), 0)
@@ -763,8 +785,11 @@ func TestBitcoinSign(t *testing.T) {
 	t.Run("a validator whose keys are not in the batch cannot sign", func(t *testing.T) {
 		t.Parallel()
 
+		// the stranger's own batch (its keys are in no script of the record) cannot be signed with the
+		// wallet of a validator that is not in the set: sign the record of env with a foreign wallet
 		stranger := newBtcEnv(t)
-		ops, _ := stranger.ops(0, store, btcFeeRef(60, 12_000), nil)
+		ops, _ := opsOf(0)
+		ops.wallet = stranger.wallets[0]
 
 		_, err := ops.SignBatchTransaction(data)
 		require.ErrorIs(t, err, btcwallet.ErrKeyNotInScript)

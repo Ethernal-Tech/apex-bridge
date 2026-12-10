@@ -1,12 +1,15 @@
 package batcher
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
-	"math/big"
+	"sync"
 
 	"github.com/Ethernal-Tech/apex-bridge/batcher/core"
 	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
@@ -38,6 +41,17 @@ var (
 	// batch or its cancel) is not in the confirmed view yet: the UTXO set would not contain its
 	// change. Transient.
 	errBitcoinPreviousBatchNotIndexed = errors.New("the previous batch is not in the confirmed view yet")
+	// errBitcoinPreviousBatchIDMismatch means the last batch Blade confirmed is not batch N-1.
+	errBitcoinPreviousBatchIDMismatch = errors.New("the last confirmed batch is not the predecessor")
+	// errBitcoinPreviousBatchConflict means more than one transaction spent the fee inputs of the
+	// previous batch: the confirmed view is inconsistent.
+	errBitcoinPreviousBatchConflict = errors.New("several transactions spent the previous batch's fee inputs")
+	// errBitcoinUnexpectedSettlement means the transaction that spent the fee input of the previous
+	// batch is neither its b, its cancel_b nor a transaction that carries the tag of that batch.
+	errBitcoinUnexpectedSettlement = errors.New("the previous batch's fee input was spent by an unknown transaction")
+	// errBitcoinRequiredFeeInputMissing means the fee change of the previous batch (the input batch N
+	// must spend) is not in the UTXO set as of H; the round is skipped.
+	errBitcoinRequiredFeeInputMissing = errors.New("the fee input the batch must spend is not available")
 	// errBitcoinNothingToConsolidate means there are too few bridging UTXOs to consolidate.
 	errBitcoinNothingToConsolidate = errors.New("not enough bridging UTXOs to consolidate")
 )
@@ -80,7 +94,22 @@ type BitcoinChainOperations struct {
 	gasLimiter       eth.GasLimitHolder
 	minFeeSats       int64
 	logger           hclog.Logger
+
+	// mu guards the fields below
+	mu sync.Mutex
+	// lastRecord is the record GenerateBatchTransaction built last: the only one that is signed
+	lastRecord []byte
+	// alerted holds the last batch id each kind of ALERT was logged for, so a stuck batch alerts once
+	alerted map[string]uint64
+	// unresolved counts the rounds in which the previous batch (by id) was not settled in the
+	// confirmed view; unresolvedAlertRounds is the number after which it escalates
+	unresolved            map[uint64]int
+	unresolvedAlertRounds int
 }
+
+// bitcoinUnresolvedAlertRounds is how many rounds the previous batch may stay unsettled before the
+// batcher escalates with a distinct alert and metric.
+const bitcoinUnresolvedAlertRounds = 10
 
 func NewBitcoinChainOperations(
 	jsonConfig json.RawMessage,
@@ -169,16 +198,27 @@ func newBitcoinChainOperations(
 			submitBatchMaxGasLimit, submitBatchStepsGasLimit),
 		minFeeSats: minFee.Int64(),
 		logger:     logger,
+
+		alerted:               map[string]uint64{},
+		unresolved:            map[uint64]int{},
+		unresolvedAlertRounds: bitcoinUnresolvedAlertRounds,
 	}, nil
 }
 
 // GenerateBatchTransaction implements core.ChainOperations. TxRaw is the batch record (b, the
 // amount and group of every input, both scripts and cancel_b) and TxHash the txid of b.
+//
+// Every version of batch N must conflict with every other version of it (ADR-6: versions differ by
+// H, fee rate or receivers' order of arrival; Blade accepts one, but a relayer holding another
+// could broadcast it too, and two confirmed versions would pay out twice). So batch N spends, as a
+// fee input, the fee change of whichever transaction settled batch N-1 (its b, its cancel_b or
+// another version of it, all pay the fee script); batch 1 spends the oldest confirmed fee UTXO.
+// When that output is not available as of H the round is skipped.
 func (bco *BitcoinChainOperations) GenerateBatchTransaction(
 	ctx context.Context, destinationChain string, confirmedTransactions []eth.ConfirmedTransaction, batchNonceID uint64,
 ) (*core.GeneratedBatchTxData, error) {
 	// the cheapest checks first: the rounding window needs nothing but the confirmed tip
-	refHeight, err := bco.getReferenceHeight(ctx, destinationChain, batchNonceID)
+	rounded, err := bco.getRoundedHeight()
 	if err != nil {
 		return nil, err
 	}
@@ -193,7 +233,20 @@ func (bco *BitcoinChainOperations) GenerateBatchTransaction(
 		return nil, err
 	}
 
-	receivers, feeReceivers, err := bco.getReceivers(confirmedTransactions, feeAddr)
+	prev, err := bco.resolvePreviousBatch(ctx, destinationChain, batchNonceID, scripts, feeAddr)
+	if err != nil {
+		return nil, err
+	}
+
+	// H is never below the block that settled the previous batch, or its change would be missing
+	height := max(rounded, prev.height)
+	if height > math.MaxUint32 {
+		return nil, fmt.Errorf("reference height %d is not a block height", height)
+	}
+
+	refHeight := uint32(height)
+
+	receivers, feeReceivers, err := bco.getReceivers(batchNonceID, confirmedTransactions, scripts)
 	if err != nil {
 		return nil, err
 	}
@@ -214,9 +267,16 @@ func (bco *BitcoinChainOperations) GenerateBatchTransaction(
 		return nil, err
 	}
 
+	required, others, err := bco.requiredFeeInput(prev, feeUtxos)
+	if err != nil {
+		return nil, bco.wrapBuildError(destinationChain, batchNonceID, err)
+	}
+
 	params := bco.newBatchParams(batchNonceID, refHeight, fee, scripts)
 	params.BridgingUtxos = bridgingUtxos
-	params.FeeUtxos = feeUtxos
+	// The library takes the largest fee UTXO first, so to be sure that the required input is spent the
+	// payout only offers it and the (strictly smaller) others that could join it.
+	params.FeeUtxos = append([]provider.Utxo{required}, smallerThan(others, required.Value)...)
 	params.Receivers = receivers
 	params.FeeReceivers = feeReceivers
 
@@ -232,7 +292,7 @@ func (bco *BitcoinChainOperations) GenerateBatchTransaction(
 		bco.logger.Warn("consolidation batch generation started", "batchID", batchNonceID, "err", err)
 
 		batchType = eth.BatchTypeConsolidation
-		batch, err = bco.buildConsolidation(params)
+		batch, err = bco.buildConsolidation(params, required, others)
 	}
 
 	if err != nil {
@@ -243,12 +303,23 @@ func (bco *BitcoinChainOperations) GenerateBatchTransaction(
 		return nil, err
 	}
 
+	if !spendsOutpoint(batch, required.OutPoint) {
+		return nil, fmt.Errorf("%w: the batch does not spend %s", errBitcoinRequiredFeeInputMissing, required.OutPoint)
+	}
+
 	record, err := btcwallet.EncodeBatch(batch)
 	if err != nil {
 		return nil, fmt.Errorf("encode batch record: %w", err)
 	}
 
 	txHash := batch.TxHash()
+
+	bco.mu.Lock()
+	bco.lastRecord = record
+	bco.mu.Unlock()
+
+	// the fee address is not short of coins: clear the gauge a failed round set
+	telemetry.UpdateBatcherFeePoolInsufficient(destinationChain, 0)
 
 	bco.logger.Info("Bitcoin batch built", "batchID", batchNonceID, "txid", txHash.String(),
 		"type", batchType, "height", refHeight, "feeHeight", fee.Height,
@@ -262,12 +333,52 @@ func (bco *BitcoinChainOperations) GenerateBatchTransaction(
 	}, nil
 }
 
+// BatchKey implements core.BatchKeyer: the identity the batcher compares to skip a re-sign is the
+// hash of the whole record, not only the txid of b. The txid does not cover cancel_b, so a changed
+// cancel (or prevout data) with the same b would otherwise never be submitted.
+func (bco *BitcoinChainOperations) BatchKey(data *core.GeneratedBatchTxData) string {
+	sum := sha256.Sum256(data.TxRaw)
+
+	return hex.EncodeToString(sum[:])
+}
+
+func spendsOutpoint(batch *btcwallet.Batch, op wire.OutPoint) bool {
+	for _, in := range batch.Tx.TxIn {
+		if in.PreviousOutPoint == op {
+			return true
+		}
+	}
+
+	return false
+}
+
+func smallerThan(utxos []provider.Utxo, value int64) []provider.Utxo {
+	out := make([]provider.Utxo, 0, len(utxos))
+
+	for _, u := range utxos {
+		if u.Value < value {
+			out = append(out, u)
+		}
+	}
+
+	return out
+}
+
 // SignBatchTransaction implements core.ChainOperations. Multisig is the BitcoinKeyWitness of the
 // payment key over the bridging inputs, Fee the one of the fee key over the fee inputs of b and
 // every input of cancel_b; MultsigStake stays empty (no staking on Bitcoin).
 func (bco *BitcoinChainOperations) SignBatchTransaction(
 	generatedBatchData *core.GeneratedBatchTxData,
 ) (*core.BatchSignatures, error) {
+	// the wallet signs what the record pays out: sign only the record this process built last
+	bco.mu.Lock()
+	built := bco.lastRecord
+	bco.mu.Unlock()
+
+	if built == nil || !bytes.Equal(built, generatedBatchData.TxRaw) {
+		return nil, errors.New("the batch record is not the one this batcher built")
+	}
+
 	batch, err := btcwallet.DecodeBatch(generatedBatchData.TxRaw)
 	if err != nil {
 		return nil, fmt.Errorf("decode batch record: %w", err)
@@ -346,12 +457,9 @@ func (bco *BitcoinChainOperations) getScripts(
 	return bitcointx.DeriveBridgeScripts(validators)
 }
 
-// getReferenceHeight returns H: the confirmed tip rounded down to a multiple of the rounding
-// threshold, never below the block that settled the previous batch (so the change of that batch
-// is part of the UTXO set). errNonActiveBatchPeriod is returned near the rounding boundary.
-func (bco *BitcoinChainOperations) getReferenceHeight(
-	ctx context.Context, chainID string, batchID uint64,
-) (uint32, error) {
+// getRoundedHeight returns the confirmed tip rounded down to a multiple of the rounding threshold.
+// errNonActiveBatchPeriod is returned near the rounding boundary.
+func (bco *BitcoinChainOperations) getRoundedHeight() (uint64, error) {
 	point, err := bco.db.GetLatestConfirmedPoint()
 	if err != nil {
 		return 0, err
@@ -367,73 +475,9 @@ func (bco *BitcoinChainOperations) getReferenceHeight(
 		return 0, err
 	}
 
-	floor, err := bco.getPreviousBatchHeight(ctx, chainID, batchID)
-	if err != nil {
-		return 0, err
-	}
+	bco.logger.Debug("calculated the rounded height", "confirmed", point.Height, "rounded", rounded)
 
-	height := max(rounded, floor)
-	if height > math.MaxUint32 {
-		return 0, fmt.Errorf("reference height %d is not a block height", height)
-	}
-
-	bco.logger.Debug("calculated the reference height", "confirmed", point.Height, "rounded", rounded,
-		"previousBatch", floor, "height", height)
-
-	return uint32(height), nil
-}
-
-// getPreviousBatchHeight returns the height of the confirmed block that holds the transaction that
-// settled the previous batch: its b, or its cancel when the batch was cancelled. 0 for the first
-// batch of the chain.
-func (bco *BitcoinChainOperations) getPreviousBatchHeight(
-	ctx context.Context, chainID string, batchID uint64,
-) (uint64, error) {
-	last, err := bco.bridge.GetConfirmedBatch(ctx, chainID)
-	if err != nil {
-		return 0, fmt.Errorf("get the last confirmed batch: %w", err)
-	}
-
-	if last == nil || last.ID == 0 {
-		if batchID > 1 {
-			return 0, fmt.Errorf("batch %d has no confirmed predecessor", batchID)
-		}
-
-		return 0, nil
-	}
-
-	if last.ID+1 != batchID {
-		return 0, fmt.Errorf("the last confirmed batch is %d, expected %d", last.ID, batchID-1)
-	}
-
-	previous, err := btcwallet.DecodeBatch(last.RawTransaction)
-	if err != nil {
-		return 0, fmt.Errorf("decode the previous batch record: %w", err)
-	}
-
-	txids := []chainhash.Hash{previous.TxHash()}
-	if previous.Cancel != nil {
-		txids = append(txids, previous.Cancel.TxHash())
-	}
-
-	for _, txid := range txids {
-		tx, err := bco.db.GetTx(txid)
-		if errors.Is(err, indexer.ErrNotFound) {
-			continue
-		}
-
-		if err != nil {
-			return 0, err
-		}
-
-		if tx.Height < 0 {
-			return 0, fmt.Errorf("transaction %s has height %d", txid, tx.Height)
-		}
-
-		return uint64(tx.Height), nil
-	}
-
-	return 0, fmt.Errorf("%w: batch %d (%s)", errBitcoinPreviousBatchNotIndexed, last.ID, txids[0])
+	return rounded, nil
 }
 
 // getFeeReference returns the fee reference of the head view. It is used for the fee only.
@@ -522,63 +566,80 @@ func (bco *BitcoinChainOperations) newBatchParams(
 // getReceivers turns the confirmed transactions into payouts (sats) and the amounts that move to
 // the fee address. Bitcoin pays BTC only, so a wrapped amount is refused.
 //
-//   - a receiver at the zero address (or the fee address) is a fee amount (the bridging fee of a
-//     request): it is not an output but joins the fee change;
-//   - a refund keeps MinFeeForBridging for the fee address and pays the rest to the user.
+//   - a receiver at the zero address, or at the canonical fee address string, is a fee amount (the
+//     bridging fee of a request): it is not an output but joins the fee change;
+//   - every other receiver must pass bitcointx.ValidateBitcoinReceiver (valid address of the
+//     network, standard script, whole sats, at or above dust, not the bridging or the fee script);
+//   - a refund keeps MinFeeForBridging for the fee address and pays the rest to the user. A refund
+//     has exactly one receiver (the oracle puts the currency in the first one), so a refund receiver
+//     at another index fails the round.
+//
+// A receiver that fails fails the whole round (Blade fixes the set of transactions, the batcher cannot
+// skip one) and logs an ALERT naming the batch and the receiver. AD-1272 (the oracle's request
+// validation) must call the same predicate and cap the receivers of a request, or one bad request
+// stops every Bitcoin payout.
 func (bco *BitcoinChainOperations) getReceivers(
-	txs []eth.ConfirmedTransaction, feeAddress string,
+	batchID uint64, txs []eth.ConfirmedTransaction, scripts *bitcointx.BridgeScripts,
 ) ([]txbuilder.Receiver, []int64, error) {
+	_, feeAddress, err := scripts.Addresses(bco.network)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	var (
 		receivers    []txbuilder.Receiver
 		feeReceivers []int64
 	)
+
+	fail := func(tx eth.ConfirmedTransaction, index int, err error) error {
+		bco.alertOnce("receiver", batchID, "ALERT: a confirmed transaction cannot be paid on Bitcoin, "+
+			"the oracle should not have admitted it", "batchID", batchID, "tx", tx.Nonce, "receiver", index, "err", err)
+
+		return fmt.Errorf("batch %d, tx %d, receiver %d: %w", batchID, tx.Nonce, index, err)
+	}
 
 	for _, tx := range txs {
 		isRefund := tx.TransactionType == uint8(common.RefundConfirmedTxType)
 
 		for i, recv := range tx.Receivers {
 			if recv.AmountWrapped != nil && recv.AmountWrapped.Sign() != 0 {
-				return nil, nil, fmt.Errorf("tx %d: bitcoin pays BTC only, got a wrapped amount for %s",
-					tx.Nonce, recv.DestinationAddress)
+				return nil, nil, fail(tx, i, errors.New("bitcoin pays BTC only, got a wrapped amount"))
 			}
 
-			amount, err := weiToSats(recv.Amount)
-			if err != nil {
-				return nil, nil, fmt.Errorf("tx %d receiver %d: %w", tx.Nonce, i, err)
+			if recv.Amount == nil {
+				return nil, nil, fail(tx, i, errors.New("no amount"))
 			}
 
-			if amount == 0 {
+			if recv.Amount.Sign() == 0 {
 				continue
 			}
 
 			if recv.DestinationAddress == common.EthZeroAddr || recv.DestinationAddress == feeAddress {
-				feeReceivers = append(feeReceivers, amount)
+				sats, err := common.WeiToSats(recv.Amount)
+				if err != nil {
+					return nil, nil, fail(tx, i, err)
+				}
+
+				feeReceivers = append(feeReceivers, sats.Int64())
 
 				continue
 			}
 
-			if isRefund {
-				// the currency is in the first receiver of a refund (as on the other chains)
-				if i != 0 {
-					return nil, nil, fmt.Errorf("tx %d: a refund has one receiver", tx.Nonce)
-				}
-
-				if amount <= bco.minFeeSats {
-					return nil, nil, fmt.Errorf("tx %d: refund of %d sat does not cover the minimum fee of %d sat",
-						tx.Nonce, amount, bco.minFeeSats)
-				}
-
-				feeReceivers = append(feeReceivers, bco.minFeeSats)
-				amount -= bco.minFeeSats
+			if isRefund && i != 0 {
+				return nil, nil, fail(tx, i, errors.New("a refund has one receiver"))
 			}
 
-			pkScript, err := btcwallet.PkScriptFromAddress(recv.DestinationAddress, bco.network)
+			valid, err := bitcointx.ValidateBitcoinReceiver(recv.DestinationAddress, recv.Amount, isRefund,
+				bco.network, bco.config.MinFeeForBridging, scripts.Bridge.PkScript(), scripts.Fee.PkScript())
 			if err != nil {
-				return nil, nil, fmt.Errorf("tx %d receiver %d: invalid address %q: %w",
-					tx.Nonce, i, recv.DestinationAddress, err)
+				return nil, nil, fail(tx, i, err)
 			}
 
-			receivers = append(receivers, txbuilder.Receiver{PkScript: pkScript, Amount: amount})
+			if valid.FeeSats > 0 {
+				feeReceivers = append(feeReceivers, valid.FeeSats)
+			}
+
+			receivers = append(receivers, txbuilder.Receiver{PkScript: valid.PkScript, Amount: valid.PayoutSats})
 		}
 	}
 
@@ -589,17 +650,19 @@ func (bco *BitcoinChainOperations) getReceivers(
 	return receivers, feeReceivers, nil
 }
 
-func weiToSats(wei *big.Int) (int64, error) {
-	if wei == nil {
-		return 0, nil
+// alertOnce logs an ALERT for the kind once per batch id, so a batch that stays stuck does not flood
+// the log every round.
+func (bco *BitcoinChainOperations) alertOnce(kind string, batchID uint64, msg string, kv ...any) {
+	bco.mu.Lock()
+	last, seen := bco.alerted[kind]
+	bco.alerted[kind] = batchID
+	bco.mu.Unlock()
+
+	if seen && last == batchID {
+		return
 	}
 
-	sats, err := common.WeiToSats(wei)
-	if err != nil {
-		return 0, err
-	}
-
-	return sats.Int64(), nil
+	bco.logger.Error(msg, kv...)
 }
 
 // wrapBuildError tells the operator what to do about the errors of the builders.
@@ -607,18 +670,24 @@ func (bco *BitcoinChainOperations) wrapBuildError(chainID string, batchID uint64
 	switch {
 	case errors.Is(err, txbuilder.ErrFeePoolInsufficient):
 		telemetry.UpdateBatcherFeePoolInsufficient(chainID, batchID)
-		bco.logger.Error("ALERT: the Bitcoin fee address cannot pay the batch, top it up",
+		bco.alertOnce("feePool", batchID, "ALERT: the Bitcoin fee address cannot pay the batch, top it up",
 			"batchID", batchID, "err", err)
 
 		return fmt.Errorf("%w: %w", errBitcoinFeePoolInsufficient, err)
 	case errors.Is(err, txbuilder.ErrBridgingChangeDust):
-		// retrying the same request set gives the same error: it needs new bridging UTXOs
-		bco.logger.Error("ALERT: the bridging address cannot pay the batch without a dust remainder",
+		// The bridging address would be left with a remainder below dust, which can be neither an
+		// output nor a fee, and the library has already tried to add another bridging coin. The same
+		// request set fails the same way every round, so this is a stuck state, not a transient
+		// error. The way out: a new deposit to the bridging address (or a manual top-up of it) gives
+		// the selection a coin that makes the change dust-free; the next round then builds.
+		bco.alertOnce("dust", batchID, "ALERT: the bridging address cannot pay the batch without a dust "+
+			"remainder: it needs a deposit or a manual top-up of the bridging address",
 			"batchID", batchID, "err", err)
 
 		return fmt.Errorf("batch %d cannot be built until the bridging address gets new UTXOs: %w", batchID, err)
 	case errors.Is(err, txbuilder.ErrTooManyOutputs):
-		bco.logger.Error("ALERT: the receivers do not fit one Bitcoin batch, lower MaxNumberOfTransactions",
+		bco.alertOnce("outputs", batchID, "ALERT: the receivers do not fit one Bitcoin batch, lower "+
+			"MaxNumberOfTransactions and have the oracle cap the receivers of a request",
 			"batchID", batchID, "err", err)
 
 		return err

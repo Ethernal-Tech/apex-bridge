@@ -1,0 +1,510 @@
+package batcher
+
+import (
+	"bytes"
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/Ethernal-Tech/apex-bridge/batcher/core"
+	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
+	"github.com/Ethernal-Tech/apex-bridge/common"
+	"github.com/Ethernal-Tech/apex-bridge/eth"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/txbuilder"
+	btcwallet "github.com/Ethernal-Tech/bitcoin-infrastructure/wallet"
+	"github.com/btcsuite/btcd/address/v2/bech32"
+	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/hashicorp/go-hclog"
+	"github.com/stretchr/testify/require"
+)
+
+// logCapture collects what the batcher logs, to count its alerts.
+type logCapture struct{ bytes.Buffer }
+
+func (l *logCapture) count(s string) int { return strings.Count(l.String(), s) }
+
+func captureLogs(ops *BitcoinChainOperations) *logCapture {
+	buf := &logCapture{}
+	ops.logger = hclog.New(&hclog.LoggerOptions{Output: buf, Level: hclog.Error, DisableTime: true})
+
+	return buf
+}
+
+// feeOutpoint returns the output of tx that pays the fee script.
+func (e *btcEnv) feeOutpoint(tx *wire.MsgTx) wire.OutPoint {
+	e.t.Helper()
+
+	for i, out := range tx.TxOut {
+		if bytes.Equal(out.PkScript, e.scripts.Fee.PkScript()) {
+			return wire.OutPoint{Hash: tx.TxHash(), Index: uint32(i)}
+		}
+	}
+
+	require.FailNow(e.t, "no fee output")
+
+	return wire.OutPoint{}
+}
+
+func btcGenerate(ops *BitcoinChainOperations, txs []eth.ConfirmedTransaction, id uint64) (*btcwallet.Batch, error) {
+	data, err := ops.GenerateBatchTransaction(context.Background(), btcTestChainID, txs, id)
+	if err != nil {
+		return nil, err
+	}
+
+	return btcwallet.DecodeBatch(data.TxRaw)
+}
+
+// laterView is the same chain a few blocks later (tip 68, window of H = 66): a fee top-up larger
+// than the fee change, a new deposit, and a higher fee rate.
+func laterView(env *btcEnv, base *fakeBtcStore) *fakeBtcStore {
+	later := base.clone()
+	later.tip = 68
+	later.utxos = append(later.utxos,
+		env.utxo(env.feeAddr, 700, 900_000, 63), env.utxo(env.bridgeAddr, 701, 300_000, 64))
+
+	return later
+}
+
+// AD-1273 (security review, double payout): every version of batch N must conflict with every other
+// version of it, so that two confirmed versions can never both pay out. Versions built at different
+// H, with a fee top-up and new deposits in between, all spend the fee change of the transaction that
+// settled batch N-1 (ADR-6).
+func TestBitcoinGenerate_EveryVersionSpendsTheRequiredFeeInput(t *testing.T) {
+	t.Parallel()
+
+	for name, consolidate := range map[string]bool{"payout": false, "consolidation": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			env := newBtcEnv(t, func(c *bitcointx.BitcoinChainConfig) {
+				if consolidate {
+					c.MaxInputsPerBatch = 2
+				}
+			})
+			base, prev, first := settledPrevious(t, env, 55, false)
+			required := env.feeOutpoint(first.Tx)
+
+			txs := []eth.ConfirmedTransaction{
+				btcTx(3, common.BridgingConfirmedTxType, btcRecv(env.receiverAddr(3), 500_000)),
+			}
+			moreTxs := append(append([]eth.ConfirmedTransaction{}, txs...),
+				btcTx(4, common.BridgingConfirmedTxType, btcRecv(env.receiverAddr(4), 30_000)))
+
+			opsA, _ := env.ops(0, base.clone(), btcFeeRef(60, 12_000), prev)
+			opsB, _ := env.ops(1, laterView(env, base), btcFeeRef(66, 30_000), prev)
+
+			a, err := btcGenerate(opsA, txs, 2)
+			require.NoError(t, err)
+
+			b, err := btcGenerate(opsB, moreTxs, 2)
+			require.NoError(t, err)
+
+			require.NotEqual(t, a.TxHash(), b.TxHash(), "two different versions of batch 2")
+			require.Equal(t, uint32(60), a.Tx.LockTime)
+			require.Equal(t, uint32(66), b.Tx.LockTime)
+
+			require.True(t, spendsOutpoint(a, required), "version A spends the fee change of batch 1")
+			require.True(t, spendsOutpoint(b, required), "version B spends it too, so A and B conflict")
+			require.False(t, spendsOutpoint(b, wire.OutPoint{
+				Hash: env.utxo(env.feeAddr, 700, 0, 0).txid, Index: env.utxo(env.feeAddr, 700, 0, 0).vout,
+			}), "the larger top-up is not what B spends instead")
+
+			if consolidate {
+				require.Equal(t, 2, countGroup(a, btcwallet.GroupBridging), "a consolidation")
+				require.Equal(t, 2, countGroup(b, btcwallet.GroupBridging))
+			}
+
+			// batch 1 has no predecessor: it spends the oldest fee UTXO, which a top-up does not change
+			s1 := env.newStore(btcActiveTip)
+			s1b := laterView(env, s1)
+			first1, err := btcGenerate(mustOps(env, 0, s1, nil), env.simpleTxs(), 1)
+			require.NoError(t, err)
+
+			first2, err := btcGenerate(mustOps(env, 1, s1b, nil), env.simpleTxs(), 1)
+			require.NoError(t, err)
+
+			oldest := env.utxo(env.feeAddr, 100, 0, 0)
+			op := wire.OutPoint{Hash: oldest.txid, Index: oldest.vout}
+			require.True(t, spendsOutpoint(first1, op))
+			require.True(t, spendsOutpoint(first2, op), "batch 1 conflicts with itself across H too")
+		})
+	}
+}
+
+func mustOps(env *btcEnv, i int, store *fakeBtcStore, prev *eth.ConfirmedBatch) *BitcoinChainOperations {
+	ops, _ := env.ops(i, store, btcFeeRef(btcFeeHeightOf(store), 12_000), prev)
+
+	return ops
+}
+
+// btcFeeHeightOf is the head fee block the tests give a store: its rounded tip.
+func btcFeeHeightOf(store *fakeBtcStore) int64 { return store.tip / 6 * 6 }
+
+// AD-1273: the previous batch may have been settled by another version of it than the record Blade
+// confirmed; the settling transaction is found through the fee input, its height is the floor of H and
+// its fee change is the input of the next batch.
+func TestBitcoinGenerate_PreviousBatchSettledByAnotherVersion(t *testing.T) {
+	t.Parallel()
+
+	env := newBtcEnv(t)
+
+	// two versions of batch 1: Blade confirmed v1, the chain mined v2
+	v1, err := btcGenerate(mustOps(env, 0, env.newStore(62), nil), env.simpleTxs(), 1)
+	require.NoError(t, err)
+
+	v2, err := btcGenerate(mustOps(env, 1, env.newStore(68), nil), env.simpleTxs(), 1)
+	require.NoError(t, err)
+	require.NotEqual(t, v1.TxHash(), v2.TxHash())
+
+	record, err := btcwallet.EncodeBatch(v1)
+	require.NoError(t, err)
+
+	store := env.newStore(74) // rounds to 72
+	env.settle(store, v2.Tx, 73)
+
+	ops, _ := env.ops(0, store, btcFeeRef(72, 12_000), &eth.ConfirmedBatch{ID: 1, RawTransaction: record})
+	next, err := btcGenerate(ops, env.simpleTxs()[1:], 2)
+	require.NoError(t, err)
+
+	require.Equal(t, uint32(73), next.Tx.LockTime, "H is not below the block of the version that confirmed")
+	require.True(t, spendsOutpoint(next, env.feeOutpoint(v2.Tx)), "the fee change of the version that confirmed")
+}
+
+// AD-1273: the transaction that spent the previous batch's fee input must be its b, its cancel or carry
+// its tag; anything else is a critical alert and builds nothing.
+func TestBitcoinGenerate_UnexpectedSettlementIsCritical(t *testing.T) {
+	t.Parallel()
+
+	foreign := func(env *btcEnv, store *fakeBtcStore, first *btcwallet.Batch, tag []byte) {
+		tx := wire.NewMsgTx(2)
+		tx.AddTxIn(wire.NewTxIn(&first.Tx.TxIn[len(first.Tx.TxIn)-1].PreviousOutPoint, nil, nil))
+		tx.AddTxOut(wire.NewTxOut(50_000, env.scripts.Fee.PkScript()))
+
+		if tag != nil {
+			tx.AddTxOut(wire.NewTxOut(0, tag))
+		}
+
+		env.settle(store, tx, 61)
+	}
+
+	for name, tc := range map[string]struct {
+		tag []byte
+		ok  bool
+	}{
+		"no tag":          {nil, false},
+		"another id":      {txbuilder.BatchTagScript(7), false},
+		"a cancel of 7":   {txbuilder.CancelTagScript(7), false},
+		"tag of batch 1":  {txbuilder.BatchTagScript(1), true},
+		"cancel tag of 1": {txbuilder.CancelTagScript(1), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			env := newBtcEnv(t)
+			store := env.newStore(btcActiveTip)
+
+			ops0, _ := env.ops(0, store.clone(), btcFeeRef(60, 12_000), nil)
+			first, err := btcGenerate(ops0, env.simpleTxs(), 1)
+			require.NoError(t, err)
+
+			record, err := btcwallet.EncodeBatch(first)
+			require.NoError(t, err)
+
+			foreign(env, store, first, tc.tag)
+
+			ops, _ := env.ops(0, store, btcFeeRef(60, 12_000), &eth.ConfirmedBatch{ID: 1, RawTransaction: record})
+			logs := captureLogs(ops)
+
+			_, err = btcGenerate(ops, env.simpleTxs()[1:], 2)
+			if tc.ok {
+				require.NoError(t, err)
+				require.Zero(t, logs.count("CRITICAL"))
+
+				return
+			}
+
+			require.ErrorIs(t, err, errBitcoinUnexpectedSettlement)
+			require.Equal(t, 1, logs.count("CRITICAL ALERT"))
+		})
+	}
+}
+
+// AD-1273: two different transactions spending the fee inputs of one batch is an inconsistent view.
+func TestBitcoinGenerate_ConflictingSettlementsAreCritical(t *testing.T) {
+	t.Parallel()
+
+	env := newBtcEnv(t, func(c *bitcointx.BitcoinChainConfig) { c.MaxFeeUtxoCount = 2 })
+	store := env.newStore(btcActiveTip)
+	store.utxos = store.utxos[:5]
+	store.utxos = append(store.utxos, env.utxo(env.feeAddr, 1, 8_000, 5), env.utxo(env.feeAddr, 2, 7_500, 10))
+
+	for _, u := range store.utxos[5:] {
+		store.addTx(u.txid, u.height, nil, nil, nil)
+	}
+
+	ops0, _ := env.ops(0, store.clone(), btcFeeRef(60, 12_000), nil)
+	first, err := btcGenerate(ops0, env.simpleTxs(), 1)
+	require.NoError(t, err)
+	require.Equal(t, 2, countGroup(first, btcwallet.GroupFee))
+
+	record, err := btcwallet.EncodeBatch(first)
+	require.NoError(t, err)
+
+	for i, in := range first.Tx.TxIn[len(first.Tx.TxIn)-2:] {
+		tx := wire.NewMsgTx(2)
+		tx.AddTxIn(wire.NewTxIn(&in.PreviousOutPoint, nil, nil))
+		tx.AddTxOut(wire.NewTxOut(int64(5_000+i), env.scripts.Fee.PkScript()))
+		tx.AddTxOut(wire.NewTxOut(0, txbuilder.BatchTagScript(1)))
+		env.settle(store, tx, 61)
+	}
+
+	ops, _ := env.ops(0, store, btcFeeRef(60, 12_000), &eth.ConfirmedBatch{ID: 1, RawTransaction: record})
+	logs := captureLogs(ops)
+
+	_, err = btcGenerate(ops, env.simpleTxs()[1:], 2)
+	require.ErrorIs(t, err, errBitcoinPreviousBatchConflict)
+	require.Equal(t, 1, logs.count("CRITICAL ALERT"))
+}
+
+// AD-1273: a previous batch that stays unsettled escalates after some rounds, and recovers.
+func TestBitcoinGenerate_UnresolvedPreviousBatchEscalates(t *testing.T) {
+	t.Parallel()
+
+	env := newBtcEnv(t)
+	store, prev, _ := settledPrevious(t, env, 61, false)
+
+	// undo the settlement for now
+	spent := make([]int64, len(store.utxos))
+	for i := range store.utxos {
+		spent[i], store.utxos[i].spent = store.utxos[i].spent, 0
+	}
+
+	ops, _ := env.ops(0, store, btcFeeRef(60, 12_000), prev)
+	ops.unresolvedAlertRounds = 2
+	logs := captureLogs(ops)
+
+	for round := 1; round <= 4; round++ {
+		_, err := btcGenerate(ops, env.simpleTxs()[1:], 2)
+		require.ErrorIs(t, err, errBitcoinPreviousBatchNotIndexed)
+
+		want := max(0, round-2) // the third round is the first above the limit
+		require.Equal(t, want, logs.count("still not settled"), "round %d", round)
+	}
+
+	// it settles: the counter is cleared and the batch builds
+	for i := range store.utxos {
+		store.utxos[i].spent = spent[i]
+	}
+
+	_, err := btcGenerate(ops, env.simpleTxs()[1:], 2)
+	require.NoError(t, err)
+	require.Empty(t, ops.unresolved)
+}
+
+// AD-1273: the stuck state of a dust bridging change, through GenerateBatchTransaction. It alerts once
+// per batch id and recovers when the bridging address gets a coin that makes the change dust-free.
+func TestBitcoinGenerate_DustChangeStuckStateAlertsOnceAndRecovers(t *testing.T) {
+	t.Parallel()
+
+	env := newBtcEnv(t)
+	store := env.newStore(btcActiveTip)
+	store.utxos = []btcTestUtxo{env.utxo(env.bridgeAddr, 1, 100_000, 10), env.utxo(env.feeAddr, 2, 100_000, 10)}
+
+	ops, _ := env.ops(0, store, btcFeeRef(60, 12_000), nil)
+	logs := captureLogs(ops)
+
+	// 99,900 of 100,000: a remainder of 100 sat, below dust, and no other coin to add
+	txs := []eth.ConfirmedTransaction{btcTx(1, common.BridgingConfirmedTxType, btcRecv(env.receiverAddr(1), 99_900))}
+
+	for range 3 {
+		_, err := btcGenerate(ops, txs, 1)
+		require.ErrorIs(t, err, txbuilder.ErrBridgingChangeDust)
+	}
+
+	require.Equal(t, 1, logs.count("ALERT"), "once per batch id, not every round")
+
+	// another batch id alerts again
+	_, err := btcGenerate(ops, txs, 2)
+	require.Error(t, err)
+
+	// the way out: a deposit; the selection adds the new coin and the change is dust-free
+	store.utxos = append(store.utxos, env.utxo(env.bridgeAddr, 3, 50_000, 10))
+
+	batch, err := btcGenerate(ops, txs, 1)
+	require.NoError(t, err)
+	require.Equal(t, 2, countGroup(batch, btcwallet.GroupBridging), "the library added the second coin itself")
+}
+
+// AD-1273: receivers the oracle should not have admitted fail the round, with an alert that names the
+// batch and the receiver.
+func TestBitcoinGenerate_ReceiverValidationFailsTheRound(t *testing.T) {
+	t.Parallel()
+
+	env := newBtcEnv(t)
+
+	gen := func(txs ...eth.ConfirmedTransaction) (*logCapture, error) {
+		ops, _ := env.ops(0, env.newStore(btcActiveTip), btcFeeRef(60, 12_000), nil)
+		logs := captureLogs(ops)
+
+		_, err := ops.GenerateBatchTransaction(context.Background(), btcTestChainID, txs, 1)
+
+		return logs, err
+	}
+
+	ok := btcRecv(env.receiverAddr(1), 100_000)
+
+	for name, tc := range map[string]struct {
+		txs  []eth.ConfirmedTransaction
+		want string
+	}{
+		"uppercase fee address": {
+			[]eth.ConfirmedTransaction{btcTx(1, common.BridgingConfirmedTxType, ok,
+				btcRecv(strings.ToUpper(env.feeAddr), 50_000))}, "bridging or the fee address"},
+		"the bridging address": {
+			[]eth.ConfirmedTransaction{btcTx(1, common.BridgingConfirmedTxType, ok,
+				btcRecv(env.bridgeAddr, 50_000))}, "bridging or the fee address"},
+		"uppercase bridging address": {
+			[]eth.ConfirmedTransaction{btcTx(1, common.BridgingConfirmedTxType, ok,
+				btcRecv(strings.ToUpper(env.bridgeAddr), 50_000))}, "bridging or the fee address"},
+		"refund that leaves less than dust": {
+			[]eth.ConfirmedTransaction{btcTx(1, common.RefundConfirmedTxType, btcRecv(env.receiverAddr(2), 1_200))},
+			"dust"},
+		"refund receiver at index 1": {
+			[]eth.ConfirmedTransaction{btcTx(1, common.RefundConfirmedTxType, ok, btcRecv(env.receiverAddr(2), 90_000))},
+			"a refund has one receiver"},
+		"v1 address with a 20 byte program": {
+			[]eth.ConfirmedTransaction{btcTx(1, common.BridgingConfirmedTxType, ok,
+				btcRecv(segwitV1Prog20(t), 50_000))}, "invalid bitcoin address"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			logs, err := gen(tc.txs...)
+			require.ErrorContains(t, err, tc.want)
+			require.Equal(t, 1, logs.count("ALERT"))
+			require.Contains(t, logs.String(), "batchID=1")
+			require.Contains(t, logs.String(), "receiver=")
+		})
+	}
+
+	t.Run("a fee amount to the fee address string is not a payout", func(t *testing.T) {
+		t.Parallel()
+
+		ops, _ := env.ops(0, env.newStore(btcActiveTip), btcFeeRef(60, 12_000), nil)
+		batch, err := btcGenerate(ops, []eth.ConfirmedTransaction{
+			btcTx(1, common.BridgingConfirmedTxType, ok, btcRecv(env.feeAddr, 2_000))}, 1)
+		require.NoError(t, err)
+
+		for _, out := range batch.Tx.TxOut {
+			require.NotEqual(t, int64(2_000), out.Value, "the fee amount joins the fee change")
+		}
+	})
+
+	t.Run("too many receivers for one batch", func(t *testing.T) {
+		t.Parallel()
+
+		receivers := make([]eth.BridgeReceiver, 0, 255)
+		for seed := 1; seed <= 255; seed++ {
+			receivers = append(receivers, btcRecv(env.receiverAddr(byte(seed)), 1_000))
+		}
+
+		ops, _ := env.ops(0, env.newStore(btcActiveTip), btcFeeRef(60, 12_000), nil)
+		logs := captureLogs(ops)
+
+		for range 2 {
+			_, err := ops.GenerateBatchTransaction(context.Background(), btcTestChainID,
+				[]eth.ConfirmedTransaction{btcTx(1, common.BridgingConfirmedTxType, receivers...)}, 1)
+			require.ErrorIs(t, err, txbuilder.ErrTooManyOutputs)
+		}
+
+		require.Equal(t, 1, logs.count("ALERT"), "once per batch id")
+	})
+}
+
+func segwitV1Prog20(t *testing.T) string {
+	t.Helper()
+
+	data, err := bech32.ConvertBits(bytes.Repeat([]byte{0x11}, 20), 8, 5, true)
+	require.NoError(t, err)
+
+	addr, err := bech32.EncodeM("bcrt", append([]byte{1}, data...))
+	require.NoError(t, err)
+
+	return addr
+}
+
+// AD-1273: only the record the batcher built last is signed (the wallet signs whatever a record pays
+// out), and the error of a record it did not build names that.
+func TestBitcoinSign_OnlyTheLastBuiltRecord(t *testing.T) {
+	t.Parallel()
+
+	env := newBtcEnv(t)
+	store := env.newStore(btcActiveTip)
+
+	ops, _ := env.ops(0, store, btcFeeRef(60, 12_000), nil)
+	other, _ := env.ops(1, store, btcFeeRef(60, 12_000), nil)
+
+	r1 := mustGenerate(t, ops, env.simpleTxs(), 1)
+
+	// never built here: even a perfectly valid record of the same chain is refused
+	_, err := other.SignBatchTransaction(r1)
+	require.ErrorContains(t, err, "not the one this batcher built")
+
+	// a record built earlier is not signed once a newer one was built
+	r2 := mustGenerate(t, ops, env.simpleTxs()[:1], 1)
+	require.NotEqual(t, r1.TxRaw, r2.TxRaw)
+
+	_, err = ops.SignBatchTransaction(r1)
+	require.ErrorContains(t, err, "not the one this batcher built")
+
+	_, err = ops.SignBatchTransaction(r2)
+	require.NoError(t, err)
+
+	// a record with a different cancel under the same b is another record
+	tampered := *r2
+	tampered.TxRaw = bytes.Clone(r2.TxRaw)
+	tampered.TxRaw[len(tampered.TxRaw)-1] ^= 1
+
+	_, err = ops.SignBatchTransaction(&tampered)
+	require.Error(t, err)
+}
+
+// AD-1273: the Bitcoin batch key covers the whole record.
+func TestBitcoinBatchKeyCoversTheWholeRecord(t *testing.T) {
+	t.Parallel()
+
+	env := newBtcEnv(t)
+	ops, _ := env.ops(0, env.newStore(btcActiveTip), btcFeeRef(60, 12_000), nil)
+
+	a := &core.GeneratedBatchTxData{TxRaw: []byte{1, 2, 3}, TxHash: "same"}
+	b := &core.GeneratedBatchTxData{TxRaw: []byte{1, 2, 4}, TxHash: "same"}
+
+	require.NotEqual(t, ops.BatchKey(a), ops.BatchKey(b))
+	require.Equal(t, ops.BatchKey(a), ops.BatchKey(&core.GeneratedBatchTxData{TxRaw: []byte{1, 2, 3}, TxHash: "other"}))
+}
+
+// AD-1273: batchFee is the formula of txbuilder.BuildBatch; the consolidation builder copies it.
+func TestBatchFeeEqualsTheLibraryFormula(t *testing.T) {
+	t.Parallel()
+
+	env := newBtcEnv(t)
+
+	for _, rate := range []int64{1_000, 1_001, 12_345, 50_001} {
+		ops, _ := env.ops(0, env.newStore(btcActiveTip), btcFeeRef(60, rate), nil)
+		batch, err := btcGenerate(ops, env.simpleTxs(), 1)
+		require.NoError(t, err)
+
+		vsize, _, err := batch.SignedVSize()
+		require.NoError(t, err)
+
+		libFee, _, err := txbuilder.Fees(batch)
+		require.NoError(t, err)
+
+		p := ops.newBatchParams(1, 60, btcFeeRef(60, rate), env.scripts)
+		require.Equal(t, libFee, batchFee(vsize, p), "rate %d", rate)
+	}
+
+	// and the minimum relay fee floor
+	p := txbuilder.BatchParams{BaseFeeRate: 1, BatchFeeMultiplierPct: 120, MinRelayFee: 1_000}
+	require.EqualValues(t, 500, batchFee(500, p))
+}

@@ -28,7 +28,9 @@ const (
 // stays exact) and the network fee comes only from the fee inputs, as in every batch. cancel_b is
 // built and signed with it. The transaction is built from the same parameters as a payout, so it
 // is as deterministic.
-func (bco *BitcoinChainOperations) buildConsolidation(p txbuilder.BatchParams) (*btcwallet.Batch, error) {
+func (bco *BitcoinChainOperations) buildConsolidation(
+	p txbuilder.BatchParams, required provider.Utxo, otherFees []provider.Utxo,
+) (*btcwallet.Batch, error) {
 	if len(p.BridgingUtxos) < 2 {
 		return nil, fmt.Errorf("%w: %d", errBitcoinNothingToConsolidate, len(p.BridgingUtxos))
 	}
@@ -43,19 +45,10 @@ func (bco *BitcoinChainOperations) buildConsolidation(p txbuilder.BatchParams) (
 		return compareOutPoints(a.OutPoint, b.OutPoint)
 	})
 
-	fees := slices.Clone(p.FeeUtxos)
-	slices.SortFunc(fees, func(a, b provider.Utxo) int {
-		if c := cmp.Compare(b.Value, a.Value); c != 0 {
-			return c
-		}
-
-		return compareOutPoints(a.OutPoint, b.OutPoint)
-	})
+	// the fee input every version of the batch must spend comes first (see GenerateBatchTransaction)
+	fees := append([]provider.Utxo{required}, otherFees...)
 
 	maxFee := min(max(p.MaxFeeUtxoCount, 1), len(fees))
-	if maxFee == 0 {
-		return nil, fmt.Errorf("%w: the fee address has no UTXO", txbuilder.ErrFeePoolInsufficient)
-	}
 
 	var poolErr error
 
@@ -160,10 +153,7 @@ func assembleConsolidation(
 		return nil, fmt.Errorf("measure consolidation: %w", err)
 	}
 
-	fee := max(
-		ceilDiv(int64(vsize)*p.BaseFeeRate*p.BatchFeeMultiplierPct, satsPerKvBPerSat*percent),
-		ceilDiv(int64(vsize)*p.MinRelayFee, satsPerKvBPerSat),
-	)
+	fee := batchFee(vsize, p)
 
 	if feeIn-txbuilder.AnchorValue-fee < feeDust {
 		return nil, fmt.Errorf("%w: a fee of %d sat leaves %d sat of the fee inputs",
@@ -192,6 +182,15 @@ func assembleConsolidation(
 	}
 
 	return batch, nil
+}
+
+// batchFee is the fee of a batch of the given signed vsize: ceil(vsize x base rate x multiplier), at
+// least the minimum relay fee. It is the formula of txbuilder.BuildBatch, kept equal by a test.
+func batchFee(vsize int, p txbuilder.BatchParams) int64 {
+	return max(
+		ceilDiv(int64(vsize)*p.BaseFeeRate*p.BatchFeeMultiplierPct, satsPerKvBPerSat*percent),
+		ceilDiv(int64(vsize)*p.MinRelayFee, satsPerKvBPerSat),
+	)
 }
 
 // ceilDiv is ceil(a / b) for a >= 0, b > 0.
