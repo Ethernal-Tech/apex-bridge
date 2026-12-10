@@ -7,10 +7,12 @@ import (
 	"path/filepath"
 	"strings"
 
+	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
 	cardanotx "github.com/Ethernal-Tech/apex-bridge/cardano"
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/eth"
 	solanatx "github.com/Ethernal-Tech/apex-bridge/solana"
+	btccommon "github.com/Ethernal-Tech/bitcoin-infrastructure/common"
 	"github.com/Ethernal-Tech/cardano-infrastructure/secrets"
 	cardanowallet "github.com/Ethernal-Tech/cardano-infrastructure/wallet"
 	"github.com/gagliardetto/solana-go"
@@ -29,12 +31,22 @@ const (
 	validatorDataDirFlagDesc = "(mandatory validator-config not specified) path to bridge chain data directory when using local secrets manager" //nolint:lll
 	validatorConfigFlagDesc  = "(mandatory validator-data not specified) path to bridge chain secrets manager config file"                       //nolint:lll
 	chainIDFlagDesc          = "chain ID (prime, vector, etc)"
-	walletTypeFlagDesc       = "wallet type (cardano, evm, solana_admin, new_solana_admin, solana_program, etc.)"
+	walletTypeFlagDesc       = "wallet type (cardano, evm, solana_admin, new_solana_admin, solana_program, batcher-bitcoin, relayer-bitcoin, etc.)" //nolint:lll
 	networkIDFlagDesc        = "network id"
 	forceRegenerateFlagDesc  = "force regenerating keys even if they exist in specified directory"
 	showPrivateKeyFlagDesc   = "show private key in output"
 
 	keyFileFlag = "key-file"
+
+	bitcoinNetworkFlag     = "btc-network"
+	chainIDsConfigFlag     = "chain-ids-config"
+	bitcoinNetworkFlagDesc = "bitcoin network (mainnet, testnet4, signet, regtest); relayer-bitcoin only, " +
+		"alternative to --" + chainIDsConfigFlag
+	chainIDsConfigFlagDesc = "path to the chain IDs config file; relayer-bitcoin takes the network of --" +
+		chainIDFlag + " from its bitcoinNetwork, alternative to --" + bitcoinNetworkFlag
+
+	batcherBitcoinKeyType = "batcher-bitcoin"
+	relayerBitcoinKeyType = "relayer-bitcoin"
 
 	importKeyFlagDesc = "existing solana private key to store instead of generating a new one (base58, base64 or keypair JSON); solana types only. Prefer --key-file: a key on the command line ends up in shell history" //nolint:lll
 	keyFileFlagDesc   = "path to an existing solana keypair file (solana-keygen JSON) to store instead of generating a new one; solana types only"                                                                        //nolint:lll
@@ -58,8 +70,11 @@ type walletCreateParams struct {
 	showPrivateKey   bool
 	key              string
 	keyFile          string
+	bitcoinNetwork   string
+	chainIDsConfig   string
 
-	importKey solana.PrivateKey
+	btcNetwork btccommon.Network
+	importKey  solana.PrivateKey
 }
 
 func (ip *walletCreateParams) validateFlags() error {
@@ -71,7 +86,77 @@ func (ip *walletCreateParams) validateFlags() error {
 		return fmt.Errorf("--%s flag not specified", chainIDFlag)
 	}
 
+	if err := ip.resolveBitcoin(); err != nil {
+		return err
+	}
+
 	return ip.resolveImportKey()
+}
+
+func isBitcoinKeyType(walletType string) bool {
+	switch strings.ToLower(walletType) {
+	case batcherBitcoinKeyType, relayerBitcoinKeyType:
+		return true
+	default:
+		return false
+	}
+}
+
+// resolveBitcoin checks the bitcoin specific flags. The relayer address depends on the network,
+// which comes from --btc-network or from the chain ids config, never from a default: an address
+// of the wrong network would be funded by mistake. Private keys of the bitcoin wallets cannot be
+// exported (the library keeps them inside the key type), so --show-pk is refused instead of
+// being ignored.
+func (ip *walletCreateParams) resolveBitcoin() error {
+	if !isBitcoinKeyType(ip.walletType) {
+		if ip.bitcoinNetwork != "" {
+			return fmt.Errorf("--%s is only supported for --%s %s", bitcoinNetworkFlag, walletTypeFlag, relayerBitcoinKeyType)
+		}
+
+		return nil
+	}
+
+	if ip.showPrivateKey {
+		return fmt.Errorf("--%s is not supported for %s: bitcoin keys are never printed", showPrivateKeyFlag, ip.walletType)
+	}
+
+	if strings.ToLower(ip.walletType) != relayerBitcoinKeyType {
+		if ip.bitcoinNetwork != "" || ip.chainIDsConfig != "" {
+			return fmt.Errorf("--%s and --%s are only supported for --%s %s",
+				bitcoinNetworkFlag, chainIDsConfigFlag, walletTypeFlag, relayerBitcoinKeyType)
+		}
+
+		return nil
+	}
+
+	switch {
+	case ip.bitcoinNetwork != "" && ip.chainIDsConfig != "":
+		return fmt.Errorf("specify only one of --%s or --%s", bitcoinNetworkFlag, chainIDsConfigFlag)
+	case ip.bitcoinNetwork != "":
+		network, err := btccommon.ParseNetwork(ip.bitcoinNetwork)
+		if err != nil {
+			return fmt.Errorf("invalid --%s: %w", bitcoinNetworkFlag, err)
+		}
+
+		ip.btcNetwork = network
+	case ip.chainIDsConfig != "":
+		chainIDsConfig, err := common.LoadChainIDsConfig(ip.chainIDsConfig, "")
+		if err != nil {
+			return fmt.Errorf("failed to load chain IDs config: %w", err)
+		}
+
+		network, ok := chainIDsConfig.ToChainIDConverter().BitcoinNetworks[strings.ToLower(ip.chainID)]
+		if !ok {
+			return fmt.Errorf("chain %s is not a bitcoin chain with a valid bitcoinNetwork in %s",
+				ip.chainID, ip.chainIDsConfig)
+		}
+
+		ip.btcNetwork = network
+	default:
+		return fmt.Errorf("specify one of --%s or --%s for %s", bitcoinNetworkFlag, chainIDsConfigFlag, relayerBitcoinKeyType)
+	}
+
+	return nil
 }
 
 // resolveImportKey parses --key or --key-file, when one is set, into importKey.
@@ -189,6 +274,9 @@ func (ip *walletCreateParams) setFlags(cmd *cobra.Command) {
 		keyFileFlagDesc,
 	)
 
+	cmd.Flags().StringVar(&ip.bitcoinNetwork, bitcoinNetworkFlag, "", bitcoinNetworkFlagDesc)
+	cmd.Flags().StringVar(&ip.chainIDsConfig, chainIDsConfigFlag, "", chainIDsConfigFlagDesc)
+
 	cmd.MarkFlagsMutuallyExclusive(validatorDataDirFlag, validatorConfigFlag)
 	cmd.MarkFlagsMutuallyExclusive(keyFlag, keyFileFlag)
 }
@@ -238,6 +326,12 @@ func (ip *walletCreateParams) Execute(outputter common.OutputFormatter) (common.
 
 	case relayerSolanaKeyType, batcherSolanaKeyType, solanaAdminKeyType, newSolanaAdminKeyType, solanaProgramKeyType:
 		return ip.executeSolana(secretsManager, walletType)
+
+	case batcherBitcoinKeyType:
+		return ip.executeBatcherBitcoin(secretsManager)
+
+	case relayerBitcoinKeyType:
+		return ip.executeRelayerBitcoin(secretsManager)
 
 	case "relayer-cardano":
 		wallet, err := cardanotx.GenerateWallet(secretsManager, ip.chainID, false, ip.forceRegenerate)
@@ -367,5 +461,44 @@ func (ip *walletCreateParams) executeSolana(
 		PublicKey:      privateKey.PublicKey().String(),
 		Address:        privateKey.PublicKey().String(),
 		showPrivateKey: ip.showPrivateKey,
+	}, nil
+}
+
+// executeBatcherBitcoin creates (or loads) the two BIP340 keys of the batcher: the multisig
+// (payment) key and the fee key.
+func (ip *walletCreateParams) executeBatcherBitcoin(
+	secretsManager secrets.SecretsManager,
+) (common.ICommandResult, error) {
+	wallet, err := bitcointx.GenerateAndStoreBatcherBitcoinWallet(secretsManager, ip.chainID, ip.forceRegenerate)
+	if err != nil {
+		return nil, err
+	}
+
+	return &bitcoinBatcherCmdResult{
+		ChainID:     ip.chainID,
+		MultisigKey: wallet.MultiSig.PublicKey().String(),
+		MultisigFee: wallet.Fee.PublicKey().String(),
+	}, nil
+}
+
+// executeRelayerBitcoin creates (or loads) the single key of the relayer boost wallet and prints
+// the address to fund. The relayer wallet never holds bridge funds.
+func (ip *walletCreateParams) executeRelayerBitcoin(
+	secretsManager secrets.SecretsManager,
+) (common.ICommandResult, error) {
+	key, err := bitcointx.GenerateAndStoreRelayerBitcoinKey(secretsManager, ip.chainID, ip.forceRegenerate)
+	if err != nil {
+		return nil, err
+	}
+
+	addr, err := bitcointx.RelayerAddress(key, ip.btcNetwork)
+	if err != nil {
+		return nil, err
+	}
+
+	return &bitcoinRelayerCmdResult{
+		ChainID:   ip.chainID,
+		PublicKey: key.PublicKey().String(),
+		Address:   addr,
 	}, nil
 }

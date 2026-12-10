@@ -123,3 +123,50 @@ func (r cardanoRelayerCmdResult) GetOutput() string {
 
 	return buffer.String()
 }
+
+// bitcoinBatcherCmdResult prints the x-only public keys of the batcher wallet; private keys are
+// never printed.
+type bitcoinBatcherCmdResult struct {
+	ChainID     string `json:"chainID"`
+	MultisigKey string `json:"multisigKey"`
+	MultisigFee string `json:"multisigFeeKey"`
+}
+
+func (r bitcoinBatcherCmdResult) GetOutput() string {
+	var buffer bytes.Buffer
+
+	buffer.WriteString("\n[SECRETS ")
+	buffer.WriteString(r.ChainID)
+	buffer.WriteString("]\n")
+	buffer.WriteString("[Multisig]\n")
+	buffer.WriteString(common.FormatKV([]string{fmt.Sprintf("Verifying Key|%s", r.MultisigKey)}))
+	buffer.WriteString("\n")
+	buffer.WriteString("[MultisigFee]\n")
+	buffer.WriteString(common.FormatKV([]string{fmt.Sprintf("Verifying Key|%s", r.MultisigFee)}))
+	buffer.WriteString("\n")
+
+	return buffer.String()
+}
+
+// bitcoinRelayerCmdResult has the same layout as cardanoRelayerCmdResult: the e2e framework
+// reads the "Address" line of the [RELAYER SECRETS] section.
+type bitcoinRelayerCmdResult struct {
+	ChainID   string `json:"chainID"`
+	PublicKey string `json:"publicKey"`
+	Address   string `json:"address"`
+}
+
+func (r bitcoinRelayerCmdResult) GetOutput() string {
+	var buffer bytes.Buffer
+
+	buffer.WriteString("\n[RELAYER SECRETS ")
+	buffer.WriteString(r.ChainID)
+	buffer.WriteString("]\n")
+	buffer.WriteString(common.FormatKV([]string{
+		fmt.Sprintf("Verifying Key|%s", r.PublicKey),
+		fmt.Sprintf("Address|%s", r.Address),
+	}))
+	buffer.WriteString("\n")
+
+	return buffer.String()
+}
