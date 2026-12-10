@@ -1,0 +1,54 @@
+{
+  "confirmationBlockCount": 6,
+  "heightRoundingThreshold": 6,
+  "noBatchPeriodPercent": 0.2,
+  "maxInputsPerBatch": 50,
+  "minBridgingInputs": 0,
+  "maxFeeUtxoCount": 1,
+  "minFeeForBridging": 10000000000000,
+  "destChain": {
+    "prime": [
+      {
+        "srcTokenID": 1,
+        "dstTokenID": 1,
+        "trackSource": true,
+        "trackDestination": true
+      }
+    ]
+  },
+  "tokens": {
+    "1": {
+      "chainSpecific": "btc",
+      "lockUnlock": true,
+      "isWrappedCurrency": false
+    }
+  },
+  "network": "regtest",
+  "nodeRpc": {
+    "url": "http://127.0.0.1:18443",
+    "cookieFile": "/var/lib/bitcoind/regtest/.cookie"
+  },
+  "anchorConfig": {
+    "height": 0,
+    "blockHash": ""
+  },
+  "feeRate": {
+    "heightRoundingThreshold": 6,
+    "noBatchPeriodPercent": 0.2,
+    "tipOffset": 1,
+    "window": 1,
+    "maxTipLag": 2,
+    "minFeeRateSatPerKvB": 1000,
+    "maxFeeRateSatPerKvB": 500000,
+    "minRelayFeeSatPerKvB": 1000,
+    "incrementalRelayFeeSatPerKvB": 1000,
+    "batchMultiplierPct": 120,
+    "cancelMultiplierPct": 175
+  },
+  "stuckTx": {
+    "boostAfterBlocks": 3,
+    "cancelAfterBlocks": 6,
+    "maxBoostFeeRateSatPerKvB": 1000000,
+    "maxBoostFeeSats": 200000
+  }
+}
