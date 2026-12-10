@@ -309,6 +309,12 @@ func SplitSatsForDfm(sats *big.Int) (bridged, remainder *big.Int, err error) {
 	return bridged, remainder, nil
 }
 
+func isBech32Address(addr string) bool {
+	lower := strings.ToLower(addr)
+
+	return strings.HasPrefix(lower, "bc1") || strings.HasPrefix(lower, "tb1") || strings.HasPrefix(lower, "bcrt1")
+}
+
 // IsValidBitcoinAddress reports whether addr can receive a payout on the given network: bech32
 // P2WPKH/P2WSH, bech32m P2TR and base58 P2PKH/P2SH. An address of another network, an
 // unsupported type (bare pubkey, future witness versions, pay-to-anchor) or a bad checksum is
@@ -321,6 +327,15 @@ func IsValidBitcoinAddress(addr string, network btccommon.Network) bool {
 
 	decoded, err := address.DecodeAddress(addr, params)
 	if err != nil || !decoded.IsForNet(params) {
+		return false
+	}
+
+	// The decoder maps every 20-byte witness program to a v0 P2WPKH address whatever the version
+	// and checksum variant of the string are (e.g. a bech32m "v1" address with a 20-byte program),
+	// so the payout script would differ from the one the sender sees. Require that the decoded
+	// address encodes back to exactly the input. Bech32 is case-insensitive (all lower or all
+	// upper); base58 is compared exactly.
+	if enc := decoded.EncodeAddress(); enc != addr && !(isBech32Address(addr) && strings.EqualFold(enc, addr)) {
 		return false
 	}
 

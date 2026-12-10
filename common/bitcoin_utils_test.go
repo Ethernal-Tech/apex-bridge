@@ -1,8 +1,11 @@
 package common
 
 import (
+	"bytes"
 	"encoding/hex"
+	"github.com/btcsuite/btcd/address/v2/bech32"
 	"math/big"
+	"strings"
 	"testing"
 
 	btccommon "github.com/Ethernal-Tech/bitcoin-infrastructure/common"
@@ -249,4 +252,60 @@ func TestBitcoinTxHashBytesToString(t *testing.T) {
 	assert.Empty(t, BitcoinTxHashBytesToString(nil))
 	// the cardano-style rendering is not reversed, which is why it is not used
 	assert.NotEqual(t, display, TxHashBytesToString(internal))
+}
+
+func segwitAddr(t *testing.T, hrp string, version byte, program []byte, bech32m bool) string {
+	t.Helper()
+
+	data, err := bech32.ConvertBits(program, 8, 5, true)
+	require.NoError(t, err)
+
+	data = append([]byte{version}, data...)
+
+	var addr string
+	if bech32m {
+		addr, err = bech32.EncodeM(hrp, data)
+	} else {
+		addr, err = bech32.Encode(hrp, data)
+	}
+
+	require.NoError(t, err)
+
+	return addr
+}
+
+// AD-1268: a bech32m address with a 20-byte program must not be accepted as a v0 P2WPKH payout address.
+func TestIsValidBitcoinAddressRejectsAmbiguousEncodings(t *testing.T) {
+	t.Parallel()
+
+	prog20 := bytes.Repeat([]byte{0x11}, 20)
+	prog32 := bytes.Repeat([]byte{0x22}, 32)
+
+	// sanity: the well formed ones are accepted
+	assert.True(t, IsValidBitcoinAddress(segwitAddr(t, "bc", 0, prog20, false), btccommon.NetworkMainnet))
+	assert.True(t, IsValidBitcoinAddress(segwitAddr(t, "bc", 0, prog32, false), btccommon.NetworkMainnet))
+	assert.True(t, IsValidBitcoinAddress(segwitAddr(t, "bc", 1, prog32, true), btccommon.NetworkMainnet))
+
+	for name, addr := range map[string]string{
+		"v1 with 20 byte program (would pay to OP_0)": segwitAddr(t, "bc", 1, prog20, true),
+		"v0 encoded as bech32m (20)":                  segwitAddr(t, "bc", 0, prog20, true),
+		"v0 encoded as bech32m (32)":                  segwitAddr(t, "bc", 0, prog32, true),
+		"v1 encoded as bech32":                        segwitAddr(t, "bc", 1, prog32, false),
+		"v2 with 32 bytes":                            segwitAddr(t, "bc", 2, prog32, true),
+		"pay to anchor":                               "bc1pfeessrawgf",
+		"33 byte hex pubkey":                          "02" + strings.Repeat("ab", 32),
+		"65 byte hex pubkey":                          "04" + strings.Repeat("ab", 64),
+	} {
+		assert.False(t, IsValidBitcoinAddress(addr, btccommon.NetworkMainnet), name)
+	}
+
+	assert.False(t, IsValidBitcoinAddress(segwitAddr(t, "tb", 1, prog20, true), btccommon.NetworkTestnet4))
+
+	// all upper case bech32 is valid, mixed case is not
+	lower := "bc1qqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5fcj4z3"
+	assert.True(t, IsValidBitcoinAddress(strings.ToUpper(lower), btccommon.NetworkMainnet))
+	assert.False(t, IsValidBitcoinAddress("bc1qqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5fcj4Z3", btccommon.NetworkMainnet))
+	assert.False(t, IsValidBitcoinAddress("BC1qqypqxpq9qcrsszg2pvxq6rs0zqg3yyc5fcj4z3", btccommon.NetworkMainnet))
+	// base58 is case sensitive
+	assert.False(t, IsValidBitcoinAddress(strings.ToLower("16L5yRNPTuciSgXGHqYwn9N6NeoKqopAu"), btccommon.NetworkMainnet))
 }
