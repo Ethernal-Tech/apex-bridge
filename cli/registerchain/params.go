@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 
+	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
 	cardanotx "github.com/Ethernal-Tech/apex-bridge/cardano"
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/contractbinding"
@@ -15,6 +16,7 @@ import (
 	ethtxhelper "github.com/Ethernal-Tech/apex-bridge/eth/txhelper"
 	solanatx "github.com/Ethernal-Tech/apex-bridge/solana"
 	infracommon "github.com/Ethernal-Tech/cardano-infrastructure/common"
+	"github.com/Ethernal-Tech/cardano-infrastructure/secrets"
 	"github.com/Ethernal-Tech/cardano-infrastructure/wallet"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -39,7 +41,7 @@ const (
 	validatorConfigFlagDesc           = "(mandatory validator-data not specified) Path to to bridge chain secrets manager config file"                    //nolint:lll
 	chainIDsConfigFlagDesc            = "path to the chain IDs config file"
 	chainIDFlagDesc                   = "chain ID (prime, vector, etc)"
-	chainTypeFlagDesc                 = "chain type (0 is Cardano, 1 is EVM, etc)"
+	chainTypeFlagDesc                 = "chain type (0 is Cardano, 1 is EVM, 2 is Solana, 3 is Bitcoin)"
 	bridgeURLFlagDesc                 = "bridge node url"
 	bridgeSCAddrFlagDesc              = "bridge smart contract address"
 	initialTokenSupplyFlagDesc        = "initial token supply for the chain"
@@ -85,6 +87,8 @@ func (ip *registerChainParams) validateFlags() error {
 		ip.chainType = common.ChainTypeCardano
 	case common.ChainIDStrNexus:
 		ip.chainType = common.ChainTypeEVM
+	case common.ChainIDStrBitcoin:
+		ip.chainType = common.ChainTypeBitcoin
 	}
 
 	if !common.IsValidHTTPURL(ip.bridgeURL) {
@@ -109,7 +113,7 @@ func (ip *registerChainParams) validateFlags() error {
 		return errors.New("invalid initial token supply")
 	}
 
-	if _, ok := new(big.Int).SetString(ip.initialWrappedTokenSupply, 0); !ok {
+	if v, ok := new(big.Int).SetString(ip.initialWrappedTokenSupply, 0); !ok || v.Sign() < 0 {
 		return errors.New("invalid initial wrapped token supply")
 	}
 
@@ -280,6 +284,16 @@ func (ip *registerChainParams) Execute(outputter common.OutputFormatter) (common
 		// Ed25519 signature is 64 bytes; Solana validation does not use keyFeeSignature.
 		signatureMultisig = sign[:]
 		signatureFee = nil
+	case common.ChainTypeBitcoin:
+		if !chainIDConverter.IsBitcoinChainID(ip.chainID) {
+			return nil, fmt.Errorf("chain %s is not a bitcoin chain in the chain IDs config", ip.chainID)
+		}
+
+		validatorChainData, signatureMultisig, signatureFee, err = bitcoinChainData(
+			secretsManager, ip.chainID, messageHash)
+		if err != nil {
+			return nil, err
+		}
 	default:
 		return nil, fmt.Errorf("chain type does not exist: %d", ip.chainType)
 	}
@@ -335,4 +349,37 @@ func (ip *registerChainParams) Execute(outputter common.OutputFormatter) (common
 
 func signMessageByWallet(w *wallet.Wallet, msg []byte) ([]byte, error) {
 	return wallet.SignMessage(w.SigningKey, w.VerificationKey, msg)
+}
+
+// bitcoinChainData loads the batcher wallet of the bitcoin chain and returns the chain data and
+// the two proofs of possession for the contract. Key[0] is the x-only multisig (payment) key and
+// Key[1] the x-only fee key, Key[2] and Key[3] are unused. Each proof is a BIP340 signature over
+// TaggedHash("Skyline/BTC/PoP", messageHash), which is what the bitcoin precompile checks for
+// Registration._validateSignatures (messageHash is the same 32 bytes as for Cardano).
+func bitcoinChainData(
+	secretsManager secrets.SecretsManager, chainID string, messageHash []byte,
+) (data eth.ValidatorChainData, signature, signatureFee []byte, err error) {
+	btcWallet, err := bitcointx.LoadBatcherBitcoinWallet(secretsManager, chainID)
+	if err != nil {
+		return data, nil, nil, fmt.Errorf("failed to load bitcoin wallet: %w", err)
+	}
+
+	multisigKey, feeKey := btcWallet.MultiSig.PublicKey(), btcWallet.Fee.PublicKey()
+
+	data.Key[0] = new(big.Int).SetBytes(multisigKey.Bytes())
+	data.Key[1] = new(big.Int).SetBytes(feeKey.Bytes())
+	data.Key[2] = big.NewInt(0)
+	data.Key[3] = big.NewInt(0)
+
+	signature, err = btcWallet.MultiSig.SignPoP(messageHash)
+	if err != nil {
+		return data, nil, nil, fmt.Errorf("failed to create multisig signature: %w", err)
+	}
+
+	signatureFee, err = btcWallet.Fee.SignPoP(messageHash)
+	if err != nil {
+		return data, nil, nil, fmt.Errorf("failed to create fee signature: %w", err)
+	}
+
+	return data, signature, signatureFee, nil
 }
