@@ -447,6 +447,7 @@ func fixChainsInConfig(
 	cardanoChains := make(map[string]*oracleCommonCore.CardanoChainConfig)
 	ethChains := make(map[string]*oracleCommonCore.EthChainConfig)
 	solanaChains := make(map[string]*oracleCommonCore.SolanaChainConfig)
+	bitcoinChains := make(map[string]*oracleCommonCore.BitcoinChainConfig)
 
 	// handle config for oracles
 	for _, regChain := range allRegisteredChains {
@@ -494,6 +495,22 @@ func fixChainsInConfig(
 
 			solanaChainConfig.ChainID = chainID
 			solanaChains[chainID] = solanaChainConfig
+		case common.ChainTypeBitcoin:
+			bitcoinChainConfig, exists := config.BitcoinChains[chainID]
+			if !exists {
+				logger.Warn("No configuration for registered chain", "chainID", chainID, "chainType", regChain.ChainType)
+
+				continue
+			}
+
+			bitcoinChainConfig.ChainID = chainID
+			bitcoinChainConfig.ApplyDefaults()
+
+			if err := bitcoinChainConfig.Validate(); err != nil {
+				return fmt.Errorf("invalid bitcoin config for chain %s: %w", chainID, err)
+			}
+
+			bitcoinChains[chainID] = bitcoinChainConfig
 		default:
 			logger.Debug("Do not know how to handle chain type", "chainID", chainID, "type", regChain.ChainType)
 		}
@@ -502,6 +519,7 @@ func fixChainsInConfig(
 	config.CardanoChains = cardanoChains
 	config.EthChains = ethChains
 	config.SolanaChains = solanaChains
+	config.BitcoinChains = bitcoinChains
 
 	return nil
 }

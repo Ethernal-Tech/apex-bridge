@@ -50,6 +50,18 @@ func NewTypeRegisterWithChains(
 	return reg
 }
 
+// RegisterBitcoinChains registers bitcoinType for every configured Bitcoin chain. It is separate
+// from NewTypeRegisterWithChains so that the signature of the latter stays unchanged.
+func RegisterBitcoinChains(reg common.TypeRegister, appConfig *AppConfig, bitcoinType reflect.Type) {
+	if bitcoinType == nil {
+		return
+	}
+
+	for _, chain := range appConfig.BitcoinChains {
+		reg.SetType(chain.ChainID, bitcoinType)
+	}
+}
+
 type NotEnoughFundsEvent = contractbinding.BridgeContractNotEnoughFunds
 
 type SubmitClaimsEvents struct {
@@ -154,6 +166,7 @@ type ReceiverValidationContext struct {
 	CardanoDestConfig *CardanoChainConfig
 	EthDestConfig     *EthChainConfig
 	SolanaDestConfig  *SolanaChainConfig
+	BitcoinDestConfig *BitcoinChainConfig
 
 	BridgingSettings           *BridgingSettings
 	MinColCoinsAllowedToBridge *big.Int

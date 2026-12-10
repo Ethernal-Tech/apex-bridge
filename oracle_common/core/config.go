@@ -6,6 +6,7 @@ import (
 	"math/big"
 	"time"
 
+	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
 	cardanotx "github.com/Ethernal-Tech/apex-bridge/cardano"
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	solana "github.com/Ethernal-Tech/apex-bridge/solana"
@@ -100,6 +101,15 @@ type SolanaChainConfig struct {
 	ChainHeadSlotOffset        uint64        `json:"chainHeadSlotOffset"`
 }
 
+// BitcoinChainConfig is the oracle side config of a Bitcoin chain; the embedded part is shared
+// with the batcher and the relayer.
+type BitcoinChainConfig struct {
+	bitcointx.BitcoinChainConfig
+	ChainID               string `json:"-"`
+	FeeAddrBridgingAmount uint64 `json:"feeAddressBridgingAmount"` // in satoshis
+	TreasuryAddress       string `json:"treasuryAddress"`
+}
+
 type SubmitConfig struct {
 	ConfirmedBlocksThreshold  int             `json:"confirmedBlocksThreshold"`
 	ConfirmedBlocksSubmitTime int             `json:"confirmedBlocksSubmitTime"`
@@ -147,6 +157,7 @@ type AppConfig struct {
 	CardanoChains            map[string]*CardanoChainConfig  `json:"cardanoChains"`
 	EthChains                map[string]*EthChainConfig      `json:"ethChains"`
 	SolanaChains             map[string]*SolanaChainConfig   `json:"solanaChains"`
+	BitcoinChains            map[string]*BitcoinChainConfig  `json:"bitcoinChains"`
 	Bridge                   BridgeConfig                    `json:"bridge"`
 	Settings                 AppSettings                     `json:"appSettings"`
 	BridgingSettings         BridgingSettings                `json:"bridgingSettings"`
@@ -171,6 +182,8 @@ func (appConfig *AppConfig) GetTreasuryAddress(chainID string) string {
 		return appConfig.CardanoChains[chainID].TreasuryAddress
 	} else if _, exists := appConfig.SolanaChains[chainID]; exists {
 		return appConfig.SolanaChains[chainID].TreasuryAddress
+	} else if _, exists := appConfig.BitcoinChains[chainID]; exists {
+		return appConfig.BitcoinChains[chainID].TreasuryAddress
 	} else {
 		return ""
 	}
@@ -187,6 +200,10 @@ func (appConfig *AppConfig) FillOut() {
 
 	for chainID, solanaChainConfig := range appConfig.SolanaChains {
 		solanaChainConfig.ChainID = chainID
+	}
+
+	for chainID, bitcoinChainConfig := range appConfig.BitcoinChains {
+		bitcoinChainConfig.ChainID = chainID
 	}
 }
 
@@ -236,4 +253,15 @@ func (config SolanaChainConfig) GetCurrencyID() (uint16, error) {
 	}
 
 	return 0, fmt.Errorf("currency id not found for chain %s", config.ChainID)
+}
+
+// GetCurrencyID returns the id of the Bitcoin currency token. It matches the explicit
+// bitcointx.CurrencyTokenName and does not reuse the Cardano "lovelace" name.
+func (config BitcoinChainConfig) GetCurrencyID() (uint16, error) {
+	id, err := config.BitcoinChainConfig.GetCurrencyID()
+	if err != nil {
+		return 0, fmt.Errorf("currency id not found for chain %s", config.ChainID)
+	}
+
+	return id, nil
 }
