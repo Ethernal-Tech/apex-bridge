@@ -465,7 +465,7 @@ func TestBitcoinGenerate_NothingToConsolidate(t *testing.T) {
 	// a cap of one input: the payout needs two coins and a consolidation merges nothing
 	txs := []eth.ConfirmedTransaction{btcTx(1, common.BridgingConfirmedTxType, btcRecv(env.receiverAddr(1), 300_000))}
 	_, err := ops.GenerateBatchTransaction(context.Background(), btcTestChainID, txs, 1)
-	require.ErrorIs(t, err, errBitcoinNothingToConsolidate)
+	require.ErrorIs(t, err, txbuilder.ErrNothingToConsolidate)
 }
 
 func TestBitcoinGenerate_NetworkFeeOnlyFromFeeInputs(t *testing.T) {

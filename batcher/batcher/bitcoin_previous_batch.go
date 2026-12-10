@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 
 	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
@@ -14,6 +15,7 @@ import (
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/provider"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/txbuilder"
 	btcwallet "github.com/Ethernal-Tech/bitcoin-infrastructure/wallet"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 )
 
@@ -24,6 +26,16 @@ type previousBatch struct {
 	height uint64
 	// feeChange is the fee change output of that transaction, which batch N must spend.
 	feeChange *provider.Utxo
+}
+
+// settledCache is the settlement of batch id, kept because it is confirmed history: the lookup
+// (a binary search over UTXO sets) runs once, and later rounds only check with one GetTx that the
+// settling transaction is still confirmed at the same height (a reorg below its height drops it).
+type settledCache struct {
+	id      uint64
+	spender chainhash.Hash
+	height  int64
+	prev    *previousBatch
 }
 
 // resolvePreviousBatch finds the transaction that settled batch N-1 in the confirmed view.
@@ -38,6 +50,12 @@ type previousBatch struct {
 //     until a confirmed block spends it) gives the first height at which it is gone;
 //  3. the transactions of that block that touch an address of interest (Block.TxIDs, GetTx) are
 //     scanned for the one with that input.
+//
+// Runbook: fee UTXOs are never moved by hand. The batcher chains every batch through the fee change of
+// the previous one, so a transaction of the operators (or anyone) that spends a fee UTXO of the
+// bridge breaks that chain; the CRITICAL ALERT below means exactly that: a foreign spender of the
+// fee input. Stop, find the transaction, and top the fee address up with new UTXOs instead of
+// moving the ones that are there.
 //
 // It returns errBitcoinPreviousBatchNotIndexed while nothing spent the fee inputs yet (counting the
 // rounds and escalating when that lasts), and a critical alert when the spender is neither b,
@@ -68,20 +86,29 @@ func (bco *BitcoinChainOperations) resolvePreviousBatch(
 		return nil, fmt.Errorf("decode the previous batch record: %w", err)
 	}
 
+	if prev := bco.cachedSettlement(last.ID); prev != nil {
+		return prev, nil
+	}
+
 	spender, err := bco.findSettlement(previous, feeAddr)
+	if errors.Is(err, errBitcoinPreviousBatchNotIndexed) {
+		// a fee input of the record is not even indexed yet: that is the same wait
+		return nil, bco.previousUnresolved(chainID, last.ID, previous, err)
+	}
+
 	if err != nil {
 		return nil, err
 	}
 
 	if spender == nil {
-		return nil, bco.previousUnresolved(chainID, last.ID, previous)
+		return nil, bco.previousUnresolved(chainID, last.ID, previous, nil)
 	}
 
 	bco.mu.Lock()
 	delete(bco.unresolved, last.ID)
 	bco.mu.Unlock()
 
-	if !isSettlementOf(spender, previous, last.ID) {
+	if !isSettlementOf(spender, previous, last.ID, scripts) {
 		telemetry.UpdateBatcherBitcoinSettlementUnexpected(chainID, last.ID)
 		bco.logger.Error("CRITICAL ALERT: the fee input of the previous Bitcoin batch was spent by a "+
 			"transaction that is neither its batch, its cancel nor tagged with its id",
@@ -117,46 +144,160 @@ func (bco *BitcoinChainOperations) resolvePreviousBatch(
 		return nil, fmt.Errorf("%w: %s has no fee output", errBitcoinUnexpectedSettlement, spender.TxID)
 	}
 
-	return &previousBatch{height: uint64(spender.Height), feeChange: change}, nil
-}
+	prev := &previousBatch{height: uint64(spender.Height), feeChange: change}
 
-// previousUnresolved counts a round in which the previous batch is not settled and escalates after
-// unresolvedAlertRounds of them: Blade moved on to batch N, so its predecessor should be settled in
-// the confirmed view of every validator within a few blocks.
-func (bco *BitcoinChainOperations) previousUnresolved(chainID string, prevID uint64, prev *btcwallet.Batch) error {
 	bco.mu.Lock()
-	bco.unresolved[prevID]++
-	rounds := bco.unresolved[prevID]
-	limit := bco.unresolvedAlertRounds
+	bco.settled = &settledCache{id: last.ID, spender: spender.TxID, height: spender.Height, prev: prev}
 	bco.mu.Unlock()
 
-	if rounds > limit {
+	return prev, nil
+}
+
+// cachedSettlement returns the cached settlement of batch id when its transaction is still confirmed
+// at the same height, and drops the cache otherwise.
+func (bco *BitcoinChainOperations) cachedSettlement(id uint64) *previousBatch {
+	bco.mu.Lock()
+	cached := bco.settled
+	bco.mu.Unlock()
+
+	if cached == nil || cached.id != id {
+		return nil
+	}
+
+	tx, err := bco.db.GetTx(cached.spender)
+	if err == nil && tx.Height == cached.height {
+		return cached.prev
+	}
+
+	bco.mu.Lock()
+	bco.settled = nil
+	bco.mu.Unlock()
+
+	return nil
+}
+
+// previousUnresolved records that the previous batch is not settled in the confirmed view and
+// escalates once it has stayed so for unresolvedAlertBlocks confirmed blocks: Blade moved on to batch
+// N, so its predecessor should be settled in the confirmed view of every validator within a few
+// blocks. Rounds are not counted, only the confirmed blocks since it was first seen unsettled.
+// cause is the lookup error that found no spender yet (nil when there was simply none).
+func (bco *BitcoinChainOperations) previousUnresolved(
+	chainID string, prevID uint64, prev *btcwallet.Batch, cause error,
+) error {
+	point, err := bco.db.GetLatestConfirmedPoint()
+	if err != nil {
+		return err
+	}
+
+	if point == nil {
+		return errors.New("the indexer has no confirmed block")
+	}
+
+	bco.mu.Lock()
+
+	since, seen := bco.unresolved[prevID]
+	if !seen {
+		since = point.Height
+		bco.unresolved[prevID] = since
+	}
+
+	limit := bco.unresolvedAlertBlocks
+	bco.mu.Unlock()
+
+	if blocks := point.Height - since; blocks >= limit {
 		telemetry.UpdateBatcherBitcoinPreviousBatchUnresolved(chainID, prevID)
 		bco.logger.Error("ALERT: the previous Bitcoin batch is still not settled in the confirmed view",
-			"batchID", prevID, "rounds", rounds, "txid", prev.TxHash().String())
+			"batchID", prevID, "confirmedBlocks", blocks, "txid", prev.TxHash().String())
+	}
+
+	if cause != nil {
+		return cause
 	}
 
 	return fmt.Errorf("%w: batch %d (%s)", errBitcoinPreviousBatchNotIndexed, prevID, prev.TxHash())
 }
 
-// isSettlementOf reports whether tx is the batch, the cancel, or carries the SKYB / SKYC tag of the
-// batch id (another version of it, or its consolidation).
-func isSettlementOf(tx *indexer.Tx, previous *btcwallet.Batch, id uint64) bool {
+// isSettlementOf reports whether tx is a transaction Blade expects to settle the batch: the batch, its
+// cancel, or another version of it. A version carries the SKYB tag of the batch id and pays the same
+// receivers as the record Blade confirmed (the same scripts and amounts, in any order); a cancel
+// version carries the SKYC tag and pays no receiver. Outputs to the bridging address (change), to
+// the fee address (fee change), the anchor and the tag are not receivers. Anything else, a tag copied
+// by a transaction that pays someone else, is not a settlement.
+func isSettlementOf(tx *indexer.Tx, previous *btcwallet.Batch, id uint64, scripts *bitcointx.BridgeScripts) bool {
 	if tx.TxID == previous.TxHash() || (previous.Cancel != nil && tx.TxID == previous.Cancel.TxHash()) {
 		return true
 	}
 
+	var tagged, cancelTagged bool
+
 	for _, out := range tx.Outputs {
 		if tag, ok := txbuilder.ParseBatchTag(out.PkScript); ok && tag == id {
-			return true
+			tagged = true
 		}
 
 		if tag, ok := txbuilder.ParseCancelTag(out.PkScript); ok && tag == id {
-			return true
+			cancelTagged = true
 		}
 	}
 
-	return false
+	receivers := func(outputs []receiverOut) map[string]int {
+		set := map[string]int{}
+		for _, o := range outputs {
+			set[fmt.Sprintf("%x/%d", o.script, o.value)]++
+		}
+
+		return set
+	}
+
+	got := make([]receiverOut, 0, len(tx.Outputs))
+
+	for _, out := range tx.Outputs {
+		got = append(got, receiverOut{out.PkScript, out.Value})
+	}
+
+	switch {
+	case tagged:
+		recorded := make([]receiverOut, 0, len(previous.Tx.TxOut))
+		for _, out := range previous.Tx.TxOut {
+			recorded = append(recorded, receiverOut{out.PkScript, out.Value})
+		}
+
+		return maps.Equal(receivers(payoutsOf(got, scripts)), receivers(payoutsOf(recorded, scripts)))
+	case cancelTagged:
+		return len(payoutsOf(got, scripts)) == 0
+	default:
+		return false
+	}
+}
+
+type receiverOut struct {
+	script []byte
+	value  int64
+}
+
+// payoutsOf are the outputs that are neither change to the bridge, change to the fee address, the
+// anchor nor a tag: the receivers.
+func payoutsOf(outs []receiverOut, scripts *bitcointx.BridgeScripts) []receiverOut {
+	var out []receiverOut
+
+	for _, o := range outs {
+		if bytes.Equal(o.script, scripts.Bridge.PkScript()) || bytes.Equal(o.script, scripts.Fee.PkScript()) ||
+			bytes.Equal(o.script, txbuilder.AnchorScript()) {
+			continue
+		}
+
+		if _, ok := txbuilder.ParseBatchTag(o.script); ok {
+			continue
+		}
+
+		if _, ok := txbuilder.ParseCancelTag(o.script); ok {
+			continue
+		}
+
+		out = append(out, o)
+	}
+
+	return out
 }
 
 // findSettlement returns the confirmed transaction that spent a fee input of the batch, nil when none
@@ -315,4 +456,16 @@ func oldestFirst(a, b provider.Utxo) int {
 	}
 
 	return compareOutPoints(a.OutPoint, b.OutPoint)
+}
+
+// compareOutPoints orders outpoints as the library does: by the txid as displayed (the bytes of
+// the hash, reversed), then by index.
+func compareOutPoints(a, b wire.OutPoint) int {
+	for i := len(a.Hash) - 1; i >= 0; i-- {
+		if c := cmp.Compare(a.Hash[i], b.Hash[i]); c != 0 {
+			return c
+		}
+	}
+
+	return cmp.Compare(a.Index, b.Index)
 }

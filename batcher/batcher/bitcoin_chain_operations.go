@@ -2,6 +2,7 @@ package batcher
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/Ethernal-Tech/apex-bridge/batcher/core"
@@ -52,8 +54,6 @@ var (
 	// errBitcoinRequiredFeeInputMissing means the fee change of the previous batch (the input batch N
 	// must spend) is not in the UTXO set as of H; the round is skipped.
 	errBitcoinRequiredFeeInputMissing = errors.New("the fee input the batch must spend is not available")
-	// errBitcoinNothingToConsolidate means there are too few bridging UTXOs to consolidate.
-	errBitcoinNothingToConsolidate = errors.New("not enough bridging UTXOs to consolidate")
 )
 
 // BitcoinIndexerStore is the part of the Bitcoin indexer database the batcher reads: the confirmed
@@ -101,15 +101,18 @@ type BitcoinChainOperations struct {
 	lastRecord []byte
 	// alerted holds the last batch id each kind of ALERT was logged for, so a stuck batch alerts once
 	alerted map[string]uint64
-	// unresolved counts the rounds in which the previous batch (by id) was not settled in the
-	// confirmed view; unresolvedAlertRounds is the number after which it escalates
-	unresolved            map[uint64]int
-	unresolvedAlertRounds int
+	// unresolved holds, per previous batch id, the confirmed tip height at which it was first found
+	// unsettled; unresolvedAlertBlocks is the number of confirmed blocks after which it escalates
+	unresolved            map[uint64]int64
+	unresolvedAlertBlocks int64
+	// settled caches the settlement of the previous batch, which is confirmed history
+	settled *settledCache
 }
 
-// bitcoinUnresolvedAlertRounds is how many rounds the previous batch may stay unsettled before the
-// batcher escalates with a distinct alert and metric.
-const bitcoinUnresolvedAlertRounds = 10
+// bitcoinUnresolvedAlertBlocks is how many confirmed blocks the previous batch may stay unsettled
+// before the batcher escalates with a distinct alert and metric. Rounds do not count: a validator
+// that polls every few seconds would escalate within one block.
+const bitcoinUnresolvedAlertBlocks = 3
 
 func NewBitcoinChainOperations(
 	jsonConfig json.RawMessage,
@@ -200,8 +203,8 @@ func newBitcoinChainOperations(
 		logger:     logger,
 
 		alerted:               map[string]uint64{},
-		unresolved:            map[uint64]int{},
-		unresolvedAlertRounds: bitcoinUnresolvedAlertRounds,
+		unresolved:            map[uint64]int64{},
+		unresolvedAlertBlocks: bitcoinUnresolvedAlertBlocks,
 	}, nil
 }
 
@@ -274,9 +277,10 @@ func (bco *BitcoinChainOperations) GenerateBatchTransaction(
 
 	params := bco.newBatchParams(batchNonceID, refHeight, fee, scripts)
 	params.BridgingUtxos = bridgingUtxos
-	// The library takes the largest fee UTXO first, so to be sure that the required input is spent the
-	// payout only offers it and the (strictly smaller) others that could join it.
-	params.FeeUtxos = append([]provider.Utxo{required}, smallerThan(others, required.Value)...)
+	// Every version of the batch spends the required fee input, whatever its value; the library adds
+	// the largest of the others (a top-up) only when it alone cannot pay the batch and its cancel.
+	params.RequiredFeeInputs = []provider.Utxo{required}
+	params.FeeUtxos = others
 	params.Receivers = receivers
 	params.FeeReceivers = feeReceivers
 
@@ -284,15 +288,28 @@ func (bco *BitcoinChainOperations) GenerateBatchTransaction(
 
 	batch, err := txbuilder.BuildBatch(params)
 	if err == nil && bco.exceedsInputCap(batch) {
-		err = fmt.Errorf("%w: the batch would spend %d bridging inputs, the configured maximum is %d",
-			txbuilder.ErrTooManyInputs, countGroup(batch, btcwallet.GroupBridging), bco.config.MaxInputsPerBatch)
+		// The library does not know the configured cap and walks the UTXOs in outpoint order, so it may
+		// pick many small coins although the largest ones would do (after a consolidation, the merged
+		// coin). Offer only the largest ones the cap allows: if they pay, that is the payout.
+		capped := params
+		capped.BridgingUtxos = largestUtxos(bridgingUtxos, bco.config.MaxInputsPerBatch)
+
+		var retry *btcwallet.Batch
+
+		retry, err = txbuilder.BuildBatch(capped)
+		if err == nil && !bco.exceedsInputCap(retry) {
+			batch = retry
+		} else {
+			err = fmt.Errorf("%w: the batch would spend %d bridging inputs, the configured maximum is %d",
+				txbuilder.ErrTooManyInputs, countGroup(batch, btcwallet.GroupBridging), bco.config.MaxInputsPerBatch)
+		}
 	}
 
 	if errors.Is(err, txbuilder.ErrTooManyInputs) {
 		bco.logger.Warn("consolidation batch generation started", "batchID", batchNonceID, "err", err)
 
 		batchType = eth.BatchTypeConsolidation
-		batch, err = bco.buildConsolidation(params, required, others)
+		batch, err = txbuilder.BuildConsolidation(params, bco.config.MaxInputsPerBatch)
 	}
 
 	if err != nil {
@@ -320,6 +337,7 @@ func (bco *BitcoinChainOperations) GenerateBatchTransaction(
 
 	// the fee address is not short of coins: clear the gauge a failed round set
 	telemetry.UpdateBatcherFeePoolInsufficient(destinationChain, 0)
+	bco.resetAlerts()
 
 	bco.logger.Info("Bitcoin batch built", "batchID", batchNonceID, "txid", txHash.String(),
 		"type", batchType, "height", refHeight, "feeHeight", fee.Height,
@@ -331,6 +349,21 @@ func (bco *BitcoinChainOperations) GenerateBatchTransaction(
 		TxRaw:               record,
 		TxHash:              txHash.String(),
 	}, nil
+}
+
+// largestUtxos returns the n largest UTXOs, ties by outpoint, so the choice does not depend on the order
+// the indexer returned them in.
+func largestUtxos(utxos []provider.Utxo, n int) []provider.Utxo {
+	sorted := slices.Clone(utxos)
+	slices.SortFunc(sorted, func(a, b provider.Utxo) int {
+		if c := cmp.Compare(b.Value, a.Value); c != 0 {
+			return c
+		}
+
+		return compareOutPoints(a.OutPoint, b.OutPoint)
+	})
+
+	return sorted[:min(n, len(sorted))]
 }
 
 // BatchKey implements core.BatchKeyer: the identity the batcher compares to skip a re-sign is the
@@ -350,18 +383,6 @@ func spendsOutpoint(batch *btcwallet.Batch, op wire.OutPoint) bool {
 	}
 
 	return false
-}
-
-func smallerThan(utxos []provider.Utxo, value int64) []provider.Utxo {
-	out := make([]provider.Utxo, 0, len(utxos))
-
-	for _, u := range utxos {
-		if u.Value < value {
-			out = append(out, u)
-		}
-	}
-
-	return out
 }
 
 // SignBatchTransaction implements core.ChainOperations. Multisig is the BitcoinKeyWitness of the
@@ -650,6 +671,14 @@ func (bco *BitcoinChainOperations) getReceivers(
 	return receivers, feeReceivers, nil
 }
 
+// resetAlerts forgets which alerts were logged: after a successful build a problem that comes back is
+// news again, even for the same batch id.
+func (bco *BitcoinChainOperations) resetAlerts() {
+	bco.mu.Lock()
+	clear(bco.alerted)
+	bco.mu.Unlock()
+}
+
 // alertOnce logs an ALERT for the kind once per batch id, so a batch that stays stuck does not flood
 // the log every round.
 func (bco *BitcoinChainOperations) alertOnce(kind string, batchID uint64, msg string, kv ...any) {
@@ -678,10 +707,13 @@ func (bco *BitcoinChainOperations) wrapBuildError(chainID string, batchID uint64
 		// The bridging address would be left with a remainder below dust, which can be neither an
 		// output nor a fee, and the library has already tried to add another bridging coin. The same
 		// request set fails the same way every round, so this is a stuck state, not a transient
-		// error. The way out: a new deposit to the bridging address (or a manual top-up of it) gives
-		// the selection a coin that makes the change dust-free; the next round then builds.
+		// error. The way out: a new deposit to the bridging address gives the selection a coin that
+		// makes the change dust-free; the next round then builds. A manual top-up of the bridging
+		// address works too, but ChainTokens does not track it (the bridge counts only deposits), so
+		// wait for a deposit when you can.
 		bco.alertOnce("dust", batchID, "ALERT: the bridging address cannot pay the batch without a dust "+
-			"remainder: it needs a deposit or a manual top-up of the bridging address",
+			"remainder: it needs a new deposit (preferred); a manual top-up of the bridging address also "+
+			"works but is not tracked in ChainTokens",
 			"batchID", batchID, "err", err)
 
 		return fmt.Errorf("batch %d cannot be built until the bridging address gets new UTXOs: %w", batchID, err)

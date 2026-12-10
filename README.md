@@ -113,6 +113,15 @@ key[1], each with a BIP340 proof of possession), and generate its config with `g
 (x1.20 batch, x1.75 cancel) is paid from the fee pool. Use a fee window (`feeRate.window`) of at least 3 so one block
 cannot move the rate. Keep `minFeeForBridging` equal in the oracle and batcher configs (they share one `BitcoinChainConfig`).
 
+**Fee address runbook.** Never move the UTXOs of the fee address by hand. Every batch spends the fee change of the
+transaction that settled the previous one, so a transaction that spends a fee UTXO and is not the batch, its cancel or
+another version of it raises `CRITICAL ALERT: the fee input of the previous Bitcoin batch was spent by a transaction
+that is neither ...` and stops the batcher: a foreign spender broke the chain. Find that transaction first. To add fee
+funds, send new UTXOs to the fee address (a larger top-up joins the batch when the fee change cannot pay alone).
+`ALERT: the bridging address cannot pay the batch without a dust remainder` is a stuck state: it clears with a new
+deposit (preferred). A manual top-up of the bridging address clears it too, but the bridge does not track it in
+`ChainTokens`, so it breaks the accounting of the bridging address; wait for a deposit when you can.
+
 **Node credentials.** Use the node's cookie file: `--btc-node-auth cookie:/path/to/.cookie`. `user:password` given on the
 command line ends up in shell history; pass it as `--btc-node-auth env:VARIABLE` or with `--btc-node-auth-file <path>`
 instead. Whatever the source, a `user:password` is written in plain text into the generated configs, so
