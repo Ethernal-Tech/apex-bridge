@@ -110,7 +110,9 @@ func TestSolanaChain_GenerateBatchTransaction(t *testing.T) {
 		}
 
 		dbMock.On("GetLatestBlockPoint").Return(latestBlockPoint, nil).Once()
-		dbMock.On("GetBlockhashBySlot", roundedSlot).Return(solana.Hash(solanaHash.PublicKey()), nil).Once()
+		dbMock.On("GetBlockBySlot", roundedSlot).Return(solanaTrackerStore.BlockPoint{
+			BlockSlot: roundedSlot, BlockHash: solana.Hash(solanaHash.PublicKey()),
+		}, nil).Once()
 
 		confirmedTransactions := make([]eth.ConfirmedTransaction, 1)
 		confirmedTransactions[0] = eth.ConfirmedTransaction{
@@ -149,7 +151,13 @@ func TestSolanaChain_GenerateBatchTransaction(t *testing.T) {
 		}
 
 		dbMock.On("GetLatestBlockPoint").Return(latestBlockPoint, nil).Once()
-		dbMock.On("GetBlockhashBySlot", roundedSlot).Return(expectedBlockhash, nil).Once()
+		// the rounded slot was skipped, so the store walks back to the block before it: the
+		// expiry counts from that block's slot, the one the oracle finds by the blockhash
+		blockSlot := roundedSlot - 1
+
+		dbMock.On("GetBlockBySlot", roundedSlot).Return(solanaTrackerStore.BlockPoint{
+			BlockSlot: blockSlot, BlockHash: expectedBlockhash,
+		}, nil).Once()
 
 		confirmedTransactions := []eth.ConfirmedTransaction{
 			{
@@ -179,10 +187,11 @@ func TestSolanaChain_GenerateBatchTransaction(t *testing.T) {
 		require.NoError(t, err)
 
 		payload := sendtx.SolanaPayload{
-			Blockhash: [32]byte(expectedBlockhash),
-			Receivers: receivers,
-			BatchID:   batchNonceID,
-			FeeAmount: feeAmount.Uint64(),
+			Blockhash:  [32]byte(expectedBlockhash),
+			Receivers:  receivers,
+			BatchID:    batchNonceID,
+			FeeAmount:  feeAmount.Uint64(),
+			ExpirySlot: blockSlot + sco.config.BatchTTL(),
 		}
 		expectedRaw, err := payload.Marshal()
 		require.NoError(t, err)
@@ -229,7 +238,7 @@ func TestSolanaChain_GenerateBatchTransaction(t *testing.T) {
 		}
 
 		dbMock.On("GetLatestBlockPoint").Return(latestBlockPoint, nil).Once()
-		dbMock.On("GetBlockhashBySlot", mock.Anything).Return(solana.Hash{}, nil).Once()
+		dbMock.On("GetBlockBySlot", mock.Anything).Return(solanaTrackerStore.BlockPoint{}, nil).Once()
 
 		confirmedTransactions := []eth.ConfirmedTransaction{
 			{
@@ -290,7 +299,7 @@ func TestSolanaChain_GenerateBatchTransaction(t *testing.T) {
 			BlockSlot: slotNumber,
 		}
 		dbMock.On("GetLatestBlockPoint").Return(latestBlockPoint, nil).Once()
-		dbMock.On("GetBlockhashBySlot", roundedSlot).Return(solana.Hash{}, expectedErr).Once()
+		dbMock.On("GetBlockBySlot", roundedSlot).Return(solanaTrackerStore.BlockPoint{}, expectedErr).Once()
 
 		confirmedTransactions := []eth.ConfirmedTransaction{
 			{
@@ -382,7 +391,7 @@ func TestSolanaChain_SignBatchTransaction(t *testing.T) {
 			BlockSlot: slotNumber,
 		}
 		dbMock.On("GetLatestBlockPoint").Return(latestBlockPoint, nil).Once()
-		dbMock.On("GetBlockhashBySlot", roundedSlot).Return(solana.Hash(blockHashKey.PublicKey()), nil).Once()
+		dbMock.On("GetBlockBySlot", roundedSlot).Return(solanaTrackerStore.BlockPoint{BlockSlot: roundedSlot, BlockHash: solana.Hash(blockHashKey.PublicKey())}, nil).Once()
 
 		confirmed := []eth.ConfirmedTransaction{
 			{

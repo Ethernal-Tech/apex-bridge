@@ -86,18 +86,20 @@ func (sco *SolanaChainOperations) GenerateBatchTransaction(
 		return nil, err
 	}
 
-	blockHash, err := sco.getBlockhashBySlot(slotNumber)
+	block, err := sco.getBlockBySlot(slotNumber)
 	if err != nil {
 		return nil, err
 	}
 
-	sco.logger.Debug("blockHash chosen for batch", "blockHash", blockHash, "slot", slotNumber)
+	sco.logger.Debug("block chosen for batch", "blockHash", block.BlockHash, "blockSlot", block.BlockSlot,
+		"slot", slotNumber)
 
 	payload := sendtx.SolanaPayload{
-		Blockhash: [32]byte(blockHash),
-		Receivers: receivers,
-		FeeAmount: feeAmount.Uint64(),
-		BatchID:   batchNonceID,
+		Blockhash:  [32]byte(block.BlockHash),
+		Receivers:  receivers,
+		FeeAmount:  feeAmount.Uint64(),
+		BatchID:    batchNonceID,
+		ExpirySlot: block.BlockSlot + sco.config.BatchTTL(),
 	}
 
 	payloadBytes, err := payload.Marshal()
@@ -165,26 +167,26 @@ func (sco *SolanaChainOperations) Submit(
 	return err
 }
 
-func (sco *SolanaChainOperations) getBlockhashBySlot(slot uint64) (solana.Hash, error) {
+func (sco *SolanaChainOperations) getBlockBySlot(slot uint64) (solanaTrackerStore.BlockPoint, error) {
 	shouldWaitError := func(slot uint64, err error) bool {
 		return strings.Contains(err.Error(), fmt.Sprintf("slot %d has not been processed yet", slot))
 	}
 
 	for {
-		blockhash, err := sco.db.GetBlockhashBySlot(slot)
+		block, err := sco.db.GetBlockBySlot(slot)
 		if err != nil {
 			if shouldWaitError(slot, err) {
 				time.Sleep(400 * time.Millisecond)
 
-				sco.logger.Debug("retrying to get blockhash", "slot", slot)
+				sco.logger.Debug("retrying to get block", "slot", slot)
 
 				continue
 			}
 
-			return solana.Hash{}, err
+			return solanaTrackerStore.BlockPoint{}, err
 		}
 
-		return blockhash, nil
+		return block, nil
 	}
 }
 
