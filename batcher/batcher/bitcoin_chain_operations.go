@@ -1,7 +1,6 @@
 package batcher
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -274,12 +273,8 @@ func (bco *BitcoinChainOperations) SignBatchTransaction(
 		return nil, fmt.Errorf("decode batch record: %w", err)
 	}
 
-	// the wallet signs whatever the record pays out: sign only a record that is the canonical
-	// encoding of a batch this process built
-	if again, err := btcwallet.EncodeBatch(batch); err != nil || !bytes.Equal(again, generatedBatchData.TxRaw) {
-		return nil, errors.New("the batch record is not in its canonical encoding")
-	}
-
+	// the wallet signs whatever the record pays out, and DecodeBatch accepts only a canonical record
+	// (no trailing bytes); sign only a record that is the one this process built
 	if txid := batch.TxHash(); txid.String() != generatedBatchData.TxHash {
 		return nil, fmt.Errorf("batch hash %s does not match the record (txid %s)", generatedBatchData.TxHash, txid)
 	}

@@ -17,6 +17,12 @@ build: check-go check-git
 unit-test: check-go
 	go test -tags testenv -race -shuffle=on -coverprofile coverage.out -timeout 20m `go list ./... | grep -v e2e`	
 
+.PHONY: bitcoin-regtest-test
+# Builds Bitcoin batches from the UTXOs a real regtest bitcoind produced and has the node check them.
+# Needs bitcoind (Bitcoin Core >= 29): set BITCOIND_BINARY or put it in PATH.
+bitcoin-regtest-test: check-go
+	go test -tags "testenv integration" -count=1 -run Integration -timeout 10m ./batcher/batcher/
+
 .PHONY: check-lint
 check-lint:
 	@which golangci-lint > /dev/null || (echo "golangci-lint is not installed. Please install and try again."; exit 1)
