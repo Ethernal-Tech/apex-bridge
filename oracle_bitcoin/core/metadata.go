@@ -39,6 +39,10 @@ type RefundBridgingRequestBtcMetadata struct {
 	SenderAddr         string                                  `json:"s"`
 	DestinationChainID string                                  `json:"d"`
 	Transactions       []BridgingRequestBtcMetadataTransaction `json:"tx"`
+	// BridgingFee and OperationFee are the fees of the bridging request the refund replaces, when
+	// there was one (wei). The refund tracks them at the source even when the path is untracked.
+	BridgingFee  *big.Int `json:"fa,omitempty"`
+	OperationFee *big.Int `json:"of,omitempty"`
 }
 
 type BatchExecutedBtcMetadata struct {

@@ -8,12 +8,9 @@ import (
 	cardanotx "github.com/Ethernal-Tech/apex-bridge/cardano"
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
-	btcutils "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/utils"
 	oChain "github.com/Ethernal-Tech/apex-bridge/oracle_common/chain"
 	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	oUtils "github.com/Ethernal-Tech/apex-bridge/oracle_common/utils"
-	"github.com/Ethernal-Tech/bitcoin-infrastructure/txbuilder"
-	"github.com/Ethernal-Tech/bitcoin-infrastructure/wallet"
 	cardanowallet "github.com/Ethernal-Tech/cardano-infrastructure/wallet"
 	goEthCommon "github.com/ethereum/go-ethereum/common"
 	"github.com/hashicorp/go-hclog"
@@ -49,7 +46,10 @@ type bridgingPlan struct {
 	receiverAmount *big.Int
 	// bridgingFee is the fee of the note plus the rounding remainder (and the amount of a fee
 	// address receiver).
-	bridgingFee  *big.Int
+	bridgingFee *big.Int
+	// noteFee is the fee of the note (plus the amount of a fee receiver): the part of the fee the
+	// minimum bridging fee is checked on.
+	noteFee      *big.Int
 	operationFee *big.Int
 }
 
@@ -120,6 +120,11 @@ func (p *BridgingRequestedProcessorImpl) validate(
 
 	if metadata.DestinationChainID == tx.OriginChainID {
 		return nil, fmt.Errorf("destination chain is the origin chain: %v", metadata.DestinationChainID)
+	}
+
+	// a bitcoin destination (bitcoin to bitcoin) is not supported: the oracle does not credit it
+	if destChain.Bitcoin != nil {
+		return nil, fmt.Errorf("bitcoin destination is not supported: %v", metadata.DestinationChainID)
 	}
 
 	destInfo, err := oUtils.GetDestChainInfoResult(metadata.DestinationChainID, destChain, appConfig)
@@ -197,11 +202,15 @@ func (p *BridgingRequestedProcessorImpl) validateReceiver(
 	receiver := plan.receiver
 	plan.receiverAmount = new(big.Int).Set(receiver.Amount)
 	plan.bridgingFee = new(big.Int).Set(metadata.BridgingFee)
+	// the minimum bridging fee is checked on the fee of the note (and on the amount of a fee
+	// receiver, which is a fee too), never on the rounding remainder added below
+	plan.noteFee = new(big.Int).Set(metadata.BridgingFee)
 
 	if oUtils.NormalizeAddr(receiver.Address) == oUtils.NormalizeAddr(plan.destInfo.FeeAddress) {
 		// the amount is a fee: nothing is paid to a receiver
 		plan.isFeeReceiver = true
 		plan.bridgingFee.Add(plan.bridgingFee, receiver.Amount)
+		plan.noteFee.Add(plan.noteFee, receiver.Amount)
 		plan.receiverAmount = big.NewInt(0)
 
 		return nil
@@ -228,42 +237,11 @@ func (p *BridgingRequestedProcessorImpl) validateReceiver(
 			return fmt.Errorf("found an invalid receiver addr in metadata. metadata: %v, receiver: %v",
 				metadata, receiver)
 		}
-	case plan.destChain.Bitcoin != nil:
-		return validateReceiverBitcoin(receiver.Address, receiver.Amount, plan.destChain.Bitcoin)
 	default:
 		return fmt.Errorf("invalid destination chain config")
 	}
 
 	return nil
-}
-
-func validateReceiverBitcoin(addr string, amountWei *big.Int, config *oCore.BitcoinChainConfig) error {
-	network, err := btcutils.Network(config)
-	if err != nil {
-		return err
-	}
-
-	if !common.IsValidBitcoinAddress(addr, network) {
-		return fmt.Errorf("found an invalid bitcoin receiver addr: %q", addr)
-	}
-
-	script, err := wallet.PkScriptFromAddress(addr, network)
-	if err != nil {
-		return err
-	}
-
-	sats, err := common.WeiToSats(amountWei)
-	if err != nil {
-		return fmt.Errorf("receiver amount is not a whole number of satoshis: %w", err)
-	}
-
-	if !sats.IsInt64() {
-		return fmt.Errorf("receiver amount out of range: %v", sats)
-	}
-
-	// the batch builder applies the same rule to every payout, so a request that passes here
-	// cannot make a batch that fails to build
-	return txbuilder.ValidateOutput(script, sats.Int64())
 }
 
 // validateReceiverCardano checks the address and rounds the amount to what a 6 decimal chain
@@ -312,6 +290,12 @@ func (p *BridgingRequestedProcessorImpl) validateReceiverCardano(
 	return nil
 }
 
+// validateAmounts applies the amount rules:
+//   - the minimum amount is checked on the delivered amount (after the Cardano rounding);
+//   - the minimum bridging fee is checked on the fee of the note alone;
+//   - the per transfer cap is checked on the paid value V, in satoshis (the chain's own cap) and
+//     in wei (the shared cap);
+//   - V is exactly amount + bridging fee + operation fee as written in the note.
 func (p *BridgingRequestedProcessorImpl) validateAmounts(
 	tx *core.BitcoinTx, metadata *core.BridgingRequestBtcMetadata, plan *bridgingPlan, appConfig *oCore.AppConfig,
 ) error {
@@ -327,15 +311,9 @@ func (p *BridgingRequestedProcessorImpl) validateAmounts(
 		if plan.receiverAmount.Cmp(minAmount) < 0 {
 			return fmt.Errorf("receiver amount %v is below minimum allowed %v: %v", plan.receiverAmount, minAmount, metadata)
 		}
-
-		// per transfer cap, on what the user asked to bridge
-		maxAmount := appConfig.BridgingSettings.MaxAmountAllowedToBridge
-		if maxAmount != nil && maxAmount.Sign() > 0 && receiver.Amount.Cmp(maxAmount) > 0 {
-			return fmt.Errorf("receiver amount %v greater than maximum allowed: %v", receiver.Amount, maxAmount)
-		}
 	}
 
-	if plan.bridgingFee.Cmp(plan.srcConfig.MinFeeForBridging) < 0 {
+	if plan.noteFee.Cmp(plan.srcConfig.MinFeeForBridging) < 0 {
 		return fmt.Errorf("bridging fee in metadata is less than minimum: %v", metadata)
 	}
 
@@ -347,6 +325,31 @@ func (p *BridgingRequestedProcessorImpl) validateAmounts(
 	if tx.Value == nil || tx.Value.Cmp(expected) != 0 {
 		return fmt.Errorf("tx value is not equal to receiver amount + bridging fee + operation fee: expected %v but got %v",
 			expected, tx.Value)
+	}
+
+	return validateCap(tx.Value, plan.srcConfig, appConfig)
+}
+
+// validateCap checks the paid value against the per transfer caps: the per chain cap in satoshis
+// (required) and the shared cap in wei when it is set.
+func validateCap(paidWei *big.Int, config *oCore.BitcoinChainConfig, appConfig *oCore.AppConfig) error {
+	paidSats, err := common.WeiToSats(paidWei)
+	if err != nil {
+		return fmt.Errorf("paid value is not a whole number of satoshis: %w", err)
+	}
+
+	if config.MaxAmountAllowedToBridgeSats == 0 {
+		return fmt.Errorf("chain %s has no maximum amount allowed to bridge", config.ChainID)
+	}
+
+	if !paidSats.IsUint64() || paidSats.Uint64() > config.MaxAmountAllowedToBridgeSats {
+		return fmt.Errorf("paid value %v sat is greater than the maximum allowed: %d sat",
+			paidSats, config.MaxAmountAllowedToBridgeSats)
+	}
+
+	maxAmount := appConfig.BridgingSettings.MaxAmountAllowedToBridge
+	if maxAmount != nil && maxAmount.Sign() > 0 && paidWei.Cmp(maxAmount) > 0 {
+		return fmt.Errorf("paid value %v is greater than the maximum allowed: %v", paidWei, maxAmount)
 	}
 
 	return nil

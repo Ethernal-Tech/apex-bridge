@@ -11,6 +11,7 @@ import (
 	"github.com/Ethernal-Tech/apex-bridge/eth"
 	bitcoinCore "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
 	oracleCommon "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
+	"github.com/Ethernal-Tech/apex-bridge/telemetry"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
 	"github.com/hashicorp/go-hclog"
 )
@@ -51,6 +52,7 @@ func NewConfirmedBlocksSubmitter(
 
 		if point != nil && point.Height > 0 && latestInfo.BlockNumOrSlot < uint64(point.Height) {
 			latestInfo.BlockNumOrSlot = uint64(point.Height)
+			latestInfo.Submitted = true
 			latestInfo.CounterEmpty = 0
 		}
 	}
@@ -84,10 +86,10 @@ func (bs *ConfirmedBlocksSubmitterImpl) Start(ctx context.Context) {
 }
 
 func (bs *ConfirmedBlocksSubmitterImpl) execute() error {
-	// BlockNumOrSlot is the last submitted height; nothing is submitted before height 0, so the
-	// first block to submit is the first one the indexer stores.
+	// BlockNumOrSlot is the last submitted height once anything was submitted (also at height 0);
+	// before that the first block to submit is the first one the indexer stores.
 	from := bs.latestInfo.BlockNumOrSlot
-	if from != 0 {
+	if bs.latestInfo.Submitted || from != 0 {
 		from++
 	}
 
@@ -148,6 +150,7 @@ func (bs *ConfirmedBlocksSubmitterImpl) getBlocksToSubmit(from uint64) (
 
 		if len(block.TxIDs) == 0 {
 			latestInfo.BlockNumOrSlot = height
+			latestInfo.Submitted = true
 			latestInfo.CounterEmpty++
 
 			threshold, ok := bs.appConfig.Bridge.SubmitConfig.EmptyBlocksThreshold[bs.chainID]
@@ -164,18 +167,24 @@ func (bs *ConfirmedBlocksSubmitterImpl) getBlocksToSubmit(from uint64) (
 				continue
 			}
 		} else {
-			allProcessed, err := bs.checkIfBlockIsProcessed(block.TxIDs)
+			waitingFor, err := bs.checkIfBlockIsProcessed(block.TxIDs)
 			if err != nil {
 				return result, latestInfo, err
-			} else if !allProcessed {
-				latestInfo.CounterEmpty = 0
+			} else if waitingFor != nil {
+				// do not submit any more block until this block is fully processed. A tx that stays
+				// unprocessed (a tagged spend the bridge has not reached, a tx the receiver defers) holds
+				// the chain here, so it is made visible. CounterEmpty keeps the empty blocks before it.
+				bs.logger.Warn("A confirmed block waits for an unprocessed tx",
+					"chainID", bs.chainID, "height", height, "txID", waitingFor.String())
+				telemetry.UpdateOracleBitcoinAlertCounter(bs.chainID, telemetry.BitcoinAlertBlockWaitsForTx)
 
-				break // do not submit any more block until this block is fully processed
+				break
 			}
 		}
 
 		latestInfo.CounterEmpty = 0
 		latestInfo.BlockNumOrSlot = height
+		latestInfo.Submitted = true
 
 		result = append(result, eth.CardanoBlock{
 			BlockSlot: new(big.Int).SetUint64(height),
@@ -186,20 +195,21 @@ func (bs *ConfirmedBlocksSubmitterImpl) getBlocksToSubmit(from uint64) (
 	return result, latestInfo, nil
 }
 
-func (bs *ConfirmedBlocksSubmitterImpl) checkIfBlockIsProcessed(txIDs []indexer.Hash) (bool, error) {
+// checkIfBlockIsProcessed returns the first tx of the block that is not processed yet, or nil.
+func (bs *ConfirmedBlocksSubmitterImpl) checkIfBlockIsProcessed(txIDs []indexer.Hash) (*indexer.Hash, error) {
 	for _, txID := range txIDs {
 		prTx, err := bs.oracleDB.GetProcessedTx(oracleCommon.DBTxID{
 			ChainID: bs.chainID,
 			DBKey:   txID[:],
 		})
 		if err != nil {
-			return false, fmt.Errorf("failed to check if tx %s is processed: %w", txID, err)
+			return nil, fmt.Errorf("failed to check if tx %s is processed: %w", txID, err)
 		}
 
 		if prTx == nil {
-			return false, nil
+			return &txID, nil
 		}
 	}
 
-	return true, nil
+	return nil, nil
 }

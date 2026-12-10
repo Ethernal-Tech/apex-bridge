@@ -15,12 +15,14 @@ type BitcoinTxsReceiverMock struct {
 
 var _ BitcoinTxsReceiver = (*BitcoinTxsReceiverMock)(nil)
 
-func (m *BitcoinTxsReceiverMock) NewUnprocessedTxs(originChainID string, txs []*indexer.Tx) ([]*indexer.Tx, error) {
+func (m *BitcoinTxsReceiverMock) NewUnprocessedTxs(
+	originChainID string, txs []*indexer.Tx, latestConfirmedHeight int64,
+) ([]*indexer.Tx, error) {
 	if m.NewUnprocessedTxsFn != nil {
 		return m.NewUnprocessedTxsFn(originChainID, txs)
 	}
 
-	args := m.Called(originChainID, txs)
+	args := m.Called(originChainID, txs, latestConfirmedHeight)
 
 	handled, _ := args.Get(0).([]*indexer.Tx)
 
@@ -47,6 +49,16 @@ func (m *BitcoinBridgeDataFetcherMock) FetchExpectedTx(chainID string) (*BridgeE
 	tx, _ := args.Get(0).(*BridgeExpectedBitcoinTx)
 
 	return tx, args.Error(1)
+}
+
+func (m *BitcoinBridgeDataFetcherMock) ResolveBatch(
+	chainID string, batchID uint64, txID Hash,
+) (BatchResolution, error) {
+	args := m.Called(chainID, batchID, txID)
+
+	resolution, _ := args.Get(0).(BatchResolution)
+
+	return resolution, args.Error(1)
 }
 
 type BitcoinBridgeSubmitterMock struct {

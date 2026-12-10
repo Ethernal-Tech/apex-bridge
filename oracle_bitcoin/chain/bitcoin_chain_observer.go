@@ -37,6 +37,8 @@ type BitcoinChainObserverImpl struct {
 	// newSource builds the node client; tests replace it.
 	newSource func(config *oCore.BitcoinChainConfig, network btccommon.Network, logger hclog.Logger) (nodeSource, error)
 
+	blockHook func(chainID string, confirmedHeight int64)
+
 	outboxMu sync.Mutex
 
 	mu       sync.Mutex
@@ -100,7 +102,8 @@ func (bo *BitcoinChainObserverImpl) Start() error {
 		return err
 	}
 
-	bo.logger.Debug("Starting bitcoin chain observer", "chainID", bo.config.ChainID, "node", bo.config.NodeRPC)
+	// the node endpoint is logged through String(), never as the struct: it holds credentials
+	bo.logger.Debug("Starting bitcoin chain observer", "chainID", bo.config.ChainID, "node", bo.config.NodeRPC.String())
 
 	source, err := bo.newSource(bo.config, network, bo.indexerLogger)
 	if err != nil {
@@ -222,7 +225,18 @@ func (bo *BitcoinChainObserverImpl) confirmedBlockHandler(block *indexer.Block, 
 	bo.logger.Info("Confirmed Block Handler invoked",
 		"chainID", bo.config.ChainID, "block", block.Hash, "height", block.Height, "block txs", len(blockTxs))
 
-	return bo.processOutbox()
+	err := bo.processOutbox()
+
+	if bo.blockHook != nil {
+		bo.blockHook(bo.config.ChainID, block.Height)
+	}
+
+	return err
+}
+
+// SetBlockHook sets a function called after every confirmed block is handled. Call it before Start.
+func (bo *BitcoinChainObserverImpl) SetBlockHook(hook func(chainID string, confirmedHeight int64)) {
+	bo.blockHook = hook
 }
 
 func (bo *BitcoinChainObserverImpl) processOutbox() error {
@@ -238,7 +252,15 @@ func (bo *BitcoinChainObserverImpl) processOutbox() error {
 		return nil
 	}
 
-	handled, err := bo.txsReceiver.NewUnprocessedTxs(bo.config.ChainID, txs)
+	latest := int64(indexer.BeforeGenesisHeight)
+
+	if point, err := bo.indexerDB.GetLatestConfirmedPoint(); err != nil {
+		return err
+	} else if point != nil {
+		latest = point.Height
+	}
+
+	handled, err := bo.txsReceiver.NewUnprocessedTxs(bo.config.ChainID, txs, latest)
 	if err != nil {
 		return err
 	}

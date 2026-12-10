@@ -49,6 +49,13 @@ func NewBitcoinOracle(
 	indexerDbs map[string]indexer.Database,
 	bridgingRequestStateUpdater common.BridgingRequestStateUpdater,
 ) (*OracleImpl, error) {
+	// the oracle refuses to start with a chain whose per transfer cap is not set
+	for _, chainConfig := range appConfig.BitcoinChains {
+		if err := chainConfig.ValidateOracleSettings(); err != nil {
+			return nil, err
+		}
+	}
+
 	db := &databaseaccess.BBoltDatabase{}
 	db.Init(boltDB, appConfig, typeRegister)
 
@@ -76,14 +83,6 @@ func NewBitcoinOracle(
 	)
 
 	txProcessors := btctxprocessor.NewTxProcessorsCollection(successProcessors)
-
-	bitcoinTxsReceiver := btctxprocessor.NewBtcTxsReceiver(
-		appConfig,
-		db,
-		txProcessors,
-		bridgingRequestStateUpdater,
-		logger.Named("bitcoin_txs_receiver"),
-	)
 
 	bitcoinStateProcessor := btctxprocessor.NewBtcStateProcessor(
 		ctx,
@@ -133,6 +132,18 @@ func NewBitcoinOracle(
 			appConfig.GetFeeMultisigAddress(chainID),
 		)
 
+		// one receiver per chain: it reads the tx store of the chain's indexer to recognise a spend of
+		// bridge funds by its outpoint
+		bitcoinTxsReceiver := btctxprocessor.NewBtcTxsReceiver(
+			appConfig,
+			db,
+			txProcessors,
+			bridgingRequestStateUpdater,
+			bridgeDataFetcher,
+			indexerDB,
+			logger.Named("bitcoin_txs_receiver_"+chainID),
+		)
+
 		bitcoinChainObserver, err := btc_chain.NewBitcoinChainObserver(
 			ctx,
 			bitcoinChainConfig,
@@ -145,6 +156,12 @@ func NewBitcoinOracle(
 		if err != nil {
 			return nil, err
 		}
+
+		staleMonitor := btctxprocessor.NewStaleExpectedTxsMonitor(
+			db, bitcoinChainConfig, logger.Named("bitcoin_oracle_"+chainID))
+		bitcoinChainObserver.SetBlockHook(func(chainID string, height int64) {
+			staleMonitor.OnConfirmedBlock(chainID, height)
+		})
 
 		bitcoinChainObservers = append(bitcoinChainObservers, bitcoinChainObserver)
 	}

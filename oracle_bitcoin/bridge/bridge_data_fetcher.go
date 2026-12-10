@@ -70,6 +70,62 @@ func (df *BitcoinBridgeDataFetcherImpl) FetchExpectedTx(chainID string) (*core.B
 	return nil, fmt.Errorf("failed to FetchExpectedTx from Bridge SC")
 }
 
+const (
+	batchStatusExecuted uint8 = 2 // ConstantsLib.EXECUTED of the bridge contract
+)
+
+// ResolveBatch tells what the bridge knows about batch batchID and the tx txID that carries its
+// tag. The oracle API of the bridge gives the raw transaction of the last batch only, so:
+//   - a batch id above the last one is not reached yet (BatchFuture);
+//   - for the last batch the transaction id is compared: another tx is BatchMismatch, the same one
+//     is BatchFinalised when the batch is executed already and BatchMatches otherwise;
+//   - an older batch can be told only by its status: executed is BatchFinalised (the id of the
+//     tx cannot be verified, which the caller records), anything else is BatchMismatch.
+func (df *BitcoinBridgeDataFetcherImpl) ResolveBatch(
+	chainID string, batchID uint64, txID core.Hash,
+) (core.BatchResolution, error) {
+	lastRaw, err := df.bridgeSC.GetRawTransactionFromLastBatch(df.ctx, chainID)
+	if err != nil {
+		return core.BatchFuture, fmt.Errorf("failed to get the last batch: %w", err)
+	}
+
+	if len(lastRaw) == 0 {
+		return core.BatchFuture, nil // no batch at all yet
+	}
+
+	last, err := ExpectedTxFromBatchRecord(chainID, lastRaw)
+	if err != nil {
+		return core.BatchFuture, err
+	}
+
+	lastMetadata, err := core.UnmarshalBtcMetadata[core.BatchExecutedBtcMetadata](last.Metadata)
+	if err != nil {
+		return core.BatchFuture, err
+	}
+
+	if batchID > lastMetadata.BatchNonceID {
+		return core.BatchFuture, nil
+	}
+
+	status, _, err := df.bridgeSC.GetBatchStatusAndTransactions(df.ctx, chainID, batchID)
+	if err != nil {
+		return core.BatchFuture, fmt.Errorf("failed to get the status of batch %d: %w", batchID, err)
+	}
+
+	if batchID == lastMetadata.BatchNonceID && last.Hash != txID {
+		return core.BatchMismatch, nil
+	}
+
+	switch {
+	case status == batchStatusExecuted:
+		return core.BatchFinalised, nil
+	case batchID == lastMetadata.BatchNonceID:
+		return core.BatchMatches, nil
+	default:
+		return core.BatchMismatch, nil
+	}
+}
+
 // ExpectedTxFromBatchRecord builds the expected tx of a compact batch record: InnerActionHash is
 // the txid of the batch transaction.
 func ExpectedTxFromBatchRecord(chainID string, record []byte) (*core.BridgeExpectedBitcoinTx, error) {

@@ -83,12 +83,24 @@ func (p *RefundRequestProcessorImpl) addRefundRequestClaim(
 
 	// the whole paid value goes back to the sender (less the bridging fee the batcher keeps), and
 	// is tracked on the source chain only when the requested bridging path tracks its currency
-	originAmount := big.NewInt(0)
+	// (the same rule as the source total of a bridging claim: the fees are always tracked, the
+	// rest only on a tracked path)
+	originAmount := new(big.Int)
 
 	if tokenPair, err := oUtils.GetTokenPair(
 		chainConfig.DestinationChains, chainConfig.ChainID, metadata.DestinationChainID, currencyID,
 	); err == nil && tokenPair.TrackSourceToken {
-		originAmount = new(big.Int).Set(tx.Value)
+		originAmount.Set(tx.Value)
+	} else {
+		for _, fee := range []*big.Int{metadata.BridgingFee, metadata.OperationFee} {
+			if fee != nil && fee.Sign() > 0 {
+				originAmount.Add(originAmount, fee)
+			}
+		}
+
+		if originAmount.Cmp(tx.Value) > 0 {
+			originAmount.Set(tx.Value)
+		}
 	}
 
 	claim := oCore.RefundRequestClaim{

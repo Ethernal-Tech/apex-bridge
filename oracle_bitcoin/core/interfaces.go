@@ -51,11 +51,42 @@ type BitcoinTxsReceiver interface {
 	// NewUnprocessedTxs returns the transactions that are fully handled (stored as relevant or
 	// processed, or deliberately ignored) and may be marked processed in the indexer outbox. A
 	// transaction that cannot be classified yet is left out and offered again.
-	NewUnprocessedTxs(originChainID string, txs []*indexer.Tx) (handled []*indexer.Tx, err error)
+	// latestConfirmedHeight is the height of the latest confirmed block: it bounds how long a tx
+	// that waits for the bridge is kept in the outbox.
+	NewUnprocessedTxs(originChainID string, txs []*indexer.Tx, latestConfirmedHeight int64) (
+		handled []*indexer.Tx, err error)
+}
+
+// BatchResolution is what the bridge says about the batch a spend of bridge UTXOs claims to be.
+type BatchResolution int
+
+const (
+	// BatchFuture: the bridge has not reached the batch id yet (or has no batch at all).
+	BatchFuture BatchResolution = iota
+	// BatchMatches: the batch exists, its transaction id is the one of the tx and it is not
+	// finalised on the bridge yet.
+	BatchMatches
+	// BatchFinalised: the batch is already executed on the bridge; nothing is left to claim.
+	BatchFinalised
+	// BatchMismatch: the batch exists and the tx is not its transaction, or the batch cannot be
+	// verified (an older batch that is not executed).
+	BatchMismatch
+)
+
+// BitcoinBatchResolver asks the bridge about a batch by id; txID is the id of the tx that carries
+// the batch tag.
+type BitcoinBatchResolver interface {
+	ResolveBatch(chainID string, batchID uint64, txID Hash) (BatchResolution, error)
+}
+
+// TxLookup reads a stored tx of the indexer by txid (indexer.StorageHandler implements it).
+type TxLookup interface {
+	GetTx(txid indexer.Hash) (*indexer.Tx, error)
 }
 
 type BitcoinBridgeDataFetcher interface {
 	oCore.BridgeDataFetcher
+	BitcoinBatchResolver
 	FetchExpectedTx(chainID string) (*BridgeExpectedBitcoinTx, error)
 }
 

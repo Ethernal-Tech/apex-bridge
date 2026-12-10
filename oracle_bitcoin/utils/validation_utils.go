@@ -51,6 +51,16 @@ func MinFeeForBridgingSats(config *oCore.BitcoinChainConfig) (*big.Int, error) {
 	return common.WeiToSats(config.MinFeeForBridging)
 }
 
+// MinHotWalletIncrementSats is the least value of a fund deposit in satoshis: the configured one,
+// or the minimum bridging fee when it is not set.
+func MinHotWalletIncrementSats(config *oCore.BitcoinChainConfig) (*big.Int, error) {
+	if config.MinHotWalletIncrementSats > 0 {
+		return new(big.Int).SetUint64(config.MinHotWalletIncrementSats), nil
+	}
+
+	return MinFeeForBridgingSats(config)
+}
+
 // ValidateRefundTarget checks that a refund of valueWei, less the minimum bridging fee, can be
 // paid to addr: the address is valid on the network, its script is of a standard class and the
 // refunded amount is above the dust limit of that class.
