@@ -244,7 +244,9 @@ func NewValidatorComponents(
 
 	batcherManager, err := batchermanager.NewBatcherManager(
 		ctx, batcherConfig, secretsManager, bridgeSmartContract,
-		cardanoIndexerDbs, ethIndexerDbs, solanaIndexerDbs, bridgingRequestStateManager, bridgingAddressesManager,
+		cardanoIndexerDbs, ethIndexerDbs, solanaIndexerDbs,
+		nil, // Bitcoin indexer DBs: wired together with the Bitcoin oracle (touchpoint D6)
+		bridgingRequestStateManager, bridgingAddressesManager,
 		bridgingAddressesCoordinator, logger.Named("batcher"))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create batcher manager: %w", err)

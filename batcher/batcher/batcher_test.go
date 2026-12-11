@@ -476,8 +476,8 @@ func TestBatcherExecuteMix(t *testing.T) {
 			bridgingAddressesCoordinatorMock,
 			hclog.NewNullLogger())
 		b.lastBatch = lastBatchData{
-			id:     1,
-			txHash: txHash,
+			id:  1,
+			key: txHash,
 		}
 
 		batchID, err := b.execute(ctx)

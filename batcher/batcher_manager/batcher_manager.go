@@ -32,6 +32,7 @@ func NewBatcherManager(
 	cardanoIndexerDbs map[string]indexer.Database,
 	ethIndexerDbs map[string]eventTrackerStore.EventTrackerStore,
 	solanaIndexerDbs map[string]solanaTrackerStore.StorageHandler,
+	bitcoinIndexerDbs map[string]batcher.BitcoinIndexerStore,
 	bridgingRequestStateUpdater common.BridgingRequestStateUpdater,
 	bridgingAddressesManager common.BridgingAddressesManager,
 	bridgingAddressesCoordinator common.BridgingAddressesCoordinator,
@@ -72,6 +73,18 @@ func NewBatcherManager(
 				SolanaIndexerDB: solanaIndexerDbs,
 				SecretsManager:  secretsManager,
 				Logger:          logger,
+			})
+			if err != nil {
+				return nil, err
+			}
+		case common.ChainTypeBitcoinStr:
+			operations, err = getBitcoinOperations(GetBitcoinOpsParams{
+				Config:              chainConfig,
+				ChainIDConverter:    config.ChainIDConverter,
+				BitcoinIndexerDBs:   bitcoinIndexerDbs,
+				SecretsManager:      secretsManager,
+				BridgeSmartContract: bridgeSmartContract,
+				Logger:              chainLogger,
 			})
 			if err != nil {
 				return nil, err
@@ -126,6 +139,15 @@ type GetSolanaOpsParams struct {
 	SecretsManager     secrets.SecretsManager
 	TxProviderEndpoint string
 	Logger             hclog.Logger
+}
+
+type GetBitcoinOpsParams struct {
+	Config              core.ChainConfig
+	ChainIDConverter    *common.ChainIDConverter
+	BitcoinIndexerDBs   map[string]batcher.BitcoinIndexerStore
+	SecretsManager      secrets.SecretsManager
+	BridgeSmartContract eth.IBridgeSmartContract
+	Logger              hclog.Logger
 }
 
 func getCardanoOperations(params GetCardanoOpsParams) (core.ChainOperations, error) {
@@ -185,6 +207,30 @@ func getSolanaOperations(params GetSolanaOpsParams) (core.ChainOperations, error
 		db,
 		params.SecretsManager,
 		params.Config.ChainID,
+		params.Logger,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	return operations, nil
+}
+
+func getBitcoinOperations(params GetBitcoinOpsParams) (core.ChainOperations, error) {
+	chainID := params.Config.ChainID
+
+	db, exists := params.BitcoinIndexerDBs[chainID]
+	if !exists {
+		return nil, fmt.Errorf("database not exists for chain: %s", chainID)
+	}
+
+	operations, err := batcher.NewBitcoinChainOperations(
+		params.Config.ChainSpecific,
+		params.ChainIDConverter,
+		db,
+		params.SecretsManager,
+		chainID,
+		params.BridgeSmartContract,
 		params.Logger,
 	)
 	if err != nil {
