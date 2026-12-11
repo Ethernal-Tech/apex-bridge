@@ -52,8 +52,8 @@ github.com/DataDog/sketches-go v1.4.8 h1:pFk9BNn+Rzv8IMIoPUttoOpOr3bJOqU3P6EP5wK
 github.com/DataDog/sketches-go v1.4.8/go.mod h1:a/wjRUqzqtGS8qRHRPDCs4EAQfmvPDZGDlMIF5mxXOE=
 github.com/DataDog/zstd v1.5.8-0.20260421145859-31a7e515a571 h1:zDAogP70WYpLD6MiIjQ9tHZYmkfbFcsfGb26CMf99To=
 github.com/DataDog/zstd v1.5.8-0.20260421145859-31a7e515a571/go.mod h1:oyU0k4j1rV2Cxqy/hdGZzmVg3nJtHahZBImIK9ejcDA=
-github.com/Ethernal-Tech/bitcoin-infrastructure v0.0.0-20261211030104-cf58f1fe8070 h1:WW0WpNLCon46SglL5QWi406WdOw3e2XKgV3NC6eSIU8=
-github.com/Ethernal-Tech/bitcoin-infrastructure v0.0.0-20261211030104-cf58f1fe8070/go.mod h1:qTBM0NxQb9x0f9AbwgEAI7u05VoI9P/+z3njhS7mYs4=
+github.com/Ethernal-Tech/bitcoin-infrastructure v0.0.0-20261211100346-e94e2f4c3473 h1:/GZGQZ3SXKcYhXA43JjutqJnokK0DHGI6WzoifnDirk=
+github.com/Ethernal-Tech/bitcoin-infrastructure v0.0.0-20261211100346-e94e2f4c3473/go.mod h1:qTBM0NxQb9x0f9AbwgEAI7u05VoI9P/+z3njhS7mYs4=
 github.com/Ethernal-Tech/blockchain-event-tracker v0.0.0-20261023113908-ed976452bc2d h1:yJp+jYFHGiPrFf8EmjI/kJOg5SrQ8peW6JDO86sLDKI=
 github.com/Ethernal-Tech/blockchain-event-tracker v0.0.0-20261023113908-ed976452bc2d/go.mod h1:PVyFIDYImtT8fzpX5Q9xLi0TqAVENf5oif0uxvBQbXU=
 github.com/Ethernal-Tech/bn256 v0.0.0-20240711150404-47c82e53dd19 h1:a96KsZz67W/Nn6Kx55A4eaMngFNsm5A5A6MRYF2xu8U=
