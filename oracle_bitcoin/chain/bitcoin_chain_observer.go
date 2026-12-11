@@ -1,0 +1,411 @@
+package chain
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/Ethernal-Tech/apex-bridge/common"
+	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
+	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
+	btccommon "github.com/Ethernal-Tech/bitcoin-infrastructure/common"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/provider"
+	"github.com/hashicorp/go-hclog"
+)
+
+const syncerStartRetryDelay = 5 * time.Second
+
+// nodeSource is the node the indexer follows. *provider.BitcoindClient implements it.
+type nodeSource = indexer.ChainSource
+
+// BitcoinChainObserverImpl runs the bitcoin-infrastructure indexer on the bridging and fee
+// addresses of a chain and hands every confirmed tx to the txs receiver. A watchdog restarts the
+// indexer when it stops making progress. The indexer database is owned by the caller (the batcher
+// reads it too), so the observer never closes it.
+type BitcoinChainObserverImpl struct {
+	ctx                 context.Context
+	config              *oCore.BitcoinChainConfig
+	addressesOfInterest []string
+	indexerDB           indexer.Database
+	txsReceiver         core.BitcoinTxsReceiver
+	indexerLogger       hclog.Logger
+	logger              hclog.Logger
+
+	blockHook func(chainID string, confirmedHeight int64)
+
+	outboxMu sync.Mutex
+
+	mu       sync.Mutex
+	source   nodeSource
+	syncer   *indexer.BlockSyncer
+	disposed bool
+	closedCh chan struct{}
+	// lastHeight is the latest confirmed height the watchdog saw.
+	lastHeight int64
+}
+
+var _ core.BitcoinChainObserver = (*BitcoinChainObserverImpl)(nil)
+
+func NewBitcoinChainObserver(
+	ctx context.Context,
+	config *oCore.BitcoinChainConfig,
+	addressesOfInterest []string,
+	txsReceiver core.BitcoinTxsReceiver,
+	indexerDB indexer.Database,
+	indexerLogger hclog.Logger,
+	logger hclog.Logger,
+) (*BitcoinChainObserverImpl, error) {
+	if _, err := btccommon.ParseNetwork(config.Network); err != nil {
+		return nil, fmt.Errorf("chain %s: %w", config.ChainID, err)
+	}
+
+	if len(addressesOfInterest) == 0 {
+		return nil, fmt.Errorf("chain %s: no addresses of interest", config.ChainID)
+	}
+
+	return &BitcoinChainObserverImpl{
+		ctx:                 ctx,
+		config:              config,
+		addressesOfInterest: addressesOfInterest,
+		indexerDB:           indexerDB,
+		txsReceiver:         txsReceiver,
+		indexerLogger:       indexerLogger,
+		logger:              logger,
+		closedCh:            make(chan struct{}),
+		lastHeight:          int64(indexer.BeforeGenesisHeight),
+	}, nil
+}
+
+func newBitcoindSource(
+	config *oCore.BitcoinChainConfig, network btccommon.Network, logger hclog.Logger,
+) (nodeSource, error) {
+	return provider.NewBitcoindClient(provider.BitcoindConfig{
+		URL:        config.NodeRPC.URL,
+		User:       config.NodeRPC.User,
+		Password:   config.NodeRPC.Password,
+		CookieFile: config.NodeRPC.CookieFile,
+		Network:    network,
+		Logger:     logger,
+	})
+}
+
+func (bo *BitcoinChainObserverImpl) Start() error {
+	network, err := btccommon.ParseNetwork(bo.config.Network)
+	if err != nil {
+		return err
+	}
+
+	// the node endpoint is logged through String(), never as the struct: it holds credentials
+	bo.logger.Debug("Starting bitcoin chain observer", "chainID", bo.config.ChainID, "node", bo.config.NodeRPC.String())
+
+	source, err := newBitcoindSource(bo.config, network, bo.indexerLogger)
+	if err != nil {
+		return fmt.Errorf("failed to create the node client of chain %s: %w", bo.config.ChainID, err)
+	}
+
+	bo.mu.Lock()
+	bo.source = source
+	bo.mu.Unlock()
+
+	// txs confirmed before a restart that were not processed
+	if err := bo.processOutbox(); err != nil {
+		bo.logger.Error("Failed to process the unprocessed confirmed txs", "chainID", bo.config.ChainID, "err", err)
+	}
+
+	syncer, err := bo.newSyncer()
+	if err != nil {
+		return err
+	}
+
+	bo.setSyncer(syncer)
+
+	go bo.startSyncer(syncer)
+	go bo.watch()
+
+	return nil
+}
+
+func (bo *BitcoinChainObserverImpl) Dispose() error {
+	bo.mu.Lock()
+	defer bo.mu.Unlock()
+
+	if bo.disposed {
+		return nil
+	}
+
+	bo.disposed = true
+
+	close(bo.closedCh)
+
+	if bo.syncer != nil {
+		if err := bo.syncer.Close(); err != nil {
+			bo.logger.Error("Failed to close syncer", "chainID", bo.config.ChainID, "err", err)
+		}
+	}
+
+	return nil
+}
+
+func (bo *BitcoinChainObserverImpl) GetConfig() *oCore.BitcoinChainConfig {
+	return bo.config
+}
+
+func (bo *BitcoinChainObserverImpl) indexerConfig() indexer.BlockIndexerConfig {
+	network, _ := btccommon.ParseNetwork(bo.config.Network) // checked by the constructor
+
+	return indexer.BlockIndexerConfig{
+		Network:                network,
+		StartHeight:            int64(bo.config.AnchorConfig.Height), //nolint:gosec
+		StartHash:              bo.config.AnchorConfig.BlockHash,
+		ConfirmationBlockCount: bo.config.ConfirmationBlockCount,
+		AddressesOfInterest:    bo.addressesOfInterest,
+		// a deep reorg stops the indexer: a deposit may already have been claimed and an
+		// operator has to decide
+		DeepReorgPolicy: indexer.DeepReorgFatal,
+	}
+}
+
+func (bo *BitcoinChainObserverImpl) newSyncer() (*indexer.BlockSyncer, error) {
+	blockIndexer, err := indexer.NewBlockIndexer(
+		bo.indexerConfig(), bo.indexerDB, bo.confirmedBlockHandler, bo.indexerLogger.Named("block_indexer"))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create the block indexer of chain %s: %w", bo.config.ChainID, err)
+	}
+
+	bo.mu.Lock()
+	source := bo.source
+	bo.mu.Unlock()
+
+	return indexer.NewBlockSyncer(
+		source, blockIndexer, indexer.BlockSyncerConfig{}, nil, bo.indexerLogger.Named("block_syncer")), nil
+}
+
+func (bo *BitcoinChainObserverImpl) setSyncer(syncer *indexer.BlockSyncer) {
+	bo.mu.Lock()
+	defer bo.mu.Unlock()
+
+	bo.syncer = syncer
+}
+
+func (bo *BitcoinChainObserverImpl) currentSyncer() *indexer.BlockSyncer {
+	bo.mu.Lock()
+	defer bo.mu.Unlock()
+
+	return bo.syncer
+}
+
+func (bo *BitcoinChainObserverImpl) startSyncer(syncer *indexer.BlockSyncer) {
+	_ = common.RetryForever(bo.ctx, syncerStartRetryDelay, func(context.Context) error {
+		select {
+		case <-bo.closedCh:
+			return context.Canceled
+		default:
+		}
+
+		err := syncer.Sync()
+		if err != nil {
+			bo.logger.Error("Failed to start the syncer of the bitcoin chain observer. Retrying...",
+				"chainID", bo.config.ChainID, "err", err)
+		}
+
+		return err
+	})
+}
+
+// confirmedBlockHandler is called for every confirmed block. It does not rely on the txs of the
+// block: it takes every unprocessed tx of the outbox, so a failure on an earlier block is made up.
+func (bo *BitcoinChainObserverImpl) confirmedBlockHandler(block *indexer.Block, blockTxs []*indexer.Tx) error {
+	bo.logger.Info("Confirmed Block Handler invoked",
+		"chainID", bo.config.ChainID, "block", block.Hash, "height", block.Height, "block txs", len(blockTxs))
+
+	err := bo.processOutbox()
+
+	if bo.blockHook != nil {
+		bo.blockHook(bo.config.ChainID, block.Height)
+	}
+
+	return err
+}
+
+// SetBlockHook sets a function called after every confirmed block is handled. Call it before Start.
+func (bo *BitcoinChainObserverImpl) SetBlockHook(hook func(chainID string, confirmedHeight int64)) {
+	bo.blockHook = hook
+}
+
+func (bo *BitcoinChainObserverImpl) processOutbox() error {
+	bo.outboxMu.Lock()
+	defer bo.outboxMu.Unlock()
+
+	txs, err := bo.indexerDB.GetUnprocessedConfirmedTxs(0)
+	if err != nil {
+		return err
+	}
+
+	if len(txs) == 0 {
+		return nil
+	}
+
+	latest := int64(indexer.BeforeGenesisHeight)
+
+	if point, err := bo.indexerDB.GetLatestConfirmedPoint(); err != nil {
+		return err
+	} else if point != nil {
+		latest = point.Height
+	}
+
+	handled, err := bo.txsReceiver.NewUnprocessedTxs(bo.config.ChainID, txs, latest)
+	if err != nil {
+		return err
+	}
+
+	if len(handled) == 0 {
+		return nil
+	}
+
+	if err := bo.indexerDB.MarkConfirmedTxsProcessed(handled); err != nil {
+		var unknown *indexer.UnknownTxsError
+		if errors.As(err, &unknown) {
+			// a deep reorg removed them in the meantime
+			bo.logger.Warn("Txs to mark processed are unknown to the indexer", "txs", unknown.TxIDs)
+
+			return nil
+		}
+
+		return err
+	}
+
+	bo.logger.Info("Txs have been processed",
+		"chainID", bo.config.ChainID, "txs", len(handled), "left", len(txs)-len(handled))
+
+	return nil
+}
+
+// watch forwards the alerts of the syncer, stops on its fatal error and restarts it when it
+// stalls.
+func (bo *BitcoinChainObserverImpl) watch() {
+	interval := bo.config.RestartSyncerPullCheck
+	if interval <= 0 {
+		interval = oCore.DefaultRestartSyncerPullCheck
+	}
+
+	for {
+		syncer := bo.currentSyncer()
+
+		select {
+		case <-bo.ctx.Done():
+			return
+		case <-bo.closedCh:
+			return
+		case err := <-syncer.ErrorCh():
+			// the syncer has stopped itself: a deep reorg or an inconsistency between the node and the
+			// stored state. Restarting it would only fail again, an operator has to step in.
+			bo.logger.Error("CRITICAL ALERT: the bitcoin indexer stopped with a fatal error",
+				"alert", "critical", "chainID", bo.config.ChainID, "err", err)
+
+			return
+		case err := <-syncer.AlertCh():
+			bo.logger.Error("ALERT: bitcoin indexer", "alert", "indexer", "chainID", bo.config.ChainID, "err", err)
+		case <-time.After(interval):
+			if bo.isStalled() {
+				bo.logger.Warn("The bitcoin indexer is not making progress, restarting it", "chainID", bo.config.ChainID)
+
+				if err := bo.restart(); err != nil {
+					bo.logger.Error("Failed to restart the bitcoin indexer", "chainID", bo.config.ChainID, "err", err)
+				}
+			}
+		}
+	}
+}
+
+func (bo *BitcoinChainObserverImpl) isStalled() bool {
+	point, err := bo.indexerDB.GetLatestConfirmedPoint()
+	if err != nil {
+		bo.logger.Warn("failed to retrieve the latest confirmed block of the bitcoin indexer", "err", err)
+
+		return false
+	}
+
+	bo.mu.Lock()
+	source := bo.source
+	bo.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(bo.ctx, time.Minute)
+	defer cancel()
+
+	tipHash, err := source.GetBestBlockHash(ctx)
+	if err != nil {
+		bo.logger.Warn("failed to retrieve the best block of the bitcoin node", "err", err)
+
+		return false
+	}
+
+	tip, err := source.GetBlockHeader(ctx, tipHash)
+	if err != nil {
+		bo.logger.Warn("failed to retrieve the header of the best block of the bitcoin node", "err", err)
+
+		return false
+	}
+
+	stalled := IsStalled(bo.lastHeight, point, tip.Height, bo.config.ConfirmationBlockCount,
+		int64(bo.config.AnchorConfig.Height)) //nolint:gosec
+
+	if point != nil {
+		bo.lastHeight = point.Height
+	}
+
+	return stalled
+}
+
+// IsStalled tells whether the indexer should have confirmed more blocks than the last time it was
+// looked at and has not: the node's tip is deep enough for a block above the latest confirmed one
+// (the tip block has one confirmation), and the latest confirmed height did not grow since the
+// previous check. A quiet chain, where the indexer is up to date, is not a stall.
+func IsStalled(prevHeight int64, point *indexer.BlockPoint, nodeTip int64, confirmations uint, startHeight int64) bool {
+	next := startHeight
+	latest := int64(indexer.BeforeGenesisHeight)
+
+	if point != nil {
+		latest = point.Height
+		next = latest + 1
+	}
+
+	// the newest height that has `confirmations` confirmations under the node's tip
+	confirmable := nodeTip - int64(confirmations) + 1 //nolint:gosec
+	if confirmable < next {
+		return false // up to date
+	}
+
+	return latest <= prevHeight
+}
+
+func (bo *BitcoinChainObserverImpl) restart() error {
+	bo.mu.Lock()
+	old := bo.syncer
+	bo.mu.Unlock()
+
+	if old != nil {
+		_ = old.Close()
+	}
+
+	syncer, err := bo.newSyncer()
+	if err != nil {
+		return err
+	}
+
+	bo.mu.Lock()
+	if bo.disposed {
+		bo.mu.Unlock()
+
+		return nil
+	}
+
+	bo.syncer = syncer
+	bo.mu.Unlock()
+
+	go bo.startSyncer(syncer)
+
+	return nil
+}

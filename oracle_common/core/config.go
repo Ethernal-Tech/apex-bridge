@@ -108,6 +108,65 @@ type BitcoinChainConfig struct {
 	ChainID               string `json:"-"`
 	FeeAddrBridgingAmount uint64 `json:"feeAddressBridgingAmount"` // in satoshis
 	TreasuryAddress       string `json:"treasuryAddress"`
+	// MinOperationFee and MinColCoinsAllowedToBridge are in satoshis.
+	MinOperationFee            uint64 `json:"minOperationFee"`
+	MinColCoinsAllowedToBridge uint64 `json:"minColCoinsAllowedToBridge"`
+	// RestartSyncerPullCheck is how often the chain observer checks that the indexer still makes
+	// progress and restarts it when it does not; DefaultRestartSyncerPullCheck when zero.
+	RestartSyncerPullCheck time.Duration `json:"restartSyncerPullCheck"`
+	// MaxAmountAllowedToBridgeSats is the per-transfer cap in satoshis. It is required (> 0): the
+	// oracle refuses to start without it. The shared MaxAmountAllowedToBridge (wei) is a second bound.
+	MaxAmountAllowedToBridgeSats uint64 `json:"maxAmountAllowedToBridgeSats"`
+	// MinHotWalletIncrementSats is the least value of a fund (hot wallet increment) deposit in
+	// satoshis; the minimum bridging fee when zero.
+	MinHotWalletIncrementSats uint64 `json:"minHotWalletIncrementSats"`
+	// DeferredBatchTxMaxBlocks is how many confirmed blocks a spend of bridge UTXOs that carries a
+	// batch id the bridge has not reached yet waits for the batch; DefaultDeferredBatchTxMaxBlocks
+	// when zero. After that it is a critical alert. It is also the lag of the Blade RPC the oracle
+	// tolerates: a Bitcoin batch can be confirmed on Bitcoin before the Blade node the oracle asks
+	// shows the batch, so set it above the Bitcoin blocks that lag can take (a node that is further
+	// behind turns a real batch into a critical alert and a dropped tx).
+	DeferredBatchTxMaxBlocks uint `json:"deferredBatchTxMaxBlocks"`
+	// StaleExpectedTxBlocks is the age in confirmed blocks after which an expected batch tx that
+	// was not seen on chain raises a warning; DefaultStaleExpectedTxBlocks when zero.
+	StaleExpectedTxBlocks uint `json:"staleExpectedTxBlocks"`
+}
+
+const (
+	// DefaultRestartSyncerPullCheck is the watchdog period of the Bitcoin chain observer.
+	DefaultRestartSyncerPullCheck = time.Minute
+	// DefaultDeferredBatchTxMaxBlocks bounds how long a tagged bridge spend waits for its batch.
+	DefaultDeferredBatchTxMaxBlocks = uint(6)
+	// DefaultStaleExpectedTxBlocks is the age of an expected batch tx that is worth a warning.
+	DefaultStaleExpectedTxBlocks = uint(36)
+)
+
+// ValidateOracleSettings checks the settings the Bitcoin oracle needs on top of the shared ones.
+func (config BitcoinChainConfig) ValidateOracleSettings() error {
+	if config.MaxAmountAllowedToBridgeSats == 0 {
+		return fmt.Errorf("bitcoin chain %s: maxAmountAllowedToBridgeSats is required and must be positive",
+			config.ChainID)
+	}
+
+	return nil
+}
+
+// DeferredBatchTxMaxBlocksOrDefault is DeferredBatchTxMaxBlocks with its default applied.
+func (config BitcoinChainConfig) DeferredBatchTxMaxBlocksOrDefault() uint {
+	if config.DeferredBatchTxMaxBlocks == 0 {
+		return DefaultDeferredBatchTxMaxBlocks
+	}
+
+	return config.DeferredBatchTxMaxBlocks
+}
+
+// StaleExpectedTxBlocksOrDefault is StaleExpectedTxBlocks with its default applied.
+func (config BitcoinChainConfig) StaleExpectedTxBlocksOrDefault() uint {
+	if config.StaleExpectedTxBlocks == 0 {
+		return DefaultStaleExpectedTxBlocks
+	}
+
+	return config.StaleExpectedTxBlocks
 }
 
 type SubmitConfig struct {
