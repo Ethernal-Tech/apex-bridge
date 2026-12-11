@@ -126,6 +126,13 @@ funds, send new UTXOs to the fee address (a larger top-up joins the batch when t
 deposit (preferred). A manual top-up of the bridging address clears it too, but the bridge does not track it in
 `ChainTokens`, so it breaks the accounting of the bridging address; wait for a deposit when you can.
 
+**Coinbase outputs.** A miner may pay a coinbase output to the bridging or the fee address. The batcher does not
+spend it until it is mature: a coinbase output of height h is offered only when h <= H - 99 (H is the reference height
+of the batch), because a spend under 100 confirmations is rejected by the node and would stall the batch. Batch 1 never
+takes a coinbase output as its required fee input, even a mature one (it would change the required input when the coin
+matures and the versions of batch 1 would no longer conflict); with only coinbase fee coins the fee address counts as
+empty, so send it a regular UTXO.
+
 **Node credentials.** Use the node's cookie file: `--btc-node-auth cookie:/path/to/.cookie`. `user:password` given on the
 command line ends up in shell history; pass it as `--btc-node-auth env:VARIABLE` or with `--btc-node-auth-file <path>`
 instead. Whatever the source, a `user:password` is written in plain text into the generated configs, so
