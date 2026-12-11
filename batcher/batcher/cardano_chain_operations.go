@@ -435,36 +435,21 @@ func (cco *CardanoChainOperations) getPlutusMintData(
 
 	relayerUtxos, err := cco.txProvider.GetUtxos(ctx, relayerAddr)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get utxos from address %s", relayerAddr)
+		return nil, fmt.Errorf("failed to get utxos from address %s: %w", relayerAddr, err)
 	}
 
-	// filter out unknown tokens
-	filteredUtxos := make([]cardanowallet.Utxo, 0, len(relayerUtxos))
-
-	for _, utxo := range relayerUtxos {
-		if len(utxo.Tokens) == 0 {
-			filteredUtxos = append(filteredUtxos, utxo)
-		}
+	collateralUtxo, ok := selectCollateralUtxo(relayerUtxos)
+	if !ok {
+		return nil, fmt.Errorf("no ada-only utxo found for relayer address %s", relayerAddr)
 	}
 
-	if len(filteredUtxos) == 0 {
-		return nil, fmt.Errorf("no utxos found for relayer address %s", relayerAddr)
-	}
-
-	sort.SliceStable(filteredUtxos, func(i, j int) bool {
-		return relayerUtxos[i].Amount > relayerUtxos[j].Amount
-	})
-
-	relayerTxInputs := make([]cardanowallet.TxInput, 1)
-
-	// take largest utxo as collateral
-	relayerTxInputs[0] = cardanowallet.TxInput{
-		Hash:  filteredUtxos[0].Hash,
-		Index: filteredUtxos[0].Index,
-	}
+	relayerTxInputs := []cardanowallet.TxInput{{
+		Hash:  collateralUtxo.Hash,
+		Index: collateralUtxo.Index,
+	}}
 
 	sum := map[string]uint64{
-		cardanowallet.AdaTokenName: filteredUtxos[0].Amount,
+		cardanowallet.AdaTokenName: collateralUtxo.Amount,
 	}
 
 	cco.logger.Debug("Relayer tx inputs", "txInputs", relayerTxInputs, "sum", sum)
