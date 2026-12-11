@@ -29,6 +29,8 @@ type receiverValidationCtxEthSrc struct {
 	ethSrcConfig *oCore.EthChainConfig
 	metadata     *core.BridgingRequestEthMetadata
 	feeSum       *big.Int
+	// bitcoinRule is set for a Bitcoin destination
+	bitcoinRule *oUtils.BitcoinReceiverRule
 }
 
 func NewEthBridgingRequestedProcessorSkyline(
@@ -143,6 +145,18 @@ func (p *BridgingRequestedProcessorSkylineImpl) addBridgingRequestClaim(
 				destChain.Solana.Tokens,
 				totalTokensAmount,
 			)
+		case common.ChainTypeBitcoinStr:
+			// validation admits only BTC, the currency of the Bitcoin chain, in whole satoshis
+			return p.processReceiverEthOrSol(
+				srcChain.Eth,
+				metadata.DestinationChainID,
+				receiver,
+				srcCurrencyID,
+				destChainInfo.CurrencyTokenID,
+				false,
+				destChain.Bitcoin.Tokens,
+				totalTokensAmount,
+			)
 		default:
 			return nil, fmt.Errorf("unknown destination chain type: %s", destChain.GetChainType())
 		}
@@ -242,6 +256,7 @@ func (p *BridgingRequestedProcessorSkylineImpl) validate(
 			CardanoDestConfig: destChain.Cardano,
 			EthDestConfig:     destChain.Eth,
 			SolanaDestConfig:  destChain.Solana,
+			BitcoinDestConfig: destChain.Bitcoin,
 			DestFeeAddress:    destChainInfo.FeeAddress,
 			BridgingSettings:  &appConfig.BridgingSettings,
 			MinColCoinsAllowedToBridge: oUtils.MaxBigInt(srcChain.Eth.MinColCoinsAllowedToBridge,
@@ -251,6 +266,13 @@ func (p *BridgingRequestedProcessorSkylineImpl) validate(
 			CurrencySrcID:  srcCurrencyID,
 			CurrencyDestID: destChainInfo.CurrencyTokenID,
 		},
+	}
+
+	if destChain.Bitcoin != nil {
+		receiverCtx.bitcoinRule, err = oUtils.NewBitcoinReceiverRule(destChain.Bitcoin, appConfig)
+		if err != nil {
+			return err
+		}
 	}
 
 	for _, receiver := range metadata.Transactions {
@@ -320,9 +342,34 @@ func (p *BridgingRequestedProcessorSkylineImpl) validateReceiver(
 		return p.validateReceiverEth(ctx, receiver, tokenPair)
 	case ctx.SolanaDestConfig != nil:
 		return p.validateReceiverSolana(ctx, receiver, tokenPair)
+	case ctx.BitcoinDestConfig != nil:
+		return p.validateReceiverBitcoin(ctx, receiver, tokenPair)
 	default:
 		return fmt.Errorf("invalid destination chain config")
 	}
+}
+
+// validateReceiverBitcoin admits wrapped BTC toward BTC only, and a receiver the Bitcoin batcher
+// can pay: the amount (wei, 18 decimals) goes through the batcher's receiver rule, which
+// refuses a sub-satoshi remainder instead of rounding it away.
+func (p *BridgingRequestedProcessorSkylineImpl) validateReceiverBitcoin(
+	ctx *receiverValidationCtxEthSrc,
+	receiver *core.BridgingRequestEthMetadataTransaction,
+	tokenPair *common.TokenPair,
+) error {
+	if ctx.bitcoinRule == nil {
+		return fmt.Errorf("no bitcoin receiver rule for destination %s", ctx.metadata.DestinationChainID)
+	}
+
+	if err := ctx.bitcoinRule.ValidateTokenPair(tokenPair, ctx.CurrencySrcID); err != nil {
+		return fmt.Errorf("invalid receiver. metadata: %v, receiver: %v, err: %w", ctx.metadata, receiver, err)
+	}
+
+	if err := ctx.bitcoinRule.ValidateReceiver(receiver.Address, receiver.Amount); err != nil {
+		return fmt.Errorf("invalid bitcoin receiver. metadata: %v, receiver: %v, err: %w", ctx.metadata, receiver, err)
+	}
+
+	return p.validateReceiverEthOrSol(ctx, receiver, tokenPair)
 }
 
 func (p *BridgingRequestedProcessorSkylineImpl) validateReceiverSolana(

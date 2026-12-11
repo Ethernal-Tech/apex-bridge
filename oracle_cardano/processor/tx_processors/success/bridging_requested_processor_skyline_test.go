@@ -418,9 +418,10 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 		require.ErrorContains(t, err, "unsupported chain id found in tx")
 	})
 
-	// AD-1271: a Bitcoin chain is registered, but a Cardano oracle does not bridge to it; the
-	// request fails cleanly (handed to the refund processor) and nothing panics.
-	t.Run("ValidateAndAddClaim bitcoin destination fails cleanly", func(t *testing.T) {
+	// A Bitcoin chain whose config cannot give the batcher's receiver rule (here: no network) fails
+	// the request cleanly (handed to the refund processor) and nothing panics. The Bitcoin
+	// destination itself is covered in TestBridgingRequestedProcessorSkyline_BitcoinDestination.
+	t.Run("ValidateAndAddClaim bitcoin destination without a network fails cleanly", func(t *testing.T) {
 		metadata, err := common.SimulateRealMetadata(common.MetadataEncodingTypeCbor, common.BridgingRequestMetadata{
 			BridgingTxType:     sendtx.BridgingRequestType(common.BridgingTxTypeBridgingRequest),
 			DestinationChainID: common.ChainIDStrBitcoin,
@@ -473,7 +474,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 
 		err = proc.ValidateAndAddClaim(&cCore.BridgeClaims{}, cardanoTx, appConfig)
 		require.ErrorContains(t, err, "handed over")
-		require.ErrorContains(t, handedOver, "invalid destination chain config")
+		require.ErrorContains(t, handedOver, "unsupported bitcoin network")
 	})
 
 	t.Run("ValidateAndAddClaim destination chain not registered", func(t *testing.T) {
