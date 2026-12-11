@@ -8,8 +8,10 @@ import (
 	"testing"
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
+	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/bridge"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
 	databaseaccess "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/database_access"
+	failedtxprocessors "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/processor/tx_processors/failed"
 	successtxprocessors "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/processor/tx_processors/success"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/testutil"
 	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
@@ -17,25 +19,30 @@ import (
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/sendtx"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/txbuilder"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/wallet"
 	goEthCommon "github.com/ethereum/go-ethereum/common"
 	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/require"
 )
 
-type fakeResolver struct {
-	resolution map[uint64]core.BatchResolution
-	err        error
-	calls      int
+type fakeBatchLookup struct {
+	lookups map[uint64]*core.BatchLookup
+	err     error
+	calls   int
 }
 
-func (f *fakeResolver) ResolveBatch(_ string, batchID uint64, _ core.Hash) (core.BatchResolution, error) {
+func (f *fakeBatchLookup) LookupBatch(_ string, batchID uint64) (*core.BatchLookup, error) {
 	f.calls++
 
 	if f.err != nil {
-		return core.BatchFuture, f.err
+		return nil, f.err
 	}
 
-	return f.resolution[batchID], nil
+	if lookup, ok := f.lookups[batchID]; ok {
+		return lookup, nil
+	}
+
+	return &core.BatchLookup{}, nil // not reached yet
 }
 
 type fakeLookup map[indexer.Hash]*indexer.Tx
@@ -61,9 +68,13 @@ type receiverFixture struct {
 	cfg      *oCore.AppConfig
 	db       *databaseaccess.BBoltDatabase
 	receiver *BtcTxsReceiverImpl
-	resolver *fakeResolver
+	resolver *fakeBatchLookup
 	lookup   fakeLookup
 	logs     *bytes.Buffer
+	state    *BtcStateProcessor
+	procs    *txProcessorsCollection
+	updater  common.BridgingRequestStateUpdater
+	logger   hclog.Logger
 	user     string
 	userPk   []byte
 	latest   int64
@@ -93,19 +104,22 @@ func newReceiverFixture(t *testing.T) *receiverFixture {
 	processors := NewTxProcessorsCollection([]core.BitcoinTxSuccessProcessor{
 		successtxprocessors.NewRefundRequestProcessor(hclog.NewNullLogger()),
 		successtxprocessors.NewBitcoinBatchExecutedProcessor(hclog.NewNullLogger()),
+		failedtxprocessors.NewBitcoinBatchExecutionFailedProcessor(hclog.NewNullLogger()),
 		successtxprocessors.NewBitcoinHotWalletIncrementProcessor(hclog.NewNullLogger()),
 		successtxprocessors.NewBitcoinBridgingRequestedProcessor(
 			successtxprocessors.NewRefundDisabledProcessor(), hclog.NewNullLogger(), nil),
 	})
 
 	user, userPk := testutil.P2WPKH(t, 7)
-	resolver := &fakeResolver{resolution: map[uint64]core.BatchResolution{}}
+	resolver := &fakeBatchLookup{lookups: map[uint64]*core.BatchLookup{}}
 	lookup := fakeLookup{}
 
 	return &receiverFixture{
 		t: t, addrs: addrs, cfg: cfg, db: db, resolver: resolver, lookup: lookup, logs: logs,
 		user: user, userPk: userPk, latest: 100,
 		receiver: NewBtcTxsReceiver(cfg, db, processors, updater, resolver, lookup, logger),
+		state:    NewBtcStateProcessor(t.Context(), cfg, db, processors, logger),
+		procs:    processors, updater: updater, logger: logger,
 	}
 }
 
@@ -170,6 +184,35 @@ func (f *receiverFixture) expectBatch(hash indexer.Hash, batchID uint64) {
 	require.NoError(f.t, f.db.AddExpectedTxs([]*core.BridgeExpectedBitcoinTx{{
 		ChainID: common.ChainIDStrBitcoin, Hash: core.Hash(hash), Metadata: md,
 	}}))
+}
+
+// expectRecord stores the expected tx of a batch as the expected txs fetcher does: with its record.
+func (f *receiverFixture) expectRecord(batch *wallet.Batch) *core.BridgeExpectedBitcoinTx {
+	f.t.Helper()
+
+	expected, err := bridge.ExpectedTxFromBatchRecord(common.ChainIDStrBitcoin, testutil.EncodeBatch(f.t, batch))
+	require.NoError(f.t, err)
+	require.NoError(f.t, f.db.AddExpectedTxs([]*core.BridgeExpectedBitcoinTx{expected}))
+
+	return expected
+}
+
+// bridgeHasLast makes batch the last batch of the bridge, with the given status.
+func (f *receiverFixture) bridgeHasLast(batch *wallet.Batch, status uint8) {
+	f.t.Helper()
+
+	expected, err := bridge.ExpectedTxFromBatchRecord(common.ChainIDStrBitcoin, testutil.EncodeBatch(f.t, batch))
+	require.NoError(f.t, err)
+
+	md, err := core.UnmarshalBtcMetadata[core.BatchExecutedBtcMetadata](expected.Metadata)
+	require.NoError(f.t, err)
+
+	f.resolver.lookups[md.BatchNonceID] = &core.BatchLookup{Reached: true, Status: status, Expected: expected}
+}
+
+// olderBatch is what the bridge says about a batch older than its last one.
+func olderBatch(status uint8) *core.BatchLookup {
+	return &core.BatchLookup{Reached: true, Status: status}
 }
 
 func (f *receiverFixture) bridgeInput(seed byte) indexer.TxInput {
@@ -574,17 +617,18 @@ func TestReceiverBatchExecuted(t *testing.T) {
 		require.Contains(t, f.logs.String(), "batch_txid_mismatch")
 	})
 
-	t.Run("the bridge has the batch with another txid needs an operator", func(t *testing.T) {
+	// AD-1276: the bridge's last batch has this id, and the tx spends none of its inputs
+	t.Run("the bridge has the batch with another tx: tag mismatch, no claim", func(t *testing.T) {
 		t.Parallel()
 
 		f := newReceiverFixture(t)
-		f.resolver.resolution[5] = core.BatchMismatch
+		f.bridgeHasLast(testutil.NewBatchWithCancel(t, testutil.DefaultBatchSpec(t, 5)), core.BatchStatusInProgress)
 		tx := f.taggedSpend(12, 101, 5)
 
 		require.Len(t, f.feed(tx), 1)
 		require.Empty(t, f.unprocessed())
 		require.NotNil(t, f.processed(tx))
-		require.Contains(t, f.logs.String(), "operator action required; the oracle does not stop")
+		require.Contains(t, f.logs.String(), "batch_tag_mismatch")
 	})
 }
 
@@ -598,8 +642,8 @@ func TestReceiverHistoricalBatches(t *testing.T) {
 		f := newReceiverFixture(t)
 		old1, old2, last := f.taggedSpend(40, 90, 7), f.taggedSpend(41, 91, 8), f.taggedSpend(42, 99, 9)
 		f.expectBatch(last.TxID, 9)
-		f.resolver.resolution[7] = core.BatchFinalised
-		f.resolver.resolution[8] = core.BatchFinalised
+		f.resolver.lookups[7] = olderBatch(core.BatchStatusExecuted)
+		f.resolver.lookups[8] = olderBatch(core.BatchStatusExecuted)
 
 		require.Len(t, f.feed(old1, old2, last), 3)
 
@@ -616,8 +660,9 @@ func TestReceiverHistoricalBatches(t *testing.T) {
 		t.Parallel()
 
 		f := newReceiverFixture(t)
-		f.resolver.resolution[9] = core.BatchMatches
-		tx := f.taggedSpend(43, 99, 9)
+		batch := testutil.NewBatchWithCancel(t, testutil.DefaultBatchSpec(t, 9))
+		f.bridgeHasLast(batch, core.BatchStatusInProgress)
+		tx := testutil.IndexerTx(batch.Tx, batch, 99)
 
 		require.Len(t, f.feed(tx), 1)
 
@@ -629,6 +674,8 @@ func TestReceiverHistoricalBatches(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, expected, 1)
 		require.Equal(t, core.Hash(tx.TxID), expected[0].Hash)
+		require.Equal(t, uint64(batch.Cancel.LockTime), expected[0].TTL)
+		require.NotEmpty(t, expected[0].Record)
 	})
 
 	// AD-1271: the last batch's own tx after the batch executed is counted apart from the unverified case
@@ -636,8 +683,9 @@ func TestReceiverHistoricalBatches(t *testing.T) {
 		t.Parallel()
 
 		f := newReceiverFixture(t)
-		f.resolver.resolution[9] = core.BatchAlreadyExecuted
-		tx := f.taggedSpend(47, 99, 9)
+		batch := testutil.NewBatchWithCancel(t, testutil.DefaultBatchSpec(t, 9))
+		f.bridgeHasLast(batch, core.BatchStatusExecuted)
+		tx := testutil.IndexerTx(batch.Tx, batch, 99)
 
 		require.Len(t, f.feed(tx), 1)
 		require.Empty(t, f.unprocessed())
@@ -650,7 +698,7 @@ func TestReceiverHistoricalBatches(t *testing.T) {
 		t.Parallel()
 
 		f := newReceiverFixture(t)
-		f.resolver.resolution[3] = core.BatchFinalised
+		f.resolver.lookups[3] = olderBatch(core.BatchStatusExecuted)
 		tx := f.taggedSpend(48, 90, 3)
 
 		require.Len(t, f.feed(tx), 1)
@@ -661,7 +709,7 @@ func TestReceiverHistoricalBatches(t *testing.T) {
 		t.Parallel()
 
 		f := newReceiverFixture(t)
-		f.resolver.resolution[3] = core.BatchFinalised
+		f.resolver.lookups[3] = olderBatch(core.BatchStatusExecuted)
 		tx := f.taggedSpend(44, 90, 3)
 
 		require.Len(t, f.feed(tx), 1)

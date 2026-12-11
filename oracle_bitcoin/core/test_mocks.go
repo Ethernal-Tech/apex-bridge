@@ -51,14 +51,12 @@ func (m *BitcoinBridgeDataFetcherMock) FetchExpectedTx(chainID string) (*BridgeE
 	return tx, args.Error(1)
 }
 
-func (m *BitcoinBridgeDataFetcherMock) ResolveBatch(
-	chainID string, batchID uint64, txID Hash,
-) (BatchResolution, error) {
-	args := m.Called(chainID, batchID, txID)
+func (m *BitcoinBridgeDataFetcherMock) LookupBatch(chainID string, batchID uint64) (*BatchLookup, error) {
+	args := m.Called(chainID, batchID)
 
-	resolution, _ := args.Get(0).(BatchResolution)
+	lookup, _ := args.Get(0).(*BatchLookup)
 
-	return resolution, args.Error(1)
+	return lookup, args.Error(1)
 }
 
 type BitcoinBridgeSubmitterMock struct {

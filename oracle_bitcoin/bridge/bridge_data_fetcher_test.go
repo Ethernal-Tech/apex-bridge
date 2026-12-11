@@ -35,9 +35,33 @@ func TestExpectedTxFromBatchRecord(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(12), md.BatchNonceID)
 	require.Equal(t, common.BridgingTxTypeBatchExecution, md.BridgingTxType)
+	require.Equal(t, record, expected.Record)
+	require.Zero(t, expected.TTL) // no cancel_b in this record
 
 	_, err = ExpectedTxFromBatchRecord(common.ChainIDStrBitcoin, []byte{1, 2, 3})
 	require.Error(t, err)
+}
+
+// AD-1276: TTL is the lock time of cancel_b (H_b + CancelAfterBlocks), the earliest height the
+// batch may be cancelled; the record is kept so the receiver can tell versions and cancels apart.
+func TestExpectedTxFromBatchRecordWithCancel(t *testing.T) {
+	t.Parallel()
+
+	spec := testutil.DefaultBatchSpec(t, 4)
+	batch := testutil.NewBatchWithCancel(t, spec)
+	record := testutil.EncodeBatch(t, batch)
+
+	expected, err := ExpectedTxFromBatchRecord(common.ChainIDStrBitcoin, record)
+	require.NoError(t, err)
+	require.Equal(t, core.Hash(batch.TxHash()), expected.Hash)
+	require.Equal(t, uint64(batch.Cancel.LockTime), expected.TTL)
+	require.Equal(t, uint64(spec.SigningHeight)+uint64(txbuilder.DefaultCancelAfterBlocks), expected.TTL)
+	require.Equal(t, record, expected.Record)
+
+	// the fetcher and the receiver build the same expected tx, so the DB key is the same
+	again, err := ExpectedTxFromBatchRecord(common.ChainIDStrBitcoin, record)
+	require.NoError(t, err)
+	require.Equal(t, expected.DBKey(), again.DBKey())
 }
 
 func TestBatchIDFromTx(t *testing.T) {
@@ -172,18 +196,17 @@ func TestGetBatchTransactions(t *testing.T) {
 	require.Error(t, err)
 }
 
-// AD-1271: what the bridge says about a batch id decides what the oracle does with a tagged spend.
-func TestResolveBatch(t *testing.T) {
+// AD-1271, AD-1276: what the bridge says about a batch id decides what the oracle does with a tagged
+// spend; the record of the last batch comes with it so the receiver can check versions and cancels.
+func TestLookupBatch(t *testing.T) {
 	t.Parallel()
 
 	const lastID = uint64(9)
 
-	last := testutil.NewBatch(t, lastID, 1)
-	lastRecord, err := wallet.EncodeBatch(last)
-	require.NoError(t, err)
+	lastRecord := testutil.EncodeBatch(t, testutil.NewBatchWithCancel(t, testutil.DefaultBatchSpec(t, lastID)))
 
-	lastTxID := core.Hash(last.TxHash())
-	other := core.Hash{0x42}
+	lastExpected, err := ExpectedTxFromBatchRecord(common.ChainIDStrBitcoin, lastRecord)
+	require.NoError(t, err)
 
 	newSC := func(record []byte) *eth.OracleBridgeSmartContractMock {
 		sc := &eth.OracleBridgeSmartContractMock{}
@@ -201,40 +224,24 @@ func TestResolveBatch(t *testing.T) {
 		record  []byte
 		setup   func(sc *eth.OracleBridgeSmartContractMock)
 		batchID uint64
-		txID    core.Hash
-		want    core.BatchResolution
+		want    *core.BatchLookup
 	}{
-		{name: "no batch at all", record: []byte{}, batchID: 1, txID: lastTxID, want: core.BatchFuture},
-		{name: "id above the last", record: lastRecord, batchID: lastID + 1, txID: other, want: core.BatchFuture},
+		{name: "no batch at all", record: []byte{}, batchID: 1, want: &core.BatchLookup{}},
+		{name: "id above the last", record: lastRecord, batchID: lastID + 1, want: &core.BatchLookup{}},
 		{
-			name: "last batch, same txid, in progress", record: lastRecord, batchID: lastID, txID: lastTxID,
-			setup: func(sc *eth.OracleBridgeSmartContractMock) { status(sc, lastID, 1) }, want: core.BatchMatches,
+			name: "last batch in progress", record: lastRecord, batchID: lastID,
+			setup: func(sc *eth.OracleBridgeSmartContractMock) { status(sc, lastID, core.BatchStatusInProgress) },
+			want:  &core.BatchLookup{Reached: true, Status: core.BatchStatusInProgress, Expected: lastExpected},
 		},
 		{
-			name: "last batch, same txid, executed", record: lastRecord, batchID: lastID, txID: lastTxID,
-			setup: func(sc *eth.OracleBridgeSmartContractMock) { status(sc, lastID, 2) }, want: core.BatchAlreadyExecuted,
+			name: "last batch failed", record: lastRecord, batchID: lastID,
+			setup: func(sc *eth.OracleBridgeSmartContractMock) { status(sc, lastID, core.BatchStatusFailed) },
+			want:  &core.BatchLookup{Reached: true, Status: core.BatchStatusFailed, Expected: lastExpected},
 		},
 		{
-			name: "last batch, other txid", record: lastRecord, batchID: lastID, txID: other,
-			setup: func(sc *eth.OracleBridgeSmartContractMock) { status(sc, lastID, 1) }, want: core.BatchMismatch,
-		},
-		{
-			name: "last batch, other txid, executed", record: lastRecord, batchID: lastID, txID: other,
-			setup: func(sc *eth.OracleBridgeSmartContractMock) { status(sc, lastID, 2) }, want: core.BatchMismatch,
-		},
-		{
-			name: "older executed batch", record: lastRecord, batchID: 7, txID: other,
-			setup: func(sc *eth.OracleBridgeSmartContractMock) { status(sc, 7, 2) }, want: core.BatchFinalised,
-		},
-		// AD-1271: the contract does not confirm batch N+1 before N is executed or failed, so an
-		// older batch that is still in progress cannot be a batch of the bridge
-		{
-			name: "older batch that is in progress", record: lastRecord, batchID: 7, txID: other,
-			setup: func(sc *eth.OracleBridgeSmartContractMock) { status(sc, 7, 1) }, want: core.BatchMismatch,
-		},
-		{
-			name: "older batch that is not executed", record: lastRecord, batchID: 7, txID: other,
-			setup: func(sc *eth.OracleBridgeSmartContractMock) { status(sc, 7, 3) }, want: core.BatchMismatch,
+			name: "older executed batch has no record", record: lastRecord, batchID: 7,
+			setup: func(sc *eth.OracleBridgeSmartContractMock) { status(sc, 7, core.BatchStatusExecuted) },
+			want:  &core.BatchLookup{Reached: true, Status: core.BatchStatusExecuted},
 		},
 	}
 
@@ -247,7 +254,7 @@ func TestResolveBatch(t *testing.T) {
 				tc.setup(sc)
 			}
 
-			got, err := newFetcher(t.Context(), sc).ResolveBatch(common.ChainIDStrBitcoin, tc.batchID, tc.txID)
+			got, err := newFetcher(t.Context(), sc).LookupBatch(common.ChainIDStrBitcoin, tc.batchID)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got)
 		})
@@ -259,17 +266,17 @@ func TestResolveBatch(t *testing.T) {
 		sc := &eth.OracleBridgeSmartContractMock{}
 		sc.On("GetRawTransactionFromLastBatch").Return(nil, errors.New("down"))
 
-		_, err := newFetcher(t.Context(), sc).ResolveBatch(common.ChainIDStrBitcoin, 1, other)
+		_, err := newFetcher(t.Context(), sc).LookupBatch(common.ChainIDStrBitcoin, 1)
 		require.Error(t, err)
 
 		sc = newSC([]byte{1})
-		_, err = newFetcher(t.Context(), sc).ResolveBatch(common.ChainIDStrBitcoin, 1, other)
+		_, err = newFetcher(t.Context(), sc).LookupBatch(common.ChainIDStrBitcoin, 1)
 		require.Error(t, err)
 
 		sc = newSC(lastRecord)
 		sc.On("GetBatchStatusAndTransactions", mock.Anything, common.ChainIDStrBitcoin, uint64(7)).
 			Return(uint8(0), nil, errors.New("down"))
-		_, err = newFetcher(t.Context(), sc).ResolveBatch(common.ChainIDStrBitcoin, 7, other)
+		_, err = newFetcher(t.Context(), sc).LookupBatch(common.ChainIDStrBitcoin, 7)
 		require.Error(t, err)
 	})
 }
