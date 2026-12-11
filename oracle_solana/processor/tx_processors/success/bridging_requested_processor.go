@@ -142,6 +142,13 @@ func (p *BridgingRequestedProcessorImpl) validate(
 		}
 	}
 
+	if receiverCtx.bitcoinRule != nil {
+		// at least one payout, and the per transfer cap of the Bitcoin chain
+		if err := receiverCtx.bitcoinRule.ValidatePayouts(); err != nil {
+			return err
+		}
+	}
+
 	if err := p.validateTokenAmounts(tx.Value, receiverCtx); err != nil {
 		return err
 	}
@@ -199,7 +206,7 @@ func (p *BridgingRequestedProcessorImpl) validateReceiverBitcoin(
 		return fmt.Errorf("no bitcoin receiver rule for destination %s", ctx.metadata.DestinationChainID)
 	}
 
-	if err := ctx.bitcoinRule.ValidateTokenPair(tokenPair, ctx.CurrencySrcID); err != nil {
+	if err := ctx.bitcoinRule.ValidateTokenPair(tokenPair, ctx.solanaSrcConfig.ChainID, ctx.CurrencySrcID); err != nil {
 		return fmt.Errorf("invalid receiver. metadata: %v, receiver: %v, err: %w", ctx.metadata, receiver, err)
 	}
 

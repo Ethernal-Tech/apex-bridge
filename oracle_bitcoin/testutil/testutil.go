@@ -265,18 +265,27 @@ func NewBatchRecord(tb testing.TB, batchID uint64, utxoSeed byte) []byte {
 	return record
 }
 
-// RequireBitcoinBatcherAccepts replays what the Bitcoin batcher does with the receivers of a
-// bridging claim (batcher getReceivers): a receiver at the zero or the fee address is a fee amount
-// in whole satoshis, every other one carries no wrapped amount and passes
-// bitcointx.ValidateBitcoinReceiver with the batcher's arguments (regtest, not a refund, the
-// minimum bridging fee, the bridge and fee scripts of addrs).
+// RequireBitcoinBatcherAccepts is a replica of the Bitcoin batcher's getReceivers logic (PR #493,
+// batcher/batcher/bitcoin_chain_operations.go) applied to the receivers of one bridging claim: a
+// receiver at the zero or the fee address is a fee amount in whole satoshis, every other one
+// carries no wrapped amount and passes bitcointx.ValidateBitcoinReceiver with the batcher's
+// arguments (regtest, not a refund, the minimum bridging fee, the bridge and fee scripts of
+// addrs), and at least one receiver is paid. Replace it with a call of the batcher's own
+// getReceivers once #493 merges.
 func RequireBitcoinBatcherAccepts(
 	tb testing.TB, receivers []oCore.BridgingRequestReceiver, addrs TestAddresses, minFee *big.Int,
 ) {
 	tb.Helper()
 
+	payouts := 0
+
 	for i, recv := range receivers {
 		require.Zero(tb, recv.AmountWrapped.Sign(), "receiver %d carries a wrapped amount", i)
+		require.NotNil(tb, recv.Amount, "receiver %d has no amount", i)
+
+		if recv.Amount.Sign() == 0 {
+			continue
+		}
 
 		if recv.DestinationAddress == common.EthZeroAddr || recv.DestinationAddress == addrs.Fee {
 			_, err := common.WeiToSats(recv.Amount)
@@ -288,5 +297,9 @@ func RequireBitcoinBatcherAccepts(
 		_, err := bitcointx.ValidateBitcoinReceiver(recv.DestinationAddress, recv.Amount, false,
 			btccommon.NetworkRegtest, minFee, addrs.BridgeScript, addrs.FeeScript)
 		require.NoError(tb, err, "receiver %d", i)
+
+		payouts++
 	}
+
+	require.Positive(tb, payouts, "the claim pays no receiver")
 }

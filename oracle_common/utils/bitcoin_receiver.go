@@ -13,10 +13,11 @@ import (
 	"github.com/btcsuite/btcd/address/v2"
 )
 
-// BitcoinReceiverRule admits the receivers of a bridging request toward a Bitcoin chain. It holds
-// the arguments the Bitcoin batcher passes to bitcointx.ValidateBitcoinReceiver, so the oracle
-// refuses (and the source chain refunds) every receiver the batcher would refuse: the batcher
-// cannot skip a confirmed transaction, so one receiver it rejects stops every Bitcoin payout.
+// BitcoinReceiverRule admits the receivers of one bridging request toward a Bitcoin chain. It
+// holds the arguments the Bitcoin batcher passes to bitcointx.ValidateBitcoinReceiver, so the
+// oracle refuses (and the source chain refunds) every receiver the batcher would refuse: the
+// batcher cannot skip a confirmed transaction, so one receiver it rejects stops every Bitcoin
+// payout.
 //
 // The arguments:
 //   - the network of the chain (BitcoinChainConfig.ParsedNetwork, as the batcher);
@@ -25,18 +26,29 @@ import (
 //   - the reserved scripts: every bridging address of the chain and its fee address. The batcher
 //     reserves the current bridging and fee script; reserving all known bridging addresses refuses
 //     a superset, which never lets through a receiver the batcher refuses.
+//
+// A rule is built per request: ValidateReceiver counts the payouts and their satoshis, and
+// ValidatePayouts then checks the request as a whole.
 type BitcoinReceiverRule struct {
-	chainID           string
+	config            *core.BitcoinChainConfig
 	network           btccommon.Network
 	minFeeForBridging *big.Int
 	currencyID        uint16
 	reserved          [][]byte
+
+	payouts    int
+	payoutSats *big.Int
 }
 
-// NewBitcoinReceiverRule builds the rule of a Bitcoin destination chain. It fails, and so the
-// request is refunded, when the chain has no bridging address, or no fee address in the exact
-// spelling the batcher compares a fee receiver with: a weaker rule would admit receivers the
-// batcher refuses.
+// NewBitcoinReceiverRule builds the rule of a Bitcoin destination chain for one request. It fails,
+// and so the request is refunded, when the chain has no bridging address, or no fee address in
+// the exact spelling the batcher compares a fee receiver with: a weaker rule would admit receivers
+// the batcher refuses.
+//
+// It also requires a positive MinFeeForBridging and a per transfer cap
+// (MaxAmountAllowedToBridgeSats). Neither changes what ValidateBitcoinReceiver decides for a
+// bridging request (MinFeeForBridging matters only to refunds): they are deliberate sanity checks
+// of the chain config, which the Bitcoin oracle and batcher refuse to run without as well.
 func NewBitcoinReceiverRule(config *core.BitcoinChainConfig, appConfig *core.AppConfig) (*BitcoinReceiverRule, error) {
 	if config == nil {
 		return nil, errors.New("no bitcoin chain config")
@@ -49,6 +61,10 @@ func NewBitcoinReceiverRule(config *core.BitcoinChainConfig, appConfig *core.App
 
 	if config.MinFeeForBridging == nil || config.MinFeeForBridging.Sign() <= 0 {
 		return nil, fmt.Errorf("bitcoin chain %s has no minimum bridging fee", config.ChainID)
+	}
+
+	if config.MaxAmountAllowedToBridgeSats == 0 {
+		return nil, fmt.Errorf("bitcoin chain %s has no maximum amount allowed to bridge", config.ChainID)
 	}
 
 	currencyID, err := config.GetCurrencyID()
@@ -67,9 +83,13 @@ func NewBitcoinReceiverRule(config *core.BitcoinChainConfig, appConfig *core.App
 			config.ChainID, feeAddr, network)
 	}
 
-	reserved := make([][]byte, 0, len(bridgingAddrs)+1)
+	reservedAddrs := make([]string, 0, len(bridgingAddrs)+1)
+	reservedAddrs = append(reservedAddrs, bridgingAddrs...)
+	reservedAddrs = append(reservedAddrs, feeAddr)
 
-	for _, addr := range append(append([]string(nil), bridgingAddrs...), feeAddr) {
+	reserved := make([][]byte, 0, len(reservedAddrs))
+
+	for _, addr := range reservedAddrs {
 		script, err := btcwallet.PkScriptFromAddress(addr, network)
 		if err != nil {
 			return nil, fmt.Errorf("bitcoin chain %s: bridging or fee address: %w", config.ChainID, err)
@@ -79,37 +99,76 @@ func NewBitcoinReceiverRule(config *core.BitcoinChainConfig, appConfig *core.App
 	}
 
 	return &BitcoinReceiverRule{
-		chainID:           config.ChainID,
+		config:            config,
 		network:           network,
 		minFeeForBridging: config.MinFeeForBridging,
 		currencyID:        currencyID,
 		reserved:          reserved,
+		payoutSats:        big.NewInt(0),
 	}, nil
 }
 
-// ValidateTokenPair admits only the Bitcoin currency (BTC) toward Bitcoin, and never the currency
-// of the source chain: a request delivers BTC for wrapped BTC.
-func (r *BitcoinReceiverRule) ValidateTokenPair(tokenPair *common.TokenPair, srcCurrencyID uint16) error {
+// ValidateTokenPair admits only wrapped BTC toward BTC: the destination token is the Bitcoin
+// currency, the source token is not the currency of the source chain, and the Bitcoin chain maps
+// its currency back to the source token (the reverse pair), so a misconfigured pair that would
+// pay BTC for another token is refused.
+func (r *BitcoinReceiverRule) ValidateTokenPair(
+	tokenPair *common.TokenPair, srcChainID string, srcCurrencyID uint16,
+) error {
 	if tokenPair.DestinationTokenID != r.currencyID {
 		return fmt.Errorf("bitcoin chain %s pays BTC only: destination token %d is not its currency %d",
-			r.chainID, tokenPair.DestinationTokenID, r.currencyID)
+			r.config.ChainID, tokenPair.DestinationTokenID, r.currencyID)
 	}
 
 	if tokenPair.SourceTokenID == srcCurrencyID {
 		return fmt.Errorf("the currency of the source chain (token %d) cannot be bridged to bitcoin chain %s",
-			srcCurrencyID, r.chainID)
+			srcCurrencyID, r.config.ChainID)
 	}
 
-	return nil
+	for _, reverse := range r.config.DestinationChains[srcChainID] {
+		if reverse.SourceTokenID == r.currencyID && reverse.DestinationTokenID == tokenPair.SourceTokenID {
+			return nil
+		}
+	}
+
+	return fmt.Errorf("token %d of chain %s is not the wrapped BTC of bitcoin chain %s",
+		tokenPair.SourceTokenID, srcChainID, r.config.ChainID)
 }
 
 // ValidateReceiver applies bitcointx.ValidateBitcoinReceiver to a receiver of amountWei: a valid
 // address of the network, a whole number of satoshis (a sub-satoshi remainder is refused, never
-// dropped), a standard script, at or above its dust limit, and none of the reserved scripts.
+// dropped), a standard script, at or above its dust limit, and none of the reserved scripts. An
+// admitted receiver counts as a payout of the request.
 func (r *BitcoinReceiverRule) ValidateReceiver(addr string, amountWei *big.Int) error {
-	_, err := bitcointx.ValidateBitcoinReceiver(addr, amountWei, false, r.network, r.minFeeForBridging, r.reserved...)
+	valid, err := bitcointx.ValidateBitcoinReceiver(
+		addr, amountWei, false, r.network, r.minFeeForBridging, r.reserved...)
+	if err != nil {
+		return err
+	}
 
-	return err
+	r.payouts++
+	r.payoutSats.Add(r.payoutSats, big.NewInt(valid.PayoutSats))
+
+	return nil
+}
+
+// ValidatePayouts checks the request as a whole once its receivers passed ValidateReceiver:
+//   - it pays at least one receiver. A request whose receivers are all fee address aliases (or
+//     that has none) would leave the batcher with a confirmed transaction that pays nobody, and
+//     its round fails with "the confirmed transactions pay no receiver";
+//   - the satoshis it pays are at most MaxAmountAllowedToBridgeSats of the chain, the per transfer
+//     cap the Bitcoin oracle applies to deposits (validateCap).
+func (r *BitcoinReceiverRule) ValidatePayouts() error {
+	if r.payouts == 0 {
+		return fmt.Errorf("the request pays no receiver on bitcoin chain %s", r.config.ChainID)
+	}
+
+	if !r.payoutSats.IsUint64() || r.payoutSats.Uint64() > r.config.MaxAmountAllowedToBridgeSats {
+		return fmt.Errorf("payout of %v sat is greater than the maximum allowed: %d sat",
+			r.payoutSats, r.config.MaxAmountAllowedToBridgeSats)
+	}
+
+	return nil
 }
 
 // isCanonicalBitcoinAddress reports whether addr is a payout address of the network spelled

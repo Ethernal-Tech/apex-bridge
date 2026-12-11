@@ -38,6 +38,7 @@ func TestEthBridgingRequestedProcessorSkyline_BitcoinDestination(t *testing.T) {
 		nexusCurrencyID = uint16(1)
 		nexusWBTCID     = uint16(2)
 		usdtID          = uint16(3)
+		otherID         = uint16(4)
 		btcID           = uint16(10)
 
 		feeAddrBridgingSats = int64(2000)
@@ -68,12 +69,14 @@ func TestEthBridgingRequestedProcessorSkyline_BitcoinDestination(t *testing.T) {
 							// misconfigured pairs: the oracle must still refuse them
 							{SourceTokenID: nexusCurrencyID, DestinationTokenID: btcID, TrackSourceToken: true, TrackDestinationToken: true},
 							{SourceTokenID: usdtID, DestinationTokenID: usdtID},
+							{SourceTokenID: otherID, DestinationTokenID: btcID, TrackSourceToken: true, TrackDestinationToken: true},
 						},
 					},
 					Tokens: map[uint16]common.Token{
 						nexusCurrencyID: {ChainSpecific: wallet.AdaTokenName, LockUnlock: true},
 						nexusWBTCID:     {ChainSpecific: "0x33", IsWrappedCurrency: true},
 						usdtID:          {ChainSpecific: "0x11"},
+						otherID:         {ChainSpecific: "0x44"},
 					},
 				},
 			},
@@ -85,8 +88,14 @@ func TestEthBridgingRequestedProcessorSkyline_BitcoinDestination(t *testing.T) {
 						Tokens: map[uint16]common.Token{
 							btcID: {ChainSpecific: bitcointx.CurrencyTokenName, LockUnlock: true},
 						},
+						DestinationChains: map[string]common.TokenPairs{
+							common.ChainIDStrNexus: {
+								{SourceTokenID: btcID, DestinationTokenID: nexusWBTCID, TrackSourceToken: true, TrackDestinationToken: true},
+							},
+						},
 					},
-					FeeAddrBridgingAmount: uint64(feeAddrBridgingSats),
+					FeeAddrBridgingAmount:        uint64(feeAddrBridgingSats),
+					MaxAmountAllowedToBridgeSats: 1_000_000_000,
 				},
 			},
 			BridgingSettings: oCore.BridgingSettings{
@@ -196,35 +205,62 @@ func TestEthBridgingRequestedProcessorSkyline_BitcoinDestination(t *testing.T) {
 		bridging  []string
 		receivers []core.BridgingRequestEthMetadataTransaction
 		wantErr   string
+		tweak     func(*oCore.AppConfig)
 	}{
 		{"invalid address", nil, []core.BridgingRequestEthMetadataTransaction{
-			recv("bcrt1qnotanaddress", testutil.SatsWei(10_000), nexusWBTCID)}, "invalid bitcoin address"},
+			recv("bcrt1qnotanaddress", testutil.SatsWei(10_000), nexusWBTCID)}, "invalid bitcoin address", nil},
 		{"EVM address", nil, []core.BridgingRequestEthMetadataTransaction{
-			recv("0xA4d1233A67776575425Ab185f6a9251aa00fEA26", testutil.SatsWei(10_000), nexusWBTCID)}, "invalid bitcoin address"},
+			recv("0xA4d1233A67776575425Ab185f6a9251aa00fEA26", testutil.SatsWei(10_000), nexusWBTCID)}, "invalid bitcoin address", nil},
 		{"wrong network", nil, []core.BridgingRequestEthMetadataTransaction{
-			recv(mainnetAddr.EncodeAddress(), testutil.SatsWei(10_000), nexusWBTCID)}, "invalid bitcoin address"},
+			recv(mainnetAddr.EncodeAddress(), testutil.SatsWei(10_000), nexusWBTCID)}, "invalid bitcoin address", nil},
 		{"below dust", nil, []core.BridgingRequestEthMetadataTransaction{
-			recv(wpkh, testutil.SatsWei(293), nexusWBTCID)}, "dust"},
+			recv(wpkh, testutil.SatsWei(293), nexusWBTCID)}, "dust", nil},
 		{"sub-satoshi remainder", nil, []core.BridgingRequestEthMetadataTransaction{
-			recv(wpkh, subSat, nexusWBTCID)}, "whole number of satoshis"},
+			recv(wpkh, subSat, nexusWBTCID)}, "whole number of satoshis", nil},
 		{"one wei over whole satoshis", nil, []core.BridgingRequestEthMetadataTransaction{
-			recv(wpkh, new(big.Int).Add(testutil.SatsWei(10_000), big.NewInt(1)), nexusWBTCID)}, "whole number of satoshis"},
+			recv(wpkh, new(big.Int).Add(testutil.SatsWei(10_000), big.NewInt(1)), nexusWBTCID)}, "whole number of satoshis", nil},
 		{"non-BTC token", nil, []core.BridgingRequestEthMetadataTransaction{
-			recv(wpkh, testutil.SatsWei(10_000), usdtID)}, "pays BTC only"},
+			recv(wpkh, testutil.SatsWei(10_000), usdtID)}, "pays BTC only", nil},
 		{"source currency toward BTC", nil, []core.BridgingRequestEthMetadataTransaction{
-			recv(wpkh, testutil.SatsWei(10_000), nexusCurrencyID)}, "currency of the source chain"},
+			recv(wpkh, testutil.SatsWei(10_000), nexusCurrencyID)}, "currency of the source chain", nil},
 		{"bridging address as receiver", nil, []core.BridgingRequestEthMetadataTransaction{
-			recv(addrs.Bridge, testutil.SatsWei(10_000), nexusWBTCID)}, "bridging or the fee address"},
+			recv(addrs.Bridge, testutil.SatsWei(10_000), nexusWBTCID)}, "bridging or the fee address", nil},
 		{"fee address as receiver of wrapped BTC", nil, []core.BridgingRequestEthMetadataTransaction{
-			recv(addrs.Fee, testutil.SatsWei(10_000), nexusWBTCID)}, "fee receiver metadata invalid"},
+			recv(addrs.Fee, testutil.SatsWei(10_000), nexusWBTCID)}, "fee receiver metadata invalid", nil},
 		{"fee address in upper case", nil, []core.BridgingRequestEthMetadataTransaction{
-			recv(strings.ToUpper(addrs.Fee), testutil.SatsWei(10_000), nexusWBTCID)}, "fee receiver metadata invalid"},
+			recv(strings.ToUpper(addrs.Fee), testutil.SatsWei(10_000), nexusWBTCID)}, "fee receiver metadata invalid", nil},
 		{"more receivers than allowed", nil, []core.BridgingRequestEthMetadataTransaction{
 			recv(wpkh, testutil.SatsWei(1_000), nexusWBTCID), recv(wpkh, testutil.SatsWei(1_000), nexusWBTCID),
 			recv(wpkh, testutil.SatsWei(1_000), nexusWBTCID), recv(wpkh, testutil.SatsWei(1_000), nexusWBTCID),
-		}, "number of receivers"},
+		}, "number of receivers", nil},
 		{"no bridging address known for bitcoin", []string{}, []core.BridgingRequestEthMetadataTransaction{
-			recv(wpkh, testutil.SatsWei(10_000), nexusWBTCID)}, "no bridging address"},
+			recv(wpkh, testutil.SatsWei(10_000), nexusWBTCID)}, "no bridging address", nil},
+		// AD-1272 review round 1: no payout left, the per chain cap, the source token limit, an
+		// unknown pair and another token mapped to BTC are all refunded
+		{"only receiver is the bitcoin fee address", nil, []core.BridgingRequestEthMetadataTransaction{
+			recv(addrs.Fee, testutil.SatsWei(10_000), nexusCurrencyID)}, "pays no receiver", nil},
+		{"only receiver is the bitcoin fee address in upper case", nil, []core.BridgingRequestEthMetadataTransaction{
+			recv(strings.ToUpper(addrs.Fee), testutil.SatsWei(10_000), nexusCurrencyID)}, "pays no receiver", nil},
+		{"no receivers", nil, nil, "pays no receiver", nil},
+		{"above the bitcoin chain's cap", nil, []core.BridgingRequestEthMetadataTransaction{
+			recv(wpkh, testutil.SatsWei(1_000_000), nexusWBTCID)},
+			"greater than the maximum allowed: 500000 sat", func(c *oCore.AppConfig) {
+				c.BitcoinChains[common.ChainIDStrBitcoin].MaxAmountAllowedToBridgeSats = 500_000
+			}},
+		{"sum of receivers above the bitcoin chain's cap", nil, []core.BridgingRequestEthMetadataTransaction{
+			recv(wpkh, testutil.SatsWei(300_000), nexusWBTCID), recv(wpkh, testutil.SatsWei(300_000), nexusWBTCID)},
+			"greater than the maximum allowed: 500000 sat", func(c *oCore.AppConfig) {
+				c.BitcoinChains[common.ChainIDStrBitcoin].MaxAmountAllowedToBridgeSats = 500_000
+			}},
+		{"above the source chain's MaxTokenAmountAllowedToBridge", nil, []core.BridgingRequestEthMetadataTransaction{
+			recv(wpkh, testutil.SatsWei(1_000_000), nexusWBTCID)},
+			"amount of tokens for receivers too high", func(c *oCore.AppConfig) {
+				c.BridgingSettings.MaxTokenAmountAllowedToBridge = testutil.SatsWei(500_000)
+			}},
+		{"unknown token pair", nil, []core.BridgingRequestEthMetadataTransaction{
+			recv(wpkh, testutil.SatsWei(10_000), 77)}, "no bridging path", nil},
+		{"another token mapped to BTC", nil, []core.BridgingRequestEthMetadataTransaction{
+			recv(wpkh, testutil.SatsWei(10_000), otherID)}, "is not the wrapped BTC", nil},
 	}
 
 	for _, tc := range refusals {
@@ -234,7 +270,12 @@ func TestEthBridgingRequestedProcessorSkyline_BitcoinDestination(t *testing.T) {
 				bridging = []string{addrs.Bridge}
 			}
 
-			_, refunded := run(t, getAppConfig(bridging), tc.receivers...)
+			appConfig := getAppConfig(bridging)
+			if tc.tweak != nil {
+				tc.tweak(appConfig)
+			}
+
+			_, refunded := run(t, appConfig, tc.receivers...)
 			require.ErrorContains(t, refunded, tc.wantErr)
 		})
 	}

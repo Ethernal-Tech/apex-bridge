@@ -43,6 +43,7 @@ func TestBridgingRequestedProcessorSkyline_BitcoinDestination(t *testing.T) {
 		primeCurrencyID = uint16(1)
 		primeWBTCID     = uint16(2)
 		usdtID          = uint16(3)
+		otherID         = uint16(4)
 		btcID           = uint16(10)
 
 		feeAddrBridgingSats = int64(2000)
@@ -52,6 +53,9 @@ func TestBridgingRequestedProcessorSkyline_BitcoinDestination(t *testing.T) {
 	require.NoError(t, err)
 
 	usdt, err := wallet.NewTokenWithFullName(fmt.Sprintf("%s.%s", policyID, hex.EncodeToString([]byte("USDT"))), true)
+	require.NoError(t, err)
+
+	other, err := wallet.NewTokenWithFullName(fmt.Sprintf("%s.%s", policyID, hex.EncodeToString([]byte("OTHER"))), true)
 	require.NoError(t, err)
 
 	addrs := testutil.NewTestAddresses(t)
@@ -80,12 +84,14 @@ func TestBridgingRequestedProcessorSkyline_BitcoinDestination(t *testing.T) {
 								// misconfigured pairs: the oracle must still refuse them
 								{SourceTokenID: primeCurrencyID, DestinationTokenID: btcID, TrackSourceToken: true, TrackDestinationToken: true},
 								{SourceTokenID: usdtID, DestinationTokenID: usdtID},
+								{SourceTokenID: otherID, DestinationTokenID: btcID, TrackSourceToken: true, TrackDestinationToken: true},
 							},
 						},
 						Tokens: map[uint16]common.Token{
 							primeCurrencyID: {ChainSpecific: wallet.AdaTokenName, LockUnlock: true},
 							primeWBTCID:     {ChainSpecific: wbtc.String(), IsWrappedCurrency: true},
 							usdtID:          {ChainSpecific: usdt.String()},
+							otherID:         {ChainSpecific: other.String()},
 						},
 						DefaultMinFeeForBridging: minFeeTokens,
 						MinFeeForBridgingTokens:  minFeeTokens,
@@ -104,8 +110,14 @@ func TestBridgingRequestedProcessorSkyline_BitcoinDestination(t *testing.T) {
 						Tokens: map[uint16]common.Token{
 							btcID: {ChainSpecific: bitcointx.CurrencyTokenName, LockUnlock: true},
 						},
+						DestinationChains: map[string]common.TokenPairs{
+							common.ChainIDStrPrime: {
+								{SourceTokenID: btcID, DestinationTokenID: primeWBTCID, TrackSourceToken: true, TrackDestinationToken: true},
+							},
+						},
 					},
-					FeeAddrBridgingAmount: uint64(feeAddrBridgingSats),
+					FeeAddrBridgingAmount:        uint64(feeAddrBridgingSats),
+					MaxAmountAllowedToBridgeSats: 1_000_000_000,
 				},
 			},
 			BridgingSettings: cCore.BridgingSettings{
@@ -256,22 +268,44 @@ func TestBridgingRequestedProcessorSkyline_BitcoinDestination(t *testing.T) {
 		bridging  []string
 		receivers []receiver
 		wantErr   string
+		tweak     func(*cCore.AppConfig)
 	}{
-		{"invalid address", nil, []receiver{{"bcrt1qnotanaddress", 10_000, primeWBTCID}}, "invalid bitcoin address"},
-		{"cardano address", nil, []receiver{{primeTreasuryAddr, 10_000, primeWBTCID}}, "invalid bitcoin address"},
-		{"wrong network", nil, []receiver{{mainnetAddr.EncodeAddress(), 10_000, primeWBTCID}}, "invalid bitcoin address"},
-		{"below dust P2WPKH", nil, []receiver{{wpkh, 2, primeWBTCID}}, "dust"},
-		{"below dust P2PKH", nil, []receiver{{pkh, 5, primeWBTCID}}, "dust"},
-		{"non-BTC token", nil, []receiver{{wpkh, 10_000, usdtID}}, "pays BTC only"},
-		{"source currency toward BTC", nil, []receiver{{wpkh, 10_000, primeCurrencyID}}, "currency of the source chain"},
-		{"bridging address as receiver", nil, []receiver{{addrs.Bridge, 10_000, primeWBTCID}}, "bridging or the fee address"},
-		{"fee address as receiver of wrapped BTC", nil, []receiver{{addrs.Fee, 10_000, primeWBTCID}}, "fee receiver metadata invalid"},
-		{"fee address in upper case", nil, []receiver{{strings.ToUpper(addrs.Fee), 10_000, primeWBTCID}}, "fee receiver metadata invalid"},
-		{"one bad receiver among good ones", nil, []receiver{{wpkh, 10_000, primeWBTCID}, {wpkh, 1, primeWBTCID}}, "dust"},
+		{"invalid address", nil, []receiver{{"bcrt1qnotanaddress", 10_000, primeWBTCID}}, "invalid bitcoin address", nil},
+		{"cardano address", nil, []receiver{{primeTreasuryAddr, 10_000, primeWBTCID}}, "invalid bitcoin address", nil},
+		{"wrong network", nil, []receiver{{mainnetAddr.EncodeAddress(), 10_000, primeWBTCID}}, "invalid bitcoin address", nil},
+		{"below dust P2WPKH", nil, []receiver{{wpkh, 2, primeWBTCID}}, "dust", nil},
+		{"below dust P2PKH", nil, []receiver{{pkh, 5, primeWBTCID}}, "dust", nil},
+		{"non-BTC token", nil, []receiver{{wpkh, 10_000, usdtID}}, "pays BTC only", nil},
+		{"source currency toward BTC", nil, []receiver{{wpkh, 10_000, primeCurrencyID}}, "currency of the source chain", nil},
+		{"bridging address as receiver", nil, []receiver{{addrs.Bridge, 10_000, primeWBTCID}}, "bridging or the fee address", nil},
+		{"fee address as receiver of wrapped BTC", nil, []receiver{{addrs.Fee, 10_000, primeWBTCID}}, "fee receiver metadata invalid", nil},
+		{"fee address in upper case", nil, []receiver{{strings.ToUpper(addrs.Fee), 10_000, primeWBTCID}}, "fee receiver metadata invalid", nil},
+		{"one bad receiver among good ones", nil, []receiver{{wpkh, 10_000, primeWBTCID}, {wpkh, 1, primeWBTCID}}, "dust", nil},
 		{"more receivers than allowed", nil, []receiver{
 			{wpkh, 10, primeWBTCID}, {wpkh, 10, primeWBTCID}, {wpkh, 10, primeWBTCID}, {wpkh, 10, primeWBTCID},
-		}, "number of receivers"},
-		{"no bridging address known for bitcoin", []string{}, []receiver{{wpkh, 10_000, primeWBTCID}}, "no bridging address"},
+		}, "number of receivers", nil},
+		{"no bridging address known for bitcoin", []string{}, []receiver{{wpkh, 10_000, primeWBTCID}}, "no bridging address", nil},
+		// AD-1272 review round 1: no payout left, the per chain cap, the source token limit, an
+		// unknown pair and another token mapped to BTC are all refunded
+		{"only receiver is the bitcoin fee address", nil, []receiver{{addrs.Fee, 10_000, primeCurrencyID}}, "pays no receiver", nil},
+		{"only receiver is the bitcoin fee address in upper case", nil,
+			[]receiver{{strings.ToUpper(addrs.Fee), 10_000, primeCurrencyID}}, "pays no receiver", nil},
+		{"no receivers", nil, nil, "pays no receiver", nil},
+		{"above the bitcoin chain's cap", nil, []receiver{{wpkh, 10_000, primeWBTCID}}, // 1,000,000 sat
+			"greater than the maximum allowed: 500000 sat", func(c *cCore.AppConfig) {
+				c.BitcoinChains[common.ChainIDStrBitcoin].MaxAmountAllowedToBridgeSats = 500_000
+			}},
+		{"sum of receivers above the bitcoin chain's cap", nil,
+			[]receiver{{wpkh, 3_000, primeWBTCID}, {pkh, 3_000, primeWBTCID}}, // 2 x 300,000 sat
+			"greater than the maximum allowed: 500000 sat", func(c *cCore.AppConfig) {
+				c.BitcoinChains[common.ChainIDStrBitcoin].MaxAmountAllowedToBridgeSats = 500_000
+			}},
+		{"above the source chain's MaxTokenAmountAllowedToBridge", nil, []receiver{{wpkh, 10_000, primeWBTCID}},
+			"sum of native token with ID 2", func(c *cCore.AppConfig) {
+				c.BridgingSettings.MaxTokenAmountAllowedToBridge = common.DfmToWei(big.NewInt(5_000))
+			}},
+		{"unknown token pair", nil, []receiver{{wpkh, 10_000, 77}}, "no bridging path", nil},
+		{"another token mapped to BTC", nil, []receiver{{wpkh, 10_000, otherID}}, "is not the wrapped BTC", nil},
 	}
 
 	for _, tc := range refusals {
@@ -281,7 +315,12 @@ func TestBridgingRequestedProcessorSkyline_BitcoinDestination(t *testing.T) {
 				bridging = []string{addrs.Bridge}
 			}
 
-			_, refunded := run(t, getAppConfig(bridging), tc.receivers...)
+			appConfig := getAppConfig(bridging)
+			if tc.tweak != nil {
+				tc.tweak(appConfig)
+			}
+
+			_, refunded := run(t, appConfig, tc.receivers...)
 			require.ErrorContains(t, refunded, tc.wantErr)
 		})
 	}

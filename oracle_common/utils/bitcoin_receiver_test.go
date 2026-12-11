@@ -110,18 +110,81 @@ func TestBitcoinReceiverRule_TokenPair(t *testing.T) {
 	rule, err := NewBitcoinReceiverRule(config, appConfig)
 	require.NoError(t, err)
 
-	const srcCurrency, srcWrappedBTC, otherDest = uint16(7), uint16(8), uint16(99)
+	// the fixture maps bitcoin BTC to TestPrimeBTCTokenID on Prime (the reverse pair)
+	const primeCurrency, otherToken, otherDest = testutil.TestPrimeTokenID, uint16(77), uint16(99)
+
+	btc := testutil.TestBitcoinCurrencyID
+	prime := common.ChainIDStrPrime
 
 	require.NoError(t, rule.ValidateTokenPair(
-		&common.TokenPair{SourceTokenID: srcWrappedBTC, DestinationTokenID: testutil.TestBitcoinCurrencyID}, srcCurrency))
+		&common.TokenPair{SourceTokenID: testutil.TestPrimeBTCTokenID, DestinationTokenID: btc}, prime, primeCurrency))
 
 	require.ErrorContains(t, rule.ValidateTokenPair(
-		&common.TokenPair{SourceTokenID: srcWrappedBTC, DestinationTokenID: otherDest}, srcCurrency),
+		&common.TokenPair{SourceTokenID: testutil.TestPrimeBTCTokenID, DestinationTokenID: otherDest}, prime, primeCurrency),
 		"pays BTC only")
 
 	require.ErrorContains(t, rule.ValidateTokenPair(
-		&common.TokenPair{SourceTokenID: srcCurrency, DestinationTokenID: testutil.TestBitcoinCurrencyID}, srcCurrency),
+		&common.TokenPair{SourceTokenID: primeCurrency, DestinationTokenID: btc}, prime, primeCurrency),
 		"currency of the source chain")
+
+	// another token mapped to BTC: bitcoin does not map BTC back to it
+	require.ErrorContains(t, rule.ValidateTokenPair(
+		&common.TokenPair{SourceTokenID: otherToken, DestinationTokenID: btc}, prime, primeCurrency),
+		"is not the wrapped BTC")
+
+	// wrapped BTC of Prime presented as a token of a chain bitcoin has no reverse pair with
+	require.ErrorContains(t, rule.ValidateTokenPair(
+		&common.TokenPair{SourceTokenID: testutil.TestPrimeBTCTokenID, DestinationTokenID: btc},
+		common.ChainIDStrSolana, primeCurrency),
+		"is not the wrapped BTC")
+}
+
+// AD-1272: a request toward Bitcoin pays at least one receiver and at most the chain cap.
+func TestBitcoinReceiverRule_Payouts(t *testing.T) {
+	addrs := testutil.NewTestAddresses(t)
+	wpkh, _ := testutil.P2WPKH(t, 9)
+
+	newRule := func(t *testing.T, maxSats uint64) *BitcoinReceiverRule {
+		t.Helper()
+
+		appConfig, config := bitcoinRuleConfig(t, []string{addrs.Bridge}, addrs.Fee)
+		config.MaxAmountAllowedToBridgeSats = maxSats
+
+		rule, err := NewBitcoinReceiverRule(config, appConfig)
+		require.NoError(t, err)
+
+		return rule
+	}
+
+	t.Run("no payout receiver", func(t *testing.T) {
+		require.ErrorContains(t, newRule(t, 1_000_000).ValidatePayouts(), "pays no receiver")
+	})
+
+	t.Run("a refused receiver is not a payout", func(t *testing.T) {
+		rule := newRule(t, 1_000_000)
+		require.Error(t, rule.ValidateReceiver(wpkh, testutil.SatsWei(1)))
+		require.ErrorContains(t, rule.ValidatePayouts(), "pays no receiver")
+	})
+
+	t.Run("at the cap", func(t *testing.T) {
+		rule := newRule(t, 1_000_000)
+		require.NoError(t, rule.ValidateReceiver(wpkh, testutil.SatsWei(600_000)))
+		require.NoError(t, rule.ValidateReceiver(wpkh, testutil.SatsWei(400_000)))
+		require.NoError(t, rule.ValidatePayouts())
+	})
+
+	t.Run("one receiver above the cap", func(t *testing.T) {
+		rule := newRule(t, 1_000_000)
+		require.NoError(t, rule.ValidateReceiver(wpkh, testutil.SatsWei(1_000_001)))
+		require.ErrorContains(t, rule.ValidatePayouts(), "greater than the maximum allowed")
+	})
+
+	t.Run("the sum of receivers above the cap", func(t *testing.T) {
+		rule := newRule(t, 1_000_000)
+		require.NoError(t, rule.ValidateReceiver(wpkh, testutil.SatsWei(600_000)))
+		require.NoError(t, rule.ValidateReceiver(wpkh, testutil.SatsWei(400_001)))
+		require.ErrorContains(t, rule.ValidatePayouts(), "greater than the maximum allowed")
+	})
 }
 
 func TestNewBitcoinReceiverRule_FailsClosed(t *testing.T) {
@@ -167,6 +230,13 @@ func TestNewBitcoinReceiverRule_FailsClosed(t *testing.T) {
 		config.MinFeeForBridging = nil
 		_, err := NewBitcoinReceiverRule(config, appConfig)
 		require.ErrorContains(t, err, "minimum bridging fee")
+	})
+
+	t.Run("no maximum amount allowed to bridge", func(t *testing.T) {
+		appConfig, config := bitcoinRuleConfig(t, []string{addrs.Bridge}, addrs.Fee)
+		config.MaxAmountAllowedToBridgeSats = 0
+		_, err := NewBitcoinReceiverRule(config, appConfig)
+		require.ErrorContains(t, err, "no maximum amount allowed to bridge")
 	})
 
 	t.Run("no config", func(t *testing.T) {

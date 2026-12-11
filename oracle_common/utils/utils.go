@@ -248,6 +248,11 @@ func GetDestChainInfoResult(
 // getBitcoinDestChainInfo is the destination info of a Bitcoin chain, for the Bitcoin destination
 // path of the Cardano, EVM and Solana oracles. The fee address is the one the batcher treats as a
 // fee receiver; NewBitcoinReceiverRule checks it is set and canonical before a claim uses it.
+//
+// Each request toward Bitcoin carries a fee receiver of FeeAddrBridgingAmount: the batcher moves
+// that many satoshis from the bridging address to the fee address, which pays the network fees of
+// the batches. It is funded by the bridging fees of inbound deposits, which stay in the bridging
+// address.
 func getBitcoinDestChainInfo(
 	destChainID string, config *core.BitcoinChainConfig, appConfig *core.AppConfig,
 ) (*DestChainInfo, error) {

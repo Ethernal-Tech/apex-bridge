@@ -44,6 +44,7 @@ func TestSolanaBridgingRequestedProcessor_BitcoinDestination(t *testing.T) {
 		solCurrencyID = uint16(1)
 		solWBTCID     = uint16(2)
 		usdtID        = uint16(3)
+		otherID       = uint16(4)
 		btcID         = uint16(10)
 
 		feeAddrBridgingSats = int64(2000)
@@ -71,12 +72,14 @@ func TestSolanaBridgingRequestedProcessor_BitcoinDestination(t *testing.T) {
 								// misconfigured pairs: the oracle must still refuse them
 								{SourceTokenID: solCurrencyID, DestinationTokenID: btcID, TrackSourceToken: true, TrackDestinationToken: true},
 								{SourceTokenID: usdtID, DestinationTokenID: usdtID},
+								{SourceTokenID: otherID, DestinationTokenID: btcID, TrackSourceToken: true, TrackDestinationToken: true},
 							},
 						},
 						Tokens: map[uint16]common.Token{
 							solCurrencyID: {ChainSpecific: wallet.AdaTokenName, LockUnlock: true},
 							solWBTCID:     {ChainSpecific: "wBTCmint1111111111111111111111111111111111", IsWrappedCurrency: true},
 							usdtID:        {ChainSpecific: "USDTmint111111111111111111111111111111111"},
+							otherID:       {ChainSpecific: "OTHRmint111111111111111111111111111111111"},
 						},
 					},
 					MinOperationFee: 500,
@@ -90,8 +93,14 @@ func TestSolanaBridgingRequestedProcessor_BitcoinDestination(t *testing.T) {
 						Tokens: map[uint16]common.Token{
 							btcID: {ChainSpecific: bitcointx.CurrencyTokenName, LockUnlock: true},
 						},
+						DestinationChains: map[string]common.TokenPairs{
+							common.ChainIDStrSolana: {
+								{SourceTokenID: btcID, DestinationTokenID: solWBTCID, TrackSourceToken: true, TrackDestinationToken: true},
+							},
+						},
 					},
-					FeeAddrBridgingAmount: uint64(feeAddrBridgingSats),
+					FeeAddrBridgingAmount:        uint64(feeAddrBridgingSats),
+					MaxAmountAllowedToBridgeSats: 1_000_000_000,
 				},
 			},
 			BridgingSettings: oCore.BridgingSettings{
@@ -203,33 +212,60 @@ func TestSolanaBridgingRequestedProcessor_BitcoinDestination(t *testing.T) {
 		bridging  []string
 		receivers []core.BridgingRequestSolMetadataTransaction
 		wantErr   string
+		tweak     func(*oCore.AppConfig)
 	}{
 		{"invalid address", nil, []core.BridgingRequestSolMetadataTransaction{
-			recv("bcrt1qnotanaddress", lamports(100_000), solWBTCID)}, "invalid bitcoin address"},
+			recv("bcrt1qnotanaddress", lamports(100_000), solWBTCID)}, "invalid bitcoin address", nil},
 		{"Solana address", nil, []core.BridgingRequestSolMetadataTransaction{
-			recv("11111111111111111111111111111111", lamports(100_000), solWBTCID)}, "invalid bitcoin address"},
+			recv("11111111111111111111111111111111", lamports(100_000), solWBTCID)}, "invalid bitcoin address", nil},
 		{"wrong network", nil, []core.BridgingRequestSolMetadataTransaction{
-			recv(mainnetAddr.EncodeAddress(), lamports(100_000), solWBTCID)}, "invalid bitcoin address"},
+			recv(mainnetAddr.EncodeAddress(), lamports(100_000), solWBTCID)}, "invalid bitcoin address", nil},
 		{"below dust", nil, []core.BridgingRequestSolMetadataTransaction{
-			recv(wpkh, lamports(2_930), solWBTCID)}, "dust"},
+			recv(wpkh, lamports(2_930), solWBTCID)}, "dust", nil},
 		{"sub-satoshi remainder", nil, []core.BridgingRequestSolMetadataTransaction{
-			recv(wpkh, lamports(10_000_001), solWBTCID)}, "whole number of satoshis"},
+			recv(wpkh, lamports(10_000_001), solWBTCID)}, "whole number of satoshis", nil},
 		{"non-BTC token", nil, []core.BridgingRequestSolMetadataTransaction{
-			recv(wpkh, lamports(100_000), usdtID)}, "pays BTC only"},
+			recv(wpkh, lamports(100_000), usdtID)}, "pays BTC only", nil},
 		{"source currency toward BTC", nil, []core.BridgingRequestSolMetadataTransaction{
-			recv(wpkh, lamports(100_000), solCurrencyID)}, "currency of the source chain"},
+			recv(wpkh, lamports(100_000), solCurrencyID)}, "currency of the source chain", nil},
 		{"bridging address as receiver", nil, []core.BridgingRequestSolMetadataTransaction{
-			recv(addrs.Bridge, lamports(100_000), solWBTCID)}, "bridging or the fee address"},
+			recv(addrs.Bridge, lamports(100_000), solWBTCID)}, "bridging or the fee address", nil},
 		{"fee address as receiver of wrapped BTC", nil, []core.BridgingRequestSolMetadataTransaction{
-			recv(addrs.Fee, lamports(100_000), solWBTCID)}, "fee receiver metadata invalid"},
+			recv(addrs.Fee, lamports(100_000), solWBTCID)}, "fee receiver metadata invalid", nil},
 		{"fee address in upper case", nil, []core.BridgingRequestSolMetadataTransaction{
-			recv(strings.ToUpper(addrs.Fee), lamports(100_000), solWBTCID)}, "fee receiver metadata invalid"},
+			recv(strings.ToUpper(addrs.Fee), lamports(100_000), solWBTCID)}, "fee receiver metadata invalid", nil},
 		{"more receivers than allowed", nil, []core.BridgingRequestSolMetadataTransaction{
 			recv(wpkh, lamports(10_000), solWBTCID), recv(wpkh, lamports(10_000), solWBTCID),
 			recv(wpkh, lamports(10_000), solWBTCID), recv(wpkh, lamports(10_000), solWBTCID),
-		}, "number of receivers"},
+		}, "number of receivers", nil},
 		{"no bridging address known for bitcoin", []string{}, []core.BridgingRequestSolMetadataTransaction{
-			recv(wpkh, lamports(100_000), solWBTCID)}, "no bridging address"},
+			recv(wpkh, lamports(100_000), solWBTCID)}, "no bridging address", nil},
+		// AD-1272 review round 1: no payout left, the per chain cap, the source token limit, an
+		// unknown pair and another token mapped to BTC are all refunded
+		{"only receiver is the bitcoin fee address", nil, []core.BridgingRequestSolMetadataTransaction{
+			recv(addrs.Fee, lamports(100_000), solCurrencyID)}, "pays no receiver", nil},
+		{"only receiver is the bitcoin fee address in upper case", nil, []core.BridgingRequestSolMetadataTransaction{
+			recv(strings.ToUpper(addrs.Fee), lamports(100_000), solCurrencyID)}, "pays no receiver", nil},
+		{"no receivers", nil, nil, "pays no receiver", nil},
+		{"above the bitcoin chain's cap", nil, []core.BridgingRequestSolMetadataTransaction{
+			recv(wpkh, lamports(10_000_000), solWBTCID)}, // 1,000,000 sat
+			"greater than the maximum allowed: 500000 sat", func(c *oCore.AppConfig) {
+				c.BitcoinChains[common.ChainIDStrBitcoin].MaxAmountAllowedToBridgeSats = 500_000
+			}},
+		{"sum of receivers above the bitcoin chain's cap", nil, []core.BridgingRequestSolMetadataTransaction{
+			recv(wpkh, lamports(3_000_000), solWBTCID), recv(wpkh, lamports(3_000_000), solWBTCID)}, // 2 x 300,000 sat
+			"greater than the maximum allowed: 500000 sat", func(c *oCore.AppConfig) {
+				c.BitcoinChains[common.ChainIDStrBitcoin].MaxAmountAllowedToBridgeSats = 500_000
+			}},
+		{"above the source chain's MaxTokenAmountAllowedToBridge", nil, []core.BridgingRequestSolMetadataTransaction{
+			recv(wpkh, lamports(10_000_000), solWBTCID)},
+			"amount of tokens for receivers too high", func(c *oCore.AppConfig) {
+				c.BridgingSettings.MaxTokenAmountAllowedToBridge = lamports(5_000_000)
+			}},
+		{"unknown token pair", nil, []core.BridgingRequestSolMetadataTransaction{
+			recv(wpkh, lamports(100_000), 77)}, "no bridging path", nil},
+		{"another token mapped to BTC", nil, []core.BridgingRequestSolMetadataTransaction{
+			recv(wpkh, lamports(100_000), otherID)}, "is not the wrapped BTC", nil},
 	}
 
 	for _, tc := range refusals {
@@ -239,7 +275,12 @@ func TestSolanaBridgingRequestedProcessor_BitcoinDestination(t *testing.T) {
 				bridging = []string{addrs.Bridge}
 			}
 
-			_, refunded := run(t, getAppConfig(bridging), tc.receivers...)
+			appConfig := getAppConfig(bridging)
+			if tc.tweak != nil {
+				tc.tweak(appConfig)
+			}
+
+			_, refunded := run(t, appConfig, tc.receivers...)
 			require.ErrorContains(t, refunded, tc.wantErr)
 		})
 	}
