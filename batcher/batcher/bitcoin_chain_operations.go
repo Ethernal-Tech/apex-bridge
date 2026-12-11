@@ -588,11 +588,18 @@ func (bco *BitcoinChainOperations) getUtxos(
 	result := make([]provider.Utxo, 0, len(utxos))
 	coinbase := map[wire.OutPoint]bool{}
 
+	var skipped int
+
+	var skippedValue int64
+
 	for _, u := range utxos {
 		op := wire.OutPoint{Hash: u.TxID, Index: u.Vout}
 
 		if u.Coinbase {
 			if u.Height > int64(height)-(coinbaseMaturity-1) {
+				skipped++
+				skippedValue += u.Value
+
 				continue
 			}
 
@@ -600,6 +607,11 @@ func (bco *BitcoinChainOperations) getUtxos(
 		}
 
 		result = append(result, provider.Utxo{OutPoint: op, Value: u.Value, Confirmed: true, BlockHeight: u.Height})
+	}
+
+	if skipped > 0 {
+		bco.logger.Debug("immature coinbase UTXOs left out", "address", address, "height", height,
+			"count", skipped, "sats", skippedValue)
 	}
 
 	return result, coinbase, nil
