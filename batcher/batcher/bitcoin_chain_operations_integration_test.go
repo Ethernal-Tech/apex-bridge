@@ -4,10 +4,12 @@ package batcher
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"math/big"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -394,4 +396,76 @@ func hexOf(t *testing.T, tx *wire.MsgTx) string {
 	require.NoError(t, tx.Serialize(&buf))
 
 	return hex.EncodeToString(buf.Bytes())
+}
+
+// AD-1305: coinbase outputs paid to the bridging address are not spent until they are mature. A spend
+// under 100 confirmations is rejected by the node and would stall the batch and its cancel.
+func TestIntegrationBitcoinImmatureCoinbaseIsNotSpent(t *testing.T) {
+	f := newRegtestFixture(t, 0, []int64{300_000})
+
+	// a block whose coinbase pays the bridging address: 50 BTC, immature for the next 100 blocks
+	f.node.MineTo(t, f.bridgeAd, 1)
+
+	coinbaseHeight := f.node.BlockCount(t)
+	mineToActiveTip(t, f.node, f.db, coinbaseHeight+3)
+
+	receiver := f.node.NewAddress(t)
+	small := []eth.ConfirmedTransaction{btcTx(1, common.BridgingConfirmedTxType, btcRecv(receiver, 100_000))}
+	big := []eth.ConfirmedTransaction{btcTx(1, common.BridgingConfirmedTxType, btcRecv(receiver, 1_000_000))}
+
+	// the payout that the immature coin alone could fund cannot be built: that coin is not offered
+	bridge := &eth.BridgeSmartContractMock{}
+	bridge.On("GetValidatorsChainData", mock.Anything, btcTestChainID).Return(f.data, nil)
+	bridge.On("GetConfirmedBatch", mock.Anything, btcTestChainID).Return(&eth.ConfirmedBatch{}, nil)
+
+	ops, err := NewBitcoinChainOperations(f.rawCfg, nil, f.db, f.secrets[0], btcTestChainID, bridge, hclog.NewNullLogger())
+	require.NoError(t, err)
+
+	_, err = ops.GenerateBatchTransaction(context.Background(), btcTestChainID, big, 1)
+	require.ErrorIs(t, err, txbuilder.ErrInsufficientFunds)
+
+	// a payout of the regular coin is built, does not touch the coinbase coin, and the node accepts it
+	_, batch, signed, _ := f.round(nil, small, 1)
+
+	cbTx := f.coinbaseTxIDs(coinbaseHeight)
+	for _, in := range batch.Tx.TxIn {
+		require.NotContains(t, cbTx, in.PreviousOutPoint.Hash.String(), "an immature coinbase output is spent")
+	}
+
+	accept := testMempoolAccept(t, f.node, signed)
+	require.True(t, accept.Allowed, "%s", accept.RejectReason)
+
+	// once the coin is mature the same payout is built over it, and the node accepts that too
+	mineToActiveTip(t, f.node, f.db, coinbaseHeight+104)
+
+	_, batch, signed, _ = f.round(nil, big, 1)
+
+	spent := false
+
+	for _, in := range batch.Tx.TxIn {
+		spent = spent || slices.Contains(cbTx, in.PreviousOutPoint.Hash.String())
+	}
+
+	require.True(t, spent, "the mature coinbase output is spent")
+
+	accept = testMempoolAccept(t, f.node, signed)
+	require.True(t, accept.Allowed, "mature coinbase spend: %s", accept.RejectReason)
+}
+
+// coinbaseTxIDs returns the txid of the coinbase transaction of the block at the height.
+func (f *regtestFixture) coinbaseTxIDs(height int64) []string {
+	f.t.Helper()
+
+	var hash string
+
+	f.node.Call(f.t, "getblockhash", &hash, height)
+
+	var block struct {
+		Tx []string `json:"tx"`
+	}
+
+	f.node.Call(f.t, "getblock", &block, hash, 1)
+	require.NotEmpty(f.t, block.Tx)
+
+	return block.Tx[:1]
 }

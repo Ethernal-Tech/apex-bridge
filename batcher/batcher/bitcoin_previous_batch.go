@@ -425,10 +425,15 @@ func (bco *BitcoinChainOperations) findSpender(op wire.OutPoint, feeAddr string)
 //
 //   - batch N > 1: the fee change of the transaction that settled batch N-1; when it is not in the UTXO
 //     set as of H the round is skipped;
-//   - batch 1: the oldest confirmed fee UTXO by (height, txid, vout), which a later top-up never
-//     changes.
+//   - batch 1: the oldest confirmed NON-coinbase fee UTXO by (height, txid, vout), which a later top-up
+//     never changes. A coinbase coin is never the required input, even a mature one: it would be
+//     required only from the block it matures in, so two versions of batch 1 built before and after
+//     that block would require different inputs, might not conflict, and could pay out twice
+//     (AD-1305). With only coinbase fee coins the fee pool counts as insufficient.
+//
+// coinbase holds the outpoints of the coinbase UTXOs in feeUtxos (the immature ones are not there).
 func (bco *BitcoinChainOperations) requiredFeeInput(
-	prev *previousBatch, feeUtxos []provider.Utxo,
+	prev *previousBatch, feeUtxos []provider.Utxo, coinbase map[wire.OutPoint]bool,
 ) (required provider.Utxo, others []provider.Utxo, err error) {
 	if len(feeUtxos) == 0 {
 		return provider.Utxo{}, nil, fmt.Errorf("%w: the fee address has no UTXO", txbuilder.ErrFeePoolInsufficient)
@@ -443,10 +448,21 @@ func (bco *BitcoinChainOperations) requiredFeeInput(
 				errBitcoinRequiredFeeInputMissing, prev.feeChange.OutPoint)
 		}
 	} else {
+		idx = -1
+
 		for i, u := range feeUtxos {
-			if oldestFirst(u, feeUtxos[idx]) < 0 {
+			if coinbase[u.OutPoint] {
+				continue
+			}
+
+			if idx < 0 || oldestFirst(u, feeUtxos[idx]) < 0 {
 				idx = i
 			}
+		}
+
+		if idx < 0 {
+			return provider.Utxo{}, nil, fmt.Errorf("%w: the fee address has only coinbase UTXOs",
+				txbuilder.ErrFeePoolInsufficient)
 		}
 	}
 

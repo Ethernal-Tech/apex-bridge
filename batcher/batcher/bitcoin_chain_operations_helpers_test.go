@@ -34,12 +34,13 @@ const (
 )
 
 type btcTestUtxo struct {
-	addr   string
-	txid   chainhash.Hash
-	vout   uint32
-	value  int64
-	height int64
-	spent  int64 // the height of the block that spends it, 0 when unspent
+	addr     string
+	txid     chainhash.Hash
+	vout     uint32
+	value    int64
+	height   int64
+	spent    int64 // the height of the block that spends it, 0 when unspent
+	coinbase bool
 }
 
 // fakeBtcStore is the indexer database of a test validator. It records the heights the UTXO set
@@ -71,7 +72,7 @@ func (s *fakeBtcStore) GetUTXOsByAddress(address string, asOfHeight int64) ([]*i
 
 	for _, u := range s.utxos {
 		if u.addr == address && u.height <= asOfHeight && (u.spent == 0 || u.spent > asOfHeight) {
-			out = append(out, &indexer.UTXO{TxID: u.txid, Vout: u.vout, Value: u.value, Height: u.height})
+			out = append(out, &indexer.UTXO{TxID: u.txid, Vout: u.vout, Value: u.value, Height: u.height, Coinbase: u.coinbase})
 		}
 	}
 

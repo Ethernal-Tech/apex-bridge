@@ -260,17 +260,17 @@ func (bco *BitcoinChainOperations) GenerateBatchTransaction(
 	}
 
 	// UTXOs come from the confirmed view as of H, never from the head: H_fee decides the fee only
-	bridgingUtxos, err := bco.getUtxos(bridgeAddr, refHeight)
+	bridgingUtxos, _, err := bco.getUtxos(bridgeAddr, refHeight)
 	if err != nil {
 		return nil, err
 	}
 
-	feeUtxos, err := bco.getUtxos(feeAddr, refHeight)
+	feeUtxos, feeCoinbase, err := bco.getUtxos(feeAddr, refHeight)
 	if err != nil {
 		return nil, err
 	}
 
-	required, others, err := bco.requiredFeeInput(prev, feeUtxos)
+	required, others, err := bco.requiredFeeInput(prev, feeUtxos, feeCoinbase)
 	if err != nil {
 		return nil, bco.wrapBuildError(destinationChain, batchNonceID, err)
 	}
@@ -565,25 +565,44 @@ func (bco *BitcoinChainOperations) getFeeReference(ctx context.Context) (*indexe
 	return ref, nil
 }
 
-// getUtxos returns the confirmed UTXOs of the address as of the height.
-func (bco *BitcoinChainOperations) getUtxos(address string, height uint32) ([]provider.Utxo, error) {
+// coinbaseMaturity is the number of blocks a coinbase output must be buried under before it can be spent
+// (consensus: a spend in block b needs b - h >= 100).
+const coinbaseMaturity = 100
+
+// getUtxos returns the confirmed UTXOs of the address as of the height H, without the immature coinbase
+// ones, and the outpoints of the coinbase UTXOs it kept (mature ones).
+//
+// A coinbase output created at height h is spendable in block h+100 at the earliest. The batch is
+// broadcast only once the tip is at H or later, so it is mined in block H+1 or later, and the coin is
+// usable when h+100 <= H+1, that is h <= H-99. A coinbase UTXO with h > H-99 is left out: a batch that
+// spent it would be rejected (bad-txns-premature-spend-of-coinbase) and stall with its cancel. The
+// bound depends only on H, so every validator filters the same way.
+func (bco *BitcoinChainOperations) getUtxos(
+	address string, height uint32,
+) ([]provider.Utxo, map[wire.OutPoint]bool, error) {
 	utxos, err := bco.db.GetUTXOsByAddress(address, int64(height))
 	if err != nil {
-		return nil, fmt.Errorf("get UTXOs of %s as of %d: %w", address, height, err)
+		return nil, nil, fmt.Errorf("get UTXOs of %s as of %d: %w", address, height, err)
 	}
 
 	result := make([]provider.Utxo, 0, len(utxos))
+	coinbase := map[wire.OutPoint]bool{}
 
 	for _, u := range utxos {
-		result = append(result, provider.Utxo{
-			OutPoint:    wire.OutPoint{Hash: u.TxID, Index: u.Vout},
-			Value:       u.Value,
-			Confirmed:   true,
-			BlockHeight: u.Height,
-		})
+		op := wire.OutPoint{Hash: u.TxID, Index: u.Vout}
+
+		if u.Coinbase {
+			if u.Height > int64(height)-(coinbaseMaturity-1) {
+				continue
+			}
+
+			coinbase[op] = true
+		}
+
+		result = append(result, provider.Utxo{OutPoint: op, Value: u.Value, Confirmed: true, BlockHeight: u.Height})
 	}
 
-	return result, nil
+	return result, coinbase, nil
 }
 
 func (bco *BitcoinChainOperations) newBatchParams(
