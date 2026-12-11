@@ -128,7 +128,8 @@ func (f *FeeFlags) RegisterFlags(cmd *cobra.Command) {
 	cmd.Flags().Float64Var(&f.MaxFeeRate, maxFeeRateFlag, DefaultMaxFeeRateSatPerVB,
 		"highest bitcoin fee rate in sat/vB the transaction may pay, estimated or given")
 	cmd.Flags().BoolVar(&f.Force, forceFlag, false,
-		fmt.Sprintf("send even when the network fee is more than %d%% of the amount", maxFeePercent))
+		fmt.Sprintf("send even when the network fee is more than %d%% of the amount "+
+			"(small test deposits near the minimum usually need it)", maxFeePercent))
 }
 
 // Validate checks the rates.

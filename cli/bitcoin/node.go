@@ -74,13 +74,24 @@ func (n *NodeFlags) Validate() error {
 		return err
 	}
 
-	hasCreds := rpc.User != "" || rpc.CookieFile != ""
+	// userinfo in the url (http://user:pass@host) is a credential too
+	hasCreds := rpc.User != "" || rpc.CookieFile != "" || urlHasUserinfo(n.URL)
 	if hasCreds && !n.Insecure && !safeForCredentials(n.URL) {
 		return fmt.Errorf("--%s: credentials would go over plain http to a host that is not loopback or private; "+
 			"use https or pass --%s", nodeURLFlagBase+n.suffix, nodeInsecureFlagBase+n.suffix)
 	}
 
-	return nil
+	// build the client (no request), so that a refusal of the library shows before anything is
+	// sent; the network does not matter for the transport rules
+	_, err = n.NewProvider(btccommon.NetworkMainnet)
+
+	return err
+}
+
+func urlHasUserinfo(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+
+	return err == nil && u.User != nil
 }
 
 // ValidateOptional is Validate for a node that may be left out. Auth given without a url is an
@@ -111,7 +122,7 @@ func safeForCredentials(rawURL string) bool {
 	}
 
 	host := u.Hostname()
-	if host == "localhost" {
+	if strings.EqualFold(host, "localhost") {
 		return true
 	}
 
@@ -168,6 +179,9 @@ func (n *NodeFlags) NewProvider(network btccommon.Network) (*provider.BitcoindCl
 		Password:   rpc.Password,
 		CookieFile: rpc.CookieFile,
 		Network:    network,
+		// the library refuses credentials over plain http to a host that is not loopback; the CLI
+		// also takes private hosts, or anything with --btc-node-insecure
+		AllowInsecureHTTP: n.Insecure || safeForCredentials(n.URL),
 	})
 	if err != nil {
 		// the library keeps secrets out of its errors; the node is named by its redacted form

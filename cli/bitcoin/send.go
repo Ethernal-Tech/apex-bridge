@@ -235,7 +235,8 @@ func checkFee(tx *btcsendtx.Tx, sent int64, opts SendOptions) error {
 
 	if !opts.Force && tx.Fee*100 > sent*maxFeePercent {
 		return fmt.Errorf("the network fee %d sat is more than %d%% of the %d sat sent; "+
-			"wait for lower fees or pass --force", tx.Fee, maxFeePercent, sent)
+			"a small test deposit near the minimum usually needs --force, otherwise wait for lower fees",
+			tx.Fee, maxFeePercent, sent)
 	}
 
 	return nil

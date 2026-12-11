@@ -16,6 +16,7 @@ import (
 	btcsendtx "github.com/Ethernal-Tech/bitcoin-infrastructure/sendtx"
 	btcwallet "github.com/Ethernal-Tech/bitcoin-infrastructure/wallet"
 	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
@@ -293,7 +294,7 @@ func TestFeeLimits(t *testing.T) {
 
 		// 1,000 sat sent, a fee of a few hundred sat
 		_, err := SendPlain(context.Background(), prov, s, addr, 1_000, SendOptions{})
-		require.ErrorContains(t, err, "pass --force")
+		require.ErrorContains(t, err, "needs --force")
 		require.Empty(t, prov.broadcast)
 
 		var logged string
@@ -523,6 +524,7 @@ func TestCredentialsNeedASafeTransport(t *testing.T) {
 		"http://8.8.8.8:8332":     false,
 		"http://172.32.0.1:8332":  false,
 		"http://169.254.1.1:8332": false,
+		"http://LocalHost:8332":   true,
 	} {
 		n := NodeFlags{URL: url, Auth: "topuser:s3cretw0rd"}
 		err := n.Validate()
@@ -593,4 +595,58 @@ func TestNegativeAmountsAreRejected(t *testing.T) {
 	t.Parallel()
 
 	require.ErrorContains(t, ValidateDepositAmount(0, false), "greater than 0")
+}
+
+// AD-1279: the CLI and the library agree on the transport: whatever Validate accepts, NewProvider
+// builds, and a refusal comes before any request.
+func TestNewProviderFollowsTheCLITransportRule(t *testing.T) {
+	t.Parallel()
+
+	for _, url := range []string{"http://10.1.2.3:8332", "http://192.168.1.9:8332", "http://LocalHost:8332"} {
+		n := NodeFlags{URL: url, Auth: "u:p"}
+		require.NoError(t, n.Validate(), url)
+
+		_, err := n.NewProvider(btccommon.NetworkRegtest)
+		require.NoError(t, err, "a private host is allowed by the CLI, so the library must allow it: %s", url)
+	}
+
+	// a public host needs --btc-node-insecure, for both the CLI and the library
+	n := NodeFlags{URL: "http://8.8.8.8:8332", Auth: "u:p"}
+	require.Error(t, n.Validate())
+
+	_, err := n.NewProvider(btccommon.NetworkRegtest)
+	require.Error(t, err, "the library refuses it too")
+
+	n.Insecure = true
+	require.NoError(t, n.Validate())
+
+	_, err = n.NewProvider(btccommon.NetworkRegtest)
+	require.NoError(t, err)
+
+	// an API key in the path over plain http to a public host is refused, with no credentials
+	n = NodeFlags{URL: "http://8.8.8.8:8332/secretapikey"}
+	require.Error(t, n.Validate())
+}
+
+// AD-1279: userinfo in the url counts as credentials.
+func TestUserinfoInTheURLIsACredential(t *testing.T) {
+	t.Parallel()
+
+	n := NodeFlags{URL: "http://topuser:s3cretw0rd@8.8.8.8:8332"}
+	err := n.Validate()
+	require.ErrorContains(t, err, "btc-node-insecure")
+	require.NotContains(t, err.Error(), "s3cretw0rd")
+
+	require.NoError(t, (&NodeFlags{URL: "http://topuser:s3cretw0rd@10.0.0.1:8332"}).Validate())
+
+	n.Insecure = true
+	require.NoError(t, n.Validate())
+}
+
+func TestForceHelpMentionsSmallDeposits(t *testing.T) {
+	t.Parallel()
+
+	cmd := &cobra.Command{}
+	(&FeeFlags{}).RegisterFlags(cmd)
+	require.Contains(t, cmd.Flags().Lookup("force").Usage, "small test deposits")
 }
