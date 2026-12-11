@@ -264,3 +264,29 @@ func NewBatchRecord(tb testing.TB, batchID uint64, utxoSeed byte) []byte {
 
 	return record
 }
+
+// RequireBitcoinBatcherAccepts replays what the Bitcoin batcher does with the receivers of a
+// bridging claim (batcher getReceivers): a receiver at the zero or the fee address is a fee amount
+// in whole satoshis, every other one carries no wrapped amount and passes
+// bitcointx.ValidateBitcoinReceiver with the batcher's arguments (regtest, not a refund, the
+// minimum bridging fee, the bridge and fee scripts of addrs).
+func RequireBitcoinBatcherAccepts(
+	tb testing.TB, receivers []oCore.BridgingRequestReceiver, addrs TestAddresses, minFee *big.Int,
+) {
+	tb.Helper()
+
+	for i, recv := range receivers {
+		require.Zero(tb, recv.AmountWrapped.Sign(), "receiver %d carries a wrapped amount", i)
+
+		if recv.DestinationAddress == common.EthZeroAddr || recv.DestinationAddress == addrs.Fee {
+			_, err := common.WeiToSats(recv.Amount)
+			require.NoError(tb, err)
+
+			continue
+		}
+
+		_, err := bitcointx.ValidateBitcoinReceiver(recv.DestinationAddress, recv.Amount, false,
+			btccommon.NetworkRegtest, minFee, addrs.BridgeScript, addrs.FeeScript)
+		require.NoError(tb, err, "receiver %d", i)
+	}
+}
