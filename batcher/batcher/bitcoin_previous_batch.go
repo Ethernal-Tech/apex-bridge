@@ -9,7 +9,6 @@ import (
 	"maps"
 	"slices"
 
-	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
 	"github.com/Ethernal-Tech/apex-bridge/telemetry"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/provider"
@@ -61,7 +60,7 @@ type settledCache struct {
 // rounds and escalating when that lasts), and a critical alert when the spender is neither b,
 // cancel_b nor a transaction tagged with the batch id.
 func (bco *BitcoinChainOperations) resolvePreviousBatch(
-	ctx context.Context, chainID string, batchID uint64, scripts *bitcointx.BridgeScripts, feeAddr string,
+	ctx context.Context, chainID string, batchID uint64,
 ) (*previousBatch, error) {
 	last, err := bco.bridge.GetConfirmedBatch(ctx, chainID)
 	if err != nil {
@@ -90,7 +89,12 @@ func (bco *BitcoinChainOperations) resolvePreviousBatch(
 		return prev, nil
 	}
 
-	spender, err := bco.findSettlement(previous, feeAddr)
+	recordFeeAddr, err := previous.Fee.Address(bco.network)
+	if err != nil {
+		return nil, fmt.Errorf("fee address of the previous record: %w", err)
+	}
+
+	spender, err := bco.findSettlement(previous, recordFeeAddr)
 	if errors.Is(err, errBitcoinPreviousBatchNotIndexed) {
 		// a fee input of the record is not even indexed yet: that is the same wait
 		return nil, bco.previousUnresolved(chainID, last.ID, previous, err)
@@ -108,7 +112,7 @@ func (bco *BitcoinChainOperations) resolvePreviousBatch(
 	delete(bco.unresolved, last.ID)
 	bco.mu.Unlock()
 
-	if !isSettlementOf(spender, previous, last.ID, scripts) {
+	if !isSettlementOf(spender, previous, last.ID) {
 		telemetry.UpdateBatcherBitcoinSettlementUnexpected(chainID, last.ID)
 		bco.logger.Error("CRITICAL ALERT: the fee input of the previous Bitcoin batch was spent by a "+
 			"transaction that is neither its batch, its cancel nor tagged with its id",
@@ -121,7 +125,7 @@ func (bco *BitcoinChainOperations) resolvePreviousBatch(
 		return nil, fmt.Errorf("transaction %s has height %d", spender.TxID, spender.Height)
 	}
 
-	feeScript := scripts.Fee.PkScript()
+	feeScript := previous.Fee.PkScript() // the record's fee script, see isSettlementOf
 
 	var change *provider.Utxo
 
@@ -206,7 +210,7 @@ func (bco *BitcoinChainOperations) previousUnresolved(
 
 	if blocks := point.Height - since; blocks >= limit {
 		telemetry.UpdateBatcherBitcoinPreviousBatchUnresolved(chainID, prevID)
-		bco.logger.Error("ALERT: the previous Bitcoin batch is still not settled in the confirmed view",
+		bco.alertOnce("unresolved", prevID, "ALERT: the previous Bitcoin batch is still not settled in the confirmed view",
 			"batchID", prevID, "confirmedBlocks", blocks, "txid", prev.TxHash().String())
 	}
 
@@ -223,7 +227,17 @@ func (bco *BitcoinChainOperations) previousUnresolved(
 // version carries the SKYC tag and pays no receiver. Outputs to the bridging address (change), to
 // the fee address (fee change), the anchor and the tag are not receivers. Anything else, a tag copied
 // by a transaction that pays someone else, is not a settlement.
-func isSettlementOf(tx *indexer.Tx, previous *btcwallet.Batch, id uint64, scripts *bitcointx.BridgeScripts) bool {
+//
+// This is a deliberate HARD STOP (agent/05 section 4 and 6.4): only a version with the same receivers
+// as the confirmed record is a normal settlement. A version with another receiver set (built from more
+// or fewer confirmed transactions), or a consolidation version of the same id, means Blade's accounting
+// of what was paid has diverged from the chain: the batcher raises the CRITICAL ALERT and stops, and an
+// operator must investigate. How the oracle treats such a batch belongs to the batch-failure task
+// (AD-1276).
+func isSettlementOf(tx *indexer.Tx, previous *btcwallet.Batch, id uint64) bool {
+	// the scripts of the record, not today's: the validator set may have changed since it was built
+	bridge, fee := previous.Bridge.PkScript(), previous.Fee.PkScript()
+
 	if tx.TxID == previous.TxHash() || (previous.Cancel != nil && tx.TxID == previous.Cancel.TxHash()) {
 		return true
 	}
@@ -262,9 +276,9 @@ func isSettlementOf(tx *indexer.Tx, previous *btcwallet.Batch, id uint64, script
 			recorded = append(recorded, receiverOut{out.PkScript, out.Value})
 		}
 
-		return maps.Equal(receivers(payoutsOf(got, scripts)), receivers(payoutsOf(recorded, scripts)))
+		return maps.Equal(receivers(payoutsOf(got, bridge, fee)), receivers(payoutsOf(recorded, bridge, fee)))
 	case cancelTagged:
-		return len(payoutsOf(got, scripts)) == 0
+		return len(payoutsOf(got, bridge, fee)) == 0
 	default:
 		return false
 	}
@@ -277,11 +291,11 @@ type receiverOut struct {
 
 // payoutsOf are the outputs that are neither change to the bridge, change to the fee address, the
 // anchor nor a tag: the receivers.
-func payoutsOf(outs []receiverOut, scripts *bitcointx.BridgeScripts) []receiverOut {
+func payoutsOf(outs []receiverOut, bridge, fee []byte) []receiverOut {
 	var out []receiverOut
 
 	for _, o := range outs {
-		if bytes.Equal(o.script, scripts.Bridge.PkScript()) || bytes.Equal(o.script, scripts.Fee.PkScript()) ||
+		if bytes.Equal(o.script, bridge) || bytes.Equal(o.script, fee) ||
 			bytes.Equal(o.script, txbuilder.AnchorScript()) {
 			continue
 		}

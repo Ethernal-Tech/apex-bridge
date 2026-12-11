@@ -217,11 +217,11 @@ func TestBitcoinGenerate_UnexpectedSettlementIsCritical(t *testing.T) {
 		"tag of batch 1, same receivers": {txbuilder.BatchTagScript(1), true, false, true},
 		// AD-1273 (security review): the tag alone is not enough, a transaction that copies it but
 		// pays other receivers is not a version of the batch Blade confirmed
-		"tag of batch 1, other receivers":   {txbuilder.BatchTagScript(1), false, true, false},
-		"tag of batch 1, an extra receiver": {txbuilder.BatchTagScript(1), true, true, false},
-		"tag of batch 1, receivers missing": {txbuilder.BatchTagScript(1), false, false, false},
-		"cancel tag of 1, no receivers":     {txbuilder.CancelTagScript(1), false, false, true},
-		"cancel tag of 1 that pays someone": {txbuilder.CancelTagScript(1), false, true, false},
+		"tag of batch 1, other receivers":                         {txbuilder.BatchTagScript(1), false, true, false},
+		"grown set: a version with an extra receiver (hard stop)": {txbuilder.BatchTagScript(1), true, true, false},
+		"consolidation version of a payout record (hard stop)":    {txbuilder.BatchTagScript(1), false, false, false},
+		"cancel tag of 1, no receivers":                           {txbuilder.CancelTagScript(1), false, false, true},
+		"cancel tag of 1 that pays someone":                       {txbuilder.CancelTagScript(1), false, true, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -329,6 +329,14 @@ func TestBitcoinGenerate_UnresolvedPreviousBatchEscalatesByBlocks(t *testing.T) 
 	_, err = btcGenerate(ops, env.simpleTxs()[1:], 2)
 	require.ErrorIs(t, err, errBitcoinPreviousBatchNotIndexed)
 	require.Equal(t, 1, logs.count("still not settled"))
+
+	// AD-1273: later rounds at or above the limit do not repeat the alert for the same batch id
+	for range 3 {
+		_, err = btcGenerate(ops, env.simpleTxs()[1:], 2)
+		require.ErrorIs(t, err, errBitcoinPreviousBatchNotIndexed)
+	}
+
+	require.Equal(t, 1, logs.count("still not settled"), "throttled per batch id")
 
 	// it settles: the counter is cleared and the batch builds
 	for i := range store.utxos {
@@ -731,4 +739,84 @@ func TestBitcoinGenerate_CapRetryUsesTheLargestCoins(t *testing.T) {
 		batch := decodeRecord(t, data)
 		require.LessOrEqual(t, countGroup(batch, btcwallet.GroupBridging), 2, "base %d", base)
 	}
+}
+
+// AD-1273 (security review): the previous batch is judged by the scripts of its own record, not by the
+// scripts derived from today's validator set. A set that changed since the record was built must not
+// turn its (genuine) settlement into "no fee output" or an unexpected settlement.
+func TestBitcoinResolvePreviousBatch_UsesTheScriptsOfTheRecord(t *testing.T) {
+	t.Parallel()
+
+	for _, tagged := range []bool{false, true} {
+		env := newBtcEnv(t)
+		store, prev, first := settledPrevious(t, env, 61, false)
+
+		if tagged {
+			// another version of the batch (same receivers, so another txid) settled it
+			other, err := btcGenerate(mustOps(env, 1, env.newStore(68), nil), env.simpleTxs(), 1)
+			require.NoError(t, err)
+
+			store, prev, first = settledPrevious(t, env, 61, false)
+			for i := range store.utxos {
+				store.utxos[i].spent = 0
+			}
+
+			delete(store.txs, first.TxHash())
+			env.settle(store, other.Tx, 61)
+
+			first = other
+		}
+
+		rotated := newBtcEnv(t) // another validator set: other keys, other scripts
+		require.NotEqual(t, rotated.scripts.Fee.PkScript(), env.scripts.Fee.PkScript())
+
+		ops, _ := rotated.ops(0, store, btcFeeRef(60, 12_000), prev)
+
+		got, err := ops.resolvePreviousBatch(context.Background(), btcTestChainID, 2)
+		require.NoError(t, err, "tagged=%v", tagged)
+		require.EqualValues(t, 61, got.height)
+		require.Equal(t, env.feeOutpoint(first.Tx), got.feeChange.OutPoint)
+	}
+}
+
+// AD-1273: without a configured cap the TRUC size limit is the cap. A payout that needs more small coins
+// than one transaction can spend is retried over the largest coins the limit allows, and when those do
+// not pay either it becomes a consolidation (never a failed round).
+func TestBitcoinGenerate_TrucLimitRetryFallsThroughToConsolidation(t *testing.T) {
+	t.Parallel()
+
+	env := newBtcEnv(t, func(c *bitcointx.BitcoinChainConfig) { c.MaxInputsPerBatch = 0 })
+	store := env.newStore(btcActiveTip)
+	store.utxos = []btcTestUtxo{env.utxo(env.feeAddr, 1, 500_000, 10)}
+
+	for i := range 600 {
+		store.utxos = append(store.utxos, env.utxo(env.bridgeAddr, 100+i, 10_000, 10))
+	}
+
+	ops, _ := env.ops(0, store, btcFeeRef(60, 12_000), nil)
+
+	data, err := ops.GenerateBatchTransaction(context.Background(), btcTestChainID,
+		[]eth.ConfirmedTransaction{btcTx(1, common.BridgingConfirmedTxType, btcRecv(env.receiverAddr(1), 5_900_000))}, 1)
+	require.NoError(t, err)
+	require.Equal(t, eth.BatchTypeConsolidation, data.BatchType)
+}
+
+// AD-1273: a payout that fits the TRUC limit in its largest coins is a payout, with no configured cap.
+func TestBitcoinGenerate_TrucLimitRetryUsesTheLargestCoins(t *testing.T) {
+	t.Parallel()
+
+	env := newBtcEnv(t, func(c *bitcointx.BitcoinChainConfig) { c.MaxInputsPerBatch = 0 })
+	store := env.newStore(btcActiveTip)
+	store.utxos = []btcTestUtxo{env.utxo(env.feeAddr, 1, 500_000, 10), env.utxo(env.bridgeAddr, 5000, 3_000_000, 10)}
+
+	for i := range 600 {
+		store.utxos = append(store.utxos, env.utxo(env.bridgeAddr, 100+i, 10_000, 10))
+	}
+
+	ops, _ := env.ops(0, store, btcFeeRef(60, 12_000), nil)
+
+	data, err := ops.GenerateBatchTransaction(context.Background(), btcTestChainID,
+		[]eth.ConfirmedTransaction{btcTx(1, common.BridgingConfirmedTxType, btcRecv(env.receiverAddr(1), 2_900_000))}, 1)
+	require.NoError(t, err)
+	require.Equal(t, eth.BatchTypeNormal, data.BatchType)
 }

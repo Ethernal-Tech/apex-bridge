@@ -10,7 +10,7 @@ replace github.com/blinklabs-io/gouroboros => github.com/Ethernal-Tech/gouroboro
 
 require (
 	github.com/DataDog/dd-trace-go/v2 v2.12.0
-	github.com/Ethernal-Tech/bitcoin-infrastructure v0.0.0-20261210222415-8172e16bbfb2
+	github.com/Ethernal-Tech/bitcoin-infrastructure v0.0.0-20261211030104-cf58f1fe8070
 	github.com/Ethernal-Tech/blockchain-event-tracker v0.0.0-20261023113908-ed976452bc2d
 	github.com/Ethernal-Tech/bn256 v0.0.0-20240711150404-47c82e53dd19
 	github.com/Ethernal-Tech/cardano-infrastructure v0.0.0-20261120094405-a929f370b67e

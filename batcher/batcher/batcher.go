@@ -139,7 +139,7 @@ func (b *BatcherImpl) execute(ctx context.Context) (uint64, error) {
 	if batchKey == b.lastBatch.key {
 		// there is nothing different to submit
 		b.logger.Debug("generated batch is the same as the previous one",
-			"batchID", batchID, "txHash", b.lastBatch.key,
+			"batchID", batchID, "key", b.lastBatch.key,
 			"batchType", generatedBatchData.BatchType)
 
 		return batchID, nil

@@ -116,7 +116,11 @@ cannot move the rate. Keep `minFeeForBridging` equal in the oracle and batcher c
 **Fee address runbook.** Never move the UTXOs of the fee address by hand. Every batch spends the fee change of the
 transaction that settled the previous one, so a transaction that spends a fee UTXO and is not the batch, its cancel or
 another version of it raises `CRITICAL ALERT: the fee input of the previous Bitcoin batch was spent by a transaction
-that is neither ...` and stops the batcher: a foreign spender broke the chain. Find that transaction first. To add fee
+that is neither ...` and stops the batcher: a foreign spender broke the chain. Find that transaction first. The check is deliberately strict (a HARD STOP): the
+spender must be the batch, its cancel, or a version tagged with the batch id that pays the same receivers as the record
+Blade confirmed. A version with another receiver set, or a consolidation version of a payout batch, raises the same
+CRITICAL ALERT: Blade's accounting of what was paid diverged from the chain and an operator must investigate (the
+oracle side belongs to the batch-failure task, AD-1276). To add fee
 funds, send new UTXOs to the fee address (a larger top-up joins the batch when the fee change cannot pay alone).
 `ALERT: the bridging address cannot pay the batch without a dust remainder` is a stuck state: it clears with a new
 deposit (preferred). A manual top-up of the bridging address clears it too, but the bridge does not track it in

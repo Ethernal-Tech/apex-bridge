@@ -236,7 +236,7 @@ func (bco *BitcoinChainOperations) GenerateBatchTransaction(
 		return nil, err
 	}
 
-	prev, err := bco.resolvePreviousBatch(ctx, destinationChain, batchNonceID, scripts, feeAddr)
+	prev, err := bco.resolvePreviousBatch(ctx, destinationChain, batchNonceID)
 	if err != nil {
 		return nil, err
 	}
@@ -288,21 +288,12 @@ func (bco *BitcoinChainOperations) GenerateBatchTransaction(
 
 	batch, err := txbuilder.BuildBatch(params)
 	if err == nil && bco.exceedsInputCap(batch) {
-		// The library does not know the configured cap and walks the UTXOs in outpoint order, so it may
-		// pick many small coins although the largest ones would do (after a consolidation, the merged
-		// coin). Offer only the largest ones the cap allows: if they pay, that is the payout.
-		capped := params
-		capped.BridgingUtxos = largestUtxos(bridgingUtxos, bco.config.MaxInputsPerBatch)
+		err = fmt.Errorf("%w: the batch would spend %d bridging inputs, the configured maximum is %d",
+			txbuilder.ErrTooManyInputs, countGroup(batch, btcwallet.GroupBridging), bco.config.MaxInputsPerBatch)
+	}
 
-		var retry *btcwallet.Batch
-
-		retry, err = txbuilder.BuildBatch(capped)
-		if err == nil && !bco.exceedsInputCap(retry) {
-			batch = retry
-		} else {
-			err = fmt.Errorf("%w: the batch would spend %d bridging inputs, the configured maximum is %d",
-				txbuilder.ErrTooManyInputs, countGroup(batch, btcwallet.GroupBridging), bco.config.MaxInputsPerBatch)
-		}
+	if errors.Is(err, txbuilder.ErrTooManyInputs) {
+		batch, err = bco.retryWithLargestCoins(params, bridgingUtxos, len(receivers), scripts, err)
 	}
 
 	if errors.Is(err, txbuilder.ErrTooManyInputs) {
@@ -349,6 +340,42 @@ func (bco *BitcoinChainOperations) GenerateBatchTransaction(
 		TxRaw:               record,
 		TxHash:              txHash.String(),
 	}, nil
+}
+
+// retryWithLargestCoins is the second try of a payout that needs more bridging inputs than allowed. The
+// library walks the UTXOs in outpoint order and does not know the configured cap, so it may pick many
+// small coins although the largest ones would do (after a consolidation, the merged coin). Only the
+// largest coins the limit allows are offered (the configured maximum, else the TRUC size limit): if
+// they pay, that is the payout. It falls through to consolidation (ErrTooManyInputs) only when the
+// retry itself fails with ErrTooManyInputs or ErrInsufficientFunds; any other error (a fee pool, dust,
+// outputs) is returned unchanged, because a consolidation would not fix it.
+func (bco *BitcoinChainOperations) retryWithLargestCoins(
+	params txbuilder.BatchParams, bridging []provider.Utxo, receivers int, scripts *bitcointx.BridgeScripts,
+	first error,
+) (*btcwallet.Batch, error) {
+	limit := bco.config.MaxInputsPerBatch
+	if limit <= 0 {
+		// receivers, the two changes, the anchor and the tag; BuildBatch has the final say
+		limit = txbuilder.MaxInputsPerBatch(receivers+4, scripts.Bridge)
+	}
+
+	capped := params
+	capped.BridgingUtxos = largestUtxos(bridging, limit)
+
+	retry, err := txbuilder.BuildBatch(capped)
+
+	switch {
+	case err == nil && !bco.exceedsInputCap(retry):
+		return retry, nil
+	case err == nil:
+		return nil, fmt.Errorf("%w: the batch would spend %d bridging inputs, the configured maximum is %d",
+			txbuilder.ErrTooManyInputs, countGroup(retry, btcwallet.GroupBridging), bco.config.MaxInputsPerBatch)
+	case errors.Is(err, txbuilder.ErrTooManyInputs), errors.Is(err, txbuilder.ErrInsufficientFunds):
+		// not payable within the limit: the consolidation is the way out
+		return nil, fmt.Errorf("%w: %w", txbuilder.ErrTooManyInputs, first)
+	default:
+		return nil, err
+	}
 }
 
 // largestUtxos returns the n largest UTXOs, ties by outpoint, so the choice does not depend on the order
