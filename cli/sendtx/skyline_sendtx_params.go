@@ -2,6 +2,7 @@ package clisendtx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	cardanotx "github.com/Ethernal-Tech/apex-bridge/cardano"
+	clibitcoin "github.com/Ethernal-Tech/apex-bridge/cli/bitcoin"
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/contractbinding"
 	ethtxhelper "github.com/Ethernal-Tech/apex-bridge/eth/txhelper"
@@ -57,7 +59,7 @@ const (
 )
 
 type sendSkylineTxParams struct {
-	txType string // cardano, evm or solana
+	txType string // cardano, evm, solana or bitcoin
 
 	privateKeyRaw      string
 	stakePrivateKeyRaw string
@@ -91,6 +93,14 @@ type sendSkylineTxParams struct {
 	solanaTreasuryAddress  solana.PublicKey
 	solanaProgramID        string
 	solanaURL              string
+
+	// bitcoin: btcNodeSrc is the node of a Bitcoin source chain, btcNodeDst the one used to wait
+	// for funds on a Bitcoin destination.
+	btcNodeSrc     clibitcoin.NodeFlags
+	btcNodeDst     clibitcoin.NodeFlags
+	btcAddressType string
+	btcFeeRate     float64
+	btcSigner      *clibitcoin.Signer
 
 	feeAmount          *big.Int
 	operationFeeAmount *big.Int
@@ -133,6 +143,12 @@ func getSendSkylineTxCommand() *cobra.Command {
 			chainType: common.ChainTypeSolanaStr,
 			addFlags:  addSolanaSkylineFlags,
 		},
+		{
+			use:       common.ChainTypeBitcoinStr,
+			short:     "send skyline transaction from bitcoin source chain",
+			chainType: common.ChainTypeBitcoinStr,
+			addFlags:  addBitcoinSkylineFlags,
+		},
 	}
 
 	for _, chainCommand := range chainCommands {
@@ -149,6 +165,10 @@ func getSendSkylineTxCommand() *cobra.Command {
 		addCommonSkylineFlags(subCmd, params)
 		chainCommand.addFlags(subCmd, params)
 
+		if chainCommand.chainType != common.ChainTypeBitcoinStr {
+			addBitcoinDestinationFlags(subCmd, params)
+		}
+
 		cmd.AddCommand(subCmd)
 	}
 
@@ -159,7 +179,8 @@ func (p *sendSkylineTxParams) validateFlags() error {
 	if p.txType != "" &&
 		p.txType != common.ChainTypeEVMStr &&
 		p.txType != common.ChainTypeCardanoStr &&
-		p.txType != common.ChainTypeSolanaStr {
+		p.txType != common.ChainTypeSolanaStr &&
+		p.txType != common.ChainTypeBitcoinStr {
 		return fmt.Errorf("invalid --%s type not supported", txTypeFlag)
 	}
 
@@ -184,6 +205,17 @@ func (p *sendSkylineTxParams) validateFlags() error {
 		if err := p.validateSolanaFlags(); err != nil {
 			return err
 		}
+	case common.ChainTypeBitcoinStr:
+		if p.chainIDConverter.IsBitcoinChainID(p.chainIDDst) {
+			return errors.New("bitcoin to bitcoin bridging is not supported")
+		}
+
+		// the bitcoin checks need the parsed receivers
+		if err := p.parseReceivers(); err != nil {
+			return err
+		}
+
+		return p.validateBitcoinFlags()
 	case common.ChainTypeCardanoStr, "":
 		if err := p.validateCardanoFlags(); err != nil {
 			return err
@@ -233,6 +265,11 @@ func (p *sendSkylineTxParams) validateCommonFlags() error {
 	minFeeForBridging, minOperationFee :=
 		srcChainConfig.MinFeeForBridging, srcChainConfig.MinOperationFee
 
+	if p.txType == common.ChainTypeBitcoinStr {
+		// the fees of a bitcoin deposit are satoshis, checked by validateBitcoinFlags
+		return p.validateDestinationURLFlags()
+	}
+
 	specifiedBridgingFee, specifiedOperationFee := big.NewInt(0), big.NewInt(0)
 
 	switch p.txType {
@@ -259,6 +296,19 @@ func (p *sendSkylineTxParams) validateCommonFlags() error {
 }
 
 func (p *sendSkylineTxParams) validateDestinationURLFlags() error {
+	if p.btcNodeDst.IsSet() && !p.chainIDConverter.IsBitcoinChainID(p.chainIDDst) {
+		return fmt.Errorf("--%s should only be used for a Bitcoin destination", clibitcoin.URLFlagName(btcDstSuffix))
+	}
+
+	if p.chainIDConverter.IsBitcoinChainID(p.chainIDDst) {
+		if p.ogmiosURLDst != "" || p.rpcURL != "" || p.rpcURLDst != "" || p.solanaURL != "" {
+			return fmt.Errorf("a Bitcoin destination is watched with --%s, not with another chain's url",
+				clibitcoin.URLFlagName(btcDstSuffix))
+		}
+
+		return nil
+	}
+
 	solanaURLIsDestFlag := p.txType != common.ChainTypeSolanaStr
 	rpcURLIsDestFlag := p.txType != common.ChainTypeEVMStr
 
@@ -504,6 +554,10 @@ func (p *sendSkylineTxParams) parseReceivers() error {
 
 	p.receiversParsed = receivers
 
+	if p.chainIDConverter.IsBitcoinChainID(p.chainIDDst) {
+		return p.validateBitcoinDestination()
+	}
+
 	return nil
 }
 
@@ -745,6 +799,8 @@ func (p *sendSkylineTxParams) Execute(
 		return p.executeEvm(ctx, outputter)
 	case common.ChainTypeSolanaStr:
 		return p.executeSolana(ctx, outputter)
+	case common.ChainTypeBitcoinStr:
+		return p.executeBitcoin(ctx, outputter)
 	case common.ChainTypeCardanoStr, "":
 		return p.executeCardano(ctx, outputter)
 	default:
@@ -1123,6 +1179,11 @@ func waitForSolanaSkylineTx(
 // Cardano inputs are already in DFM; Solana inputs are in lamports; EVM inputs are in Wei.
 func (p *sendSkylineTxParams) receiversInDfm() []*receiverAmount {
 	switch p.txType {
+	case common.ChainTypeBitcoinStr:
+		// satoshis to DFM, rounded down: waiting for a little less is safe
+		return convertReceiversAmounts(p.receiversParsed, func(sats *big.Int) *big.Int {
+			return new(big.Int).Div(sats, big.NewInt(common.SatsPerDfm))
+		})
 	case common.ChainTypeSolanaStr:
 		return convertReceiversAmounts(p.receiversParsed, common.LamportsToDfm)
 	case common.ChainTypeEVMStr:
@@ -1133,6 +1194,10 @@ func (p *sendSkylineTxParams) receiversInDfm() []*receiverAmount {
 }
 
 func (p *sendSkylineTxParams) waitForSkylineDestinationTx(ctx context.Context) (bool, error) {
+	if p.chainIDConverter.IsBitcoinChainID(p.chainIDDst) {
+		return p.waitForBitcoinDestination(ctx)
+	}
+
 	receiversDfm := p.receiversInDfm()
 
 	if p.chainIDConverter.IsCardanoChainID(p.chainIDDst) && p.ogmiosURLDst != "" {
