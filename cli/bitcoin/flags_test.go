@@ -85,7 +85,8 @@ func TestHotWalletIncrementValidate(t *testing.T) {
 			ChainID: "bitcoin", ChainIDsConfig: chainIDsFile(t),
 		},
 		node:        NodeFlags{URL: "http://127.0.0.1:18443"},
-		keyRaw:      testKey,
+		key:         KeyFlags{Key: testKey},
+		fee:         FeeFlags{MaxFeeRate: DefaultMaxFeeRateSatPerVB},
 		addressType: "p2wpkh",
 		amount:      MinHotWalletIncrementSats,
 	}
@@ -98,11 +99,11 @@ func TestHotWalletIncrementValidate(t *testing.T) {
 	require.ErrorContains(t, q.validateFlags(), "--amount")
 
 	q = *p
-	q.keyRaw = ""
+	q.key = KeyFlags{}
 	require.ErrorContains(t, q.validateFlags(), "--key")
 
 	q = *p
-	q.keyRaw = "zz"
+	q.key = KeyFlags{Key: "zz"}
 	err := q.validateFlags()
 	require.ErrorContains(t, err, "--key")
 	require.NotContains(t, err.Error(), "zz\"")

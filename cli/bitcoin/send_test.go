@@ -140,7 +140,7 @@ func TestSendDepositFundNote(t *testing.T) {
 	prov := newFakeProvider()
 	prov.fund(s.Address(), s.Script(), 500_000)
 
-	res, err := sendFund(context.Background(), prov, s, &BridgeAddresses{ChainID: "bitcoin", Bridge: bridgeAddr}, 13, 50_000, 0)
+	res, err := sendFund(context.Background(), prov, s, &BridgeAddresses{ChainID: "bitcoin", Bridge: bridgeAddr}, 13, 50_000, SendOptions{})
 	require.NoError(t, err)
 	require.Contains(t, res.GetOutput(), "hot wallet increment")
 
@@ -214,7 +214,7 @@ func TestSendPlainHasNoNoteAndNoBridgeOutput(t *testing.T) {
 	prov := newFakeProvider()
 	prov.fund(s.Address(), s.Script(), 500_000)
 
-	res, err := SendPlain(context.Background(), prov, s, feeAddr, 40_000, 0)
+	res, err := SendPlain(context.Background(), prov, s, feeAddr, 40_000, SendOptions{})
 	require.NoError(t, err)
 	require.EqualValues(t, 40_000, res.Value)
 
@@ -227,7 +227,7 @@ func TestSendPlainHasNoNoteAndNoBridgeOutput(t *testing.T) {
 	require.EqualValues(t, 40_000, tx.TxOut[0].Value)
 
 	// dust is refused before anything is built
-	_, err = SendPlain(context.Background(), prov, s, feeAddr, 100, 0)
+	_, err = SendPlain(context.Background(), prov, s, feeAddr, 100, SendOptions{})
 	require.ErrorContains(t, err, "receiver output")
 	require.Len(t, prov.broadcast, 1)
 }

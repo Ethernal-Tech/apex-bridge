@@ -2,6 +2,7 @@ package clibitcoin
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	btccommon "github.com/Ethernal-Tech/bitcoin-infrastructure/common"
@@ -65,40 +66,51 @@ func TestResolveBridgeAddressesRejects(t *testing.T) {
 func TestRequireConsistent(t *testing.T) {
 	t.Parallel()
 
-	a := &BridgeAddresses{Bridge: "b", Fee: "f"}
+	s := newTestSigner(t, AddressTypeP2TR)
+	other := newTestSignerKey(t, "0000000000000000000000000000000000000000000000000000000000000003", AddressTypeP2TR)
+	a := &BridgeAddresses{Network: btccommon.NetworkRegtest, Bridge: s.Address(), Fee: other.Address()}
 	require.NoError(t, a.RequireConsistent(), "not set on Blade yet is fine")
 
-	a.RegisteredBridge, a.RegisteredFee = "b", "f"
+	a.RegisteredBridge, a.RegisteredFee = s.Address(), other.Address()
 	require.NoError(t, a.RequireConsistent())
 
-	a.RegisteredBridge = "other"
+	a.RegisteredBridge = other.Address()
 	require.ErrorContains(t, a.RequireConsistent(), "bridging address on Blade")
 
-	a.RegisteredBridge, a.RegisteredFee = "b", "other"
+	a.RegisteredBridge, a.RegisteredFee = s.Address(), s.Address()
 	require.ErrorContains(t, a.RequireConsistent(), "fee address on Blade")
+
+	// AD-1279: the same address in upper case is the same address
+	a.RegisteredBridge, a.RegisteredFee = strings.ToUpper(s.Address()), other.Address()
+	require.NoError(t, a.RequireConsistent())
 }
 
 func TestVerify(t *testing.T) {
 	t.Parallel()
 
-	addrs := &BridgeAddresses{Bridge: "b", Fee: "f", RegisteredBridge: "b", RegisteredFee: "f"}
+	b := newTestSignerKey(t, "0000000000000000000000000000000000000000000000000000000000000003", AddressTypeP2TR).Address()
+	f := newTestSignerKey(t, "0000000000000000000000000000000000000000000000000000000000000004", AddressTypeP2TR).Address()
+	addrs := &BridgeAddresses{Network: btccommon.NetworkRegtest, Bridge: b, Fee: f, RegisteredBridge: b, RegisteredFee: f}
 
 	res, err := verify(addrs, "", "")
 	require.NoError(t, err)
 	require.Contains(t, res.GetOutput(), "OK")
 
-	res, err = verify(addrs, "b", "f")
+	res, err = verify(addrs, b, f)
 	require.NoError(t, err)
 	require.NotContains(t, res.GetOutput(), "MISMATCH")
 
-	_, err = verify(addrs, "x", "")
-	require.ErrorContains(t, err, "differs from the derived b")
+	// AD-1279: compared as scripts, so the case does not matter
+	_, err = verify(addrs, strings.ToUpper(b), strings.ToUpper(f))
+	require.NoError(t, err)
 
-	// the fee address given where the bridging one is expected is a mismatch
-	_, err = verify(addrs, "f", "")
-	require.Error(t, err)
+	_, err = verify(addrs, f, "")
+	require.ErrorContains(t, err, "differs from the derived")
+
+	_, err = verify(addrs, "garbage", "")
+	require.ErrorContains(t, err, "differs from the derived")
 
 	// Blade has no address yet
-	_, err = verify(&BridgeAddresses{Bridge: "b", Fee: "f"}, "", "")
+	_, err = verify(&BridgeAddresses{Network: btccommon.NetworkRegtest, Bridge: b, Fee: f}, "", "")
 	require.ErrorContains(t, err, "not set")
 }

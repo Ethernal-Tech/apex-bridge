@@ -5,7 +5,8 @@ package clibitcoin
 
 import (
 	"fmt"
-	"os"
+	"net/netip"
+	"net/url"
 	"path/filepath"
 	"strings"
 
@@ -24,6 +25,7 @@ const (
 	nodeURLFlagBase      = "btc-node-url"
 	nodeAuthFlagBase     = "btc-node-auth"
 	nodeAuthFileFlagBase = "btc-node-auth-file"
+	nodeInsecureFlagBase = "btc-node-insecure"
 )
 
 // NodeFlags is the connection to a Bitcoin Core compatible node given on the command line. The
@@ -33,6 +35,8 @@ type NodeFlags struct {
 	URL      string
 	Auth     string
 	AuthFile string
+	// Insecure allows credentials over plain http to a host that is not loopback or private.
+	Insecure bool
 
 	suffix string
 }
@@ -51,6 +55,8 @@ func (n *NodeFlags) RegisterFlags(cmd *cobra.Command, suffix, what string) {
 			"holding one of them")
 	cmd.Flags().StringVar(&n.AuthFile, nodeAuthFileFlagBase+suffix, "",
 		"path to a file with the "+what+" bitcoin node auth (user:password or cookie:<path>)")
+	cmd.Flags().BoolVar(&n.Insecure, nodeInsecureFlagBase+suffix, false,
+		"allow the "+what+" bitcoin node credentials over plain http to a host that is not loopback or private")
 	cmd.MarkFlagsMutuallyExclusive(nodeAuthFlagBase+suffix, nodeAuthFileFlagBase+suffix)
 }
 
@@ -63,9 +69,55 @@ func (n *NodeFlags) Validate() error {
 		return fmt.Errorf("invalid --%s flag", nodeURLFlagBase+n.suffix)
 	}
 
-	_, err := n.nodeRPC()
+	rpc, err := n.nodeRPC()
+	if err != nil {
+		return err
+	}
 
-	return err
+	hasCreds := rpc.User != "" || rpc.CookieFile != ""
+	if hasCreds && !n.Insecure && !safeForCredentials(n.URL) {
+		return fmt.Errorf("--%s: credentials would go over plain http to a host that is not loopback or private; "+
+			"use https or pass --%s", nodeURLFlagBase+n.suffix, nodeInsecureFlagBase+n.suffix)
+	}
+
+	return nil
+}
+
+// ValidateOptional is Validate for a node that may be left out. Auth given without a url is an
+// error: it would be silently ignored.
+func (n *NodeFlags) ValidateOptional() error {
+	if n.IsSet() {
+		return n.Validate()
+	}
+
+	if n.Auth != "" || n.AuthFile != "" || n.Insecure {
+		return fmt.Errorf("--%s and --%s need --%s",
+			nodeAuthFlagBase+n.suffix, nodeAuthFileFlagBase+n.suffix, nodeURLFlagBase+n.suffix)
+	}
+
+	return nil
+}
+
+// safeForCredentials is true for https, and for http to a loopback or private (RFC1918, ULA)
+// address or localhost.
+func safeForCredentials(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+
+	if u.Scheme == "https" {
+		return true
+	}
+
+	host := u.Hostname()
+	if host == "localhost" {
+		return true
+	}
+
+	ip, err := netip.ParseAddr(host)
+
+	return err == nil && (ip.IsLoopback() || ip.IsPrivate())
 }
 
 // NodeRPC returns the node endpoint as the chain config holds it; String of the result redacts
@@ -99,29 +151,8 @@ func (n *NodeFlags) nodeRPC() (bitcointx.NodeRPC, error) {
 }
 
 func (n *NodeFlags) resolveAuth() (string, error) {
-	switch {
-	case n.Auth != "" && n.AuthFile != "":
-		return "", fmt.Errorf("specify only one of --%s or --%s",
-			nodeAuthFlagBase+n.suffix, nodeAuthFileFlagBase+n.suffix)
-	case n.AuthFile != "":
-		content, err := os.ReadFile(filepath.Clean(n.AuthFile))
-		if err != nil {
-			return "", fmt.Errorf("--%s: %w", nodeAuthFileFlagBase+n.suffix, err)
-		}
-
-		return strings.TrimSpace(string(content)), nil
-	case strings.HasPrefix(n.Auth, nodeAuthEnvPrefix):
-		name := strings.TrimPrefix(n.Auth, nodeAuthEnvPrefix)
-
-		value := strings.TrimSpace(os.Getenv(name))
-		if name == "" || value == "" {
-			return "", fmt.Errorf("--%s: environment variable %q is empty or not set", nodeAuthFlagBase+n.suffix, name)
-		}
-
-		return value, nil
-	default:
-		return n.Auth, nil
-	}
+	return ResolveSecret(
+		nodeAuthFlagBase+n.suffix, n.Auth, nodeAuthFileFlagBase+n.suffix, n.AuthFile)
 }
 
 // NewProvider connects to the node. It makes no request.

@@ -19,6 +19,8 @@ const (
 	privateKeyFlag     = "key"
 	addressTypeFlag    = "address-type"
 	feeRateFlag        = "btc-fee-rate"
+	maxFeeRateFlag     = "btc-max-fee-rate"
+	forceFlag          = "force"
 	amountFlag         = "amount"
 
 	// DefaultBridgeSCAddress is the address of the Bridge contract on Blade.
@@ -43,6 +45,33 @@ func (b *BladeFlags) RegisterFlags(cmd *cobra.Command) {
 	cmd.Flags().StringVar(&b.BridgeSCAddr, bridgeSCAddrFlag, DefaultBridgeSCAddress, "bridge smart contract address")
 	cmd.Flags().StringVar(&b.ChainID, chainIDFlag, common.ChainIDStrBitcoin, "bitcoin chain ID as in the chain IDs config")
 	cmd.Flags().StringVar(&b.ChainIDsConfig, chainIDsConfigFlag, "", "path to the chain IDs config file")
+}
+
+// RegisterConnectionFlags adds only --bridge-url and --bridge-addr, for a command that has its own
+// chain and chain IDs config flags (the chain and converter are then set by the command).
+func (b *BladeFlags) RegisterConnectionFlags(cmd *cobra.Command, urlDesc string) {
+	cmd.Flags().StringVar(&b.BridgeNodeURL, bridgeNodeURLFlag, "", urlDesc)
+	cmd.Flags().StringVar(&b.BridgeSCAddr, bridgeSCAddrFlag, DefaultBridgeSCAddress, "bridge smart contract address")
+}
+
+// IsSet tells whether a Blade url was given.
+func (b *BladeFlags) IsSet() bool { return b.BridgeNodeURL != "" }
+
+// ValidateConnection checks --bridge-url and --bridge-addr when the url is given.
+func (b *BladeFlags) ValidateConnection() error {
+	if !b.IsSet() {
+		return nil
+	}
+
+	if !common.IsValidHTTPURL(b.BridgeNodeURL) {
+		return fmt.Errorf("invalid --%s flag", bridgeNodeURLFlag)
+	}
+
+	if !ethcommon.IsHexAddress(b.BridgeSCAddr) {
+		return fmt.Errorf("invalid --%s flag", bridgeSCAddrFlag)
+	}
+
+	return nil
 }
 
 // Validate checks the flags and loads the chain IDs config.

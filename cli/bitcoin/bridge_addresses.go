@@ -1,6 +1,7 @@
 package clibitcoin
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -150,15 +151,28 @@ func ResolveBridgeAddresses(
 func (a *BridgeAddresses) RequireConsistent() error {
 	var errs []error
 
-	if a.RegisteredBridge != "" && a.RegisteredBridge != a.Bridge {
+	if a.RegisteredBridge != "" && !a.SameAddress(a.RegisteredBridge, a.Bridge) {
 		errs = append(errs, fmt.Errorf("bridging address on Blade is %s but the validator keys give %s",
 			a.RegisteredBridge, a.Bridge))
 	}
 
-	if a.RegisteredFee != "" && a.RegisteredFee != a.Fee {
+	if a.RegisteredFee != "" && !a.SameAddress(a.RegisteredFee, a.Fee) {
 		errs = append(errs, fmt.Errorf("fee address on Blade is %s but the validator keys give %s",
 			a.RegisteredFee, a.Fee))
 	}
 
 	return errors.Join(errs...)
+}
+
+// SameAddress compares two addresses by the script they pay to, so that the case of a bech32
+// address does not matter. An address that does not decode on the network is never the same.
+func (a *BridgeAddresses) SameAddress(x, y string) bool {
+	sx, err := btcwallet.PkScriptFromAddress(x, a.Network)
+	if err != nil {
+		return false
+	}
+
+	sy, err := btcwallet.PkScriptFromAddress(y, a.Network)
+
+	return err == nil && bytes.Equal(sx, sy)
 }

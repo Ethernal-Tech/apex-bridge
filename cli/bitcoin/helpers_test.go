@@ -14,6 +14,7 @@ import (
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	ethcommon "github.com/ethereum/go-ethereum/common"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
@@ -29,6 +30,7 @@ type fakeProvider struct {
 	utxos     map[string][]provider.Utxo
 	txs       map[chainhash.Hash]*wire.MsgTx
 	broadcast []*wire.MsgTx
+	estimate  provider.FeeRate
 }
 
 func newFakeProvider() *fakeProvider {
@@ -58,7 +60,13 @@ func (f *fakeProvider) GetTip(context.Context) (provider.Tip, error) {
 	return provider.Tip{Height: 100}, nil
 }
 
-func (f *fakeProvider) EstimateFeeRate(context.Context, int) (provider.FeeRate, error) { return 2, nil }
+func (f *fakeProvider) EstimateFeeRate(context.Context, int) (provider.FeeRate, error) {
+	if f.estimate != 0 {
+		return f.estimate, nil
+	}
+
+	return 2, nil
+}
 
 func (f *fakeProvider) Broadcast(_ context.Context, tx *wire.MsgTx) (chainhash.Hash, error) {
 	f.mu.Lock()
@@ -163,3 +171,22 @@ func verifyScripts(t *testing.T, tx *wire.MsgTx, prevOuts map[wire.OutPoint]*wir
 		require.NoError(t, vm.Execute(), "input %d", i)
 	}
 }
+
+func newTestSignerKey(t *testing.T, key string, typ AddressType) *Signer {
+	t.Helper()
+
+	s, err := NewSigner(key, typ, btccommon.NetworkRegtest)
+	require.NoError(t, err)
+
+	return s
+}
+
+type ethAddress = ethcommon.Address
+
+type nullOutputter struct{}
+
+func (*nullOutputter) SetError(error)                           {}
+func (*nullOutputter) SetCommandResult(common.ICommandResult)   {}
+func (*nullOutputter) WriteOutput()                             {}
+func (*nullOutputter) WriteCommandResult(common.ICommandResult) {}
+func (*nullOutputter) Write(p []byte) (int, error)              { return len(p), nil }

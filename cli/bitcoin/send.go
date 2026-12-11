@@ -12,6 +12,7 @@ import (
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/txbuilder"
 	btcwallet "github.com/Ethernal-Tech/bitcoin-infrastructure/wallet"
 	cardanowallet "github.com/Ethernal-Tech/cardano-infrastructure/wallet"
+	"github.com/btcsuite/btcd/wire/v2"
 	ethcommon "github.com/ethereum/go-ethereum/common"
 	"github.com/gagliardetto/solana-go"
 
@@ -117,6 +118,34 @@ func CheckAddressIsTaproot(signer *Signer, flag, addr string) error {
 	return nil
 }
 
+// DefaultMaxFeeRateSatPerVB is the highest Bitcoin fee rate a CLI transaction may pay unless
+// --btc-max-fee-rate says otherwise.
+const DefaultMaxFeeRateSatPerVB = 500.0
+
+// maxFeePercent is the share of the sent amount the network fee may take unless --force is given.
+const maxFeePercent = 10
+
+// SendOptions are the fee settings of a transaction the CLI broadcasts.
+type SendOptions struct {
+	// FeeRate is the Bitcoin fee rate in sat/vB, zero to take the node's estimate.
+	FeeRate provider.FeeRate
+	// MaxFeeRate is the highest rate the transaction may use, estimated or given; zero means
+	// DefaultMaxFeeRateSatPerVB.
+	MaxFeeRate provider.FeeRate
+	// Force allows a network fee above maxFeePercent of the sent amount.
+	Force bool
+	// Log is told the fee before the broadcast; may be nil.
+	Log func(string)
+}
+
+func (o SendOptions) maxFeeRate() provider.FeeRate {
+	if o.MaxFeeRate == 0 {
+		return provider.FeeRate(DefaultMaxFeeRateSatPerVB)
+	}
+
+	return o.MaxFeeRate
+}
+
 // DepositRequest is a SKY note deposit to the bridging address.
 type DepositRequest struct {
 	BridgeAddr   string
@@ -125,10 +154,10 @@ type DepositRequest struct {
 	Amount       uint64
 	BridgingFee  uint64
 	OperationFee uint64
-	// Fund makes the note a fund (hot wallet increment) instead of a bridging request.
+	// Fund makes the note a fund (hot wallet increment) instead of a bridging request. A fund
+	// note carries no fees.
 	Fund bool
-	// FeeRate is the Bitcoin fee rate in sat/vB, zero to take the node's estimate.
-	FeeRate provider.FeeRate
+	SendOptions
 }
 
 // SendResult is what was broadcast.
@@ -143,23 +172,32 @@ type SendResult struct {
 }
 
 // SendDeposit builds the deposit with bitcoin-infrastructure/sendtx, signs it with the local key
-// and broadcasts it. The transaction is checked against the oracle's rules before it is signed:
-// one bridge output, one note, and V = amount + bridging fee + operation fee.
+// and broadcasts it. The transaction is checked against the oracle's rules and against the
+// request before it is signed (see checkDeposit).
 func SendDeposit(
 	ctx context.Context, p provider.ITxProvider, signer *Signer, req DepositRequest,
 ) (*SendResult, error) {
+	if req.Amount == 0 || req.Amount > math.MaxInt64-req.BridgingFee-req.OperationFee ||
+		req.BridgingFee > maxFee || req.OperationFee > maxFee {
+		return nil, errors.New("amount or fees out of range")
+	}
+
+	if req.Fund && (req.BridgingFee != 0 || req.OperationFee != 0) {
+		return nil, errors.New("a fund note carries no fees")
+	}
+
 	dto := btcsendtx.BridgingTxDto{
-		Network:            signer.Network(),
-		SenderAddr:         signer.Address(),
-		SenderTaprootKey:   signer.TaprootKey(),
-		BridgeAddr:         req.BridgeAddr,
-		DstChainID:         req.DstChainID,
-		Receiver:           req.Receiver,
-		Amount:             req.Amount,
-		BridgingFee:        req.BridgingFee,
-		OperationFee:       req.OperationFee,
-		FeeRate:            req.FeeRate,
-		SenderRedeemScript: nil,
+		Network:          signer.Network(),
+		SenderAddr:       signer.Address(),
+		SenderTaprootKey: signer.TaprootKey(),
+		BridgeAddr:       req.BridgeAddr,
+		DstChainID:       req.DstChainID,
+		Receiver:         req.Receiver,
+		Amount:           req.Amount,
+		BridgingFee:      req.BridgingFee,
+		OperationFee:     req.OperationFee,
+		FeeRate:          req.FeeRate,
+		MaxFeeRate:       req.maxFeeRate(),
 	}
 
 	build := btcsendtx.CreateBridgingTx
@@ -177,6 +215,10 @@ func SendDeposit(
 		return nil, err
 	}
 
+	if err := checkFee(tx, int64(req.Amount), req.SendOptions); err != nil { //nolint:gosec // checked above
+		return nil, err
+	}
+
 	txid, err := signer.SignAndBroadcast(ctx, p, tx)
 	if err != nil {
 		return nil, err
@@ -185,15 +227,87 @@ func SendDeposit(
 	return &SendResult{TxID: txid.String(), Value: value, Fee: tx.Fee, SenderAddr: signer.Address()}, nil
 }
 
-// checkDeposit parses the unsigned transaction the way the oracle does and compares it with the
-// request. It returns V.
+// checkFee tells the fee and refuses one above maxFeePercent of the sent amount, unless forced.
+func checkFee(tx *btcsendtx.Tx, sent int64, opts SendOptions) error {
+	if opts.Log != nil {
+		opts.Log(fmt.Sprintf("network fee %d sat at %.2f sat/vB (%d vB estimated)", tx.Fee, float64(tx.FeeRate), tx.VSize))
+	}
+
+	if !opts.Force && tx.Fee*100 > sent*maxFeePercent {
+		return fmt.Errorf("the network fee %d sat is more than %d%% of the %d sat sent; "+
+			"wait for lower fees or pass --force", tx.Fee, maxFeePercent, sent)
+	}
+
+	return nil
+}
+
+// auditOutputs checks the whole transaction, not only the outputs the oracle looks at: the
+// outputs are exactly wantOutputs, in order, plus at most one change output to the signer, and
+// what the inputs hold minus what the outputs pay is the fee the library reported. So no value
+// goes anywhere the request does not name and the fee is what it says.
+func auditOutputs(tx *btcsendtx.Tx, signer *Signer, wantOutputs []*wire.TxOut) error {
+	unsigned := tx.Packet.UnsignedTx
+	outs := unsigned.TxOut
+
+	if len(outs) != len(wantOutputs) && len(outs) != len(wantOutputs)+1 {
+		return fmt.Errorf("the transaction has %d outputs, expected %d or %d (with change)",
+			len(outs), len(wantOutputs), len(wantOutputs)+1)
+	}
+
+	for i, want := range wantOutputs {
+		if outs[i].Value != want.Value || !bytes.Equal(outs[i].PkScript, want.PkScript) {
+			return fmt.Errorf("output %d is not what was asked for", i)
+		}
+	}
+
+	if len(outs) > len(wantOutputs) && !bytes.Equal(outs[len(outs)-1].PkScript, signer.Script()) {
+		return errors.New("the change output does not go to the sender")
+	}
+
+	if len(tx.Packet.Inputs) != len(unsigned.TxIn) {
+		return errors.New("malformed PSBT")
+	}
+
+	var in, out int64
+
+	for i := range unsigned.TxIn {
+		utxo := tx.Packet.Inputs[i].WitnessUtxo
+		if utxo == nil {
+			return fmt.Errorf("input %d has no witness UTXO", i)
+		}
+
+		in += utxo.Value
+	}
+
+	for _, o := range outs {
+		out += o.Value
+	}
+
+	if in-out != tx.Fee {
+		return fmt.Errorf("the inputs hold %d sat and the outputs pay %d sat: a fee of %d sat, not the reported %d sat",
+			in, out, in-out, tx.Fee)
+	}
+
+	return nil
+}
+
+// checkDeposit parses the unsigned transaction the way the oracle does and compares every part of
+// it with the request: the note (type, destination, receiver, both fees), the value of the
+// bridge output and the rest of the outputs (see auditOutputs). It returns V.
 func checkDeposit(tx *btcsendtx.Tx, signer *Signer, req DepositRequest) (int64, error) {
 	bridgeScript, err := btcwallet.PkScriptFromAddress(req.BridgeAddr, signer.Network())
 	if err != nil {
 		return 0, fmt.Errorf("bridge address: %w", err)
 	}
 
-	deposit, err := btcsendtx.ParseDeposit(tx.Packet.UnsignedTx, [][]byte{bridgeScript}, signer.Script())
+	if len(tx.Packet.Inputs) == 0 || tx.Packet.Inputs[0].WitnessUtxo == nil {
+		return 0, errors.New("the first input has no witness UTXO")
+	}
+
+	// the refund goes to the script of the first input, as the PSBT says it
+	firstPrevout := tx.Packet.Inputs[0].WitnessUtxo.PkScript
+
+	deposit, err := btcsendtx.ParseDeposit(tx.Packet.UnsignedTx, [][]byte{bridgeScript}, firstPrevout)
 	if err != nil {
 		return 0, fmt.Errorf("the deposit would not be accepted by the oracle: %w", err)
 	}
@@ -203,18 +317,36 @@ func checkDeposit(tx *btcsendtx.Tx, signer *Signer, req DepositRequest) (int64, 
 		wantType = btcsendtx.TypeFund
 	}
 
-	// the amount is bounded by ValidateDepositAmount and the fees by ValidateFees
+	note := deposit.Note
+	// the amount is bounded by SendDeposit and the fees by ValidateFees
 	want := int64(req.Amount + req.BridgingFee + req.OperationFee) //nolint:gosec
 
 	switch {
-	case deposit.Note.Type != wantType:
-		return 0, fmt.Errorf("deposit note has type %s, expected %s", deposit.Note.Type, wantType)
+	case note.Type != wantType:
+		return 0, fmt.Errorf("deposit note has type %s, expected %s", note.Type, wantType)
+	case note.DestChainID != req.DstChainID:
+		return 0, fmt.Errorf("deposit note goes to chain %d, expected %d", note.DestChainID, req.DstChainID)
+	case note.Receiver.Encoding != req.Receiver.Encoding || !bytes.Equal(note.Receiver.Bytes, req.Receiver.Bytes):
+		return 0, errors.New("deposit note has another receiver than asked")
+	case note.BridgingFee != req.BridgingFee:
+		return 0, fmt.Errorf("deposit note has bridging fee %d, expected %d", note.BridgingFee, req.BridgingFee)
+	case note.OperationFee != req.OperationFee:
+		return 0, fmt.Errorf("deposit note has operation fee %d, expected %d", note.OperationFee, req.OperationFee)
 	case deposit.Value != want || deposit.BridgedAmount != int64(req.Amount): //nolint:gosec
 		return 0, fmt.Errorf("deposit pays %d sat to the bridge, expected %d", deposit.Value, want)
 	case deposit.RefundScript == nil:
-		return 0, errors.New("the sender script cannot receive a refund")
+		return 0, errors.New("the first input cannot receive a refund (not a standard script)")
 	case !bytes.Equal(deposit.RefundScript, signer.Script()):
 		return 0, errors.New("the first input is not the sender")
+	}
+
+	noteScript := tx.Packet.UnsignedTx.TxOut[deposit.NoteOutput].PkScript
+
+	err = auditOutputs(tx, signer, []*wire.TxOut{
+		wire.NewTxOut(want, bridgeScript), wire.NewTxOut(0, noteScript),
+	})
+	if err != nil {
+		return 0, err
 	}
 
 	return deposit.Value, nil
@@ -223,10 +355,10 @@ func checkDeposit(tx *btcsendtx.Tx, signer *Signer, req DepositRequest) (int64, 
 // SendPlain pays amount sats to addr with no note, from the key. It is how the fee address is
 // topped up: the oracle ignores a payment that has no output to the bridging address.
 func SendPlain(
-	ctx context.Context, p provider.ITxProvider, signer *Signer, addr string, amount uint64, feeRate provider.FeeRate,
+	ctx context.Context, p provider.ITxProvider, signer *Signer, addr string, amount uint64, opts SendOptions,
 ) (*SendResult, error) {
-	if amount > math.MaxInt64 {
-		return nil, errors.New("amount too large")
+	if amount == 0 || amount > math.MaxInt64 {
+		return nil, errors.New("amount out of range")
 	}
 
 	script, err := btcwallet.PkScriptFromAddress(addr, signer.Network())
@@ -243,10 +375,20 @@ func SendPlain(
 		SenderAddr:       signer.Address(),
 		SenderTaprootKey: signer.TaprootKey(),
 		Receivers:        []btcsendtx.SendReceiver{{Addr: addr, Amount: amount}},
-		FeeRate:          feeRate,
+		FeeRate:          opts.FeeRate,
+		MaxFeeRate:       opts.maxFeeRate(),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build transfer: %w", err)
+	}
+
+	err = auditOutputs(tx, signer, []*wire.TxOut{wire.NewTxOut(int64(amount), script)})
+	if err != nil {
+		return nil, err
+	}
+
+	if err := checkFee(tx, int64(amount), opts); err != nil {
+		return nil, err
 	}
 
 	txid, err := signer.SignAndBroadcast(ctx, p, tx)

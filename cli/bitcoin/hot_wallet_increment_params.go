@@ -12,15 +12,18 @@ import (
 	"github.com/Ethernal-Tech/apex-bridge/common"
 )
 
+const minIncrementFlag = "min-increment"
+
 // hotWalletIncrementParams sends BTC to the bridging address with a SKY fund note: the oracle
 // turns it into a hot wallet increment claim.
 type hotWalletIncrementParams struct {
-	blade       BladeFlags
-	node        NodeFlags
-	keyRaw      string
-	addressType string
-	amount      uint64
-	feeRate     float64
+	blade        BladeFlags
+	node         NodeFlags
+	key          KeyFlags
+	fee          FeeFlags
+	addressType  string
+	amount       uint64
+	minIncrement uint64
 
 	signer  *Signer
 	network btccommon.Network
@@ -29,11 +32,15 @@ type hotWalletIncrementParams struct {
 func (p *hotWalletIncrementParams) setFlags(cmd *cobra.Command) {
 	p.blade.RegisterFlags(cmd)
 	p.node.RegisterFlags(cmd, "", "")
-	cmd.Flags().StringVar(&p.keyRaw, privateKeyFlag, "", "bitcoin private key (64 hex characters) that pays")
+	p.key.RegisterFlags(cmd, privateKeyFlag, true)
+	p.fee.RegisterFlags(cmd)
 	cmd.Flags().StringVar(&p.addressType, addressTypeFlag, string(AddressTypeP2WPKH),
 		"address type of the key: p2wpkh or p2tr")
-	cmd.Flags().Uint64Var(&p.amount, amountFlag, 0, "amount to add to the hot wallet, in satoshis")
-	cmd.Flags().Float64Var(&p.feeRate, feeRateFlag, 0, "bitcoin fee rate in sat/vB (0 = node estimate)")
+	cmd.Flags().Uint64Var(&p.amount, amountFlag, 0,
+		"amount to add to the hot wallet, in satoshis; the oracle ignores one below the chain's "+
+			"MinHotWalletIncrementSats (see --"+minIncrementFlag+") and refunds it")
+	cmd.Flags().Uint64Var(&p.minIncrement, minIncrementFlag, MinHotWalletIncrementSats,
+		"the chain's MinHotWalletIncrementSats in satoshis, when it is higher than the default")
 }
 
 func (p *hotWalletIncrementParams) validateFlags() error {
@@ -45,31 +52,24 @@ func (p *hotWalletIncrementParams) validateFlags() error {
 		return err
 	}
 
-	if p.amount < MinHotWalletIncrementSats {
+	if err := p.fee.Validate(); err != nil {
+		return err
+	}
+
+	minimum := max(p.minIncrement, MinHotWalletIncrementSats)
+	if p.amount < minimum {
 		return fmt.Errorf("--%s must be at least %d sat, the least the oracle takes as a hot wallet increment",
-			amountFlag, MinHotWalletIncrementSats)
+			amountFlag, minimum)
 	}
 
-	return NewSignerFromFlags(p.keyRaw, p.addressType, p.blade.Converter.BitcoinNetworks[p.blade.ChainID], &p.signer)
-}
+	p.network = p.blade.Converter.BitcoinNetworks[p.blade.ChainID]
 
-// NewSignerFromFlags builds the signer from the --key and --address-type flags.
-func NewSignerFromFlags(keyRaw, addressType string, network btccommon.Network, out **Signer) error {
-	if keyRaw == "" {
-		return fmt.Errorf("flag --%s not specified", privateKeyFlag)
-	}
-
-	typ, err := ParseAddressType(addressType)
+	signer, err := p.key.Signer(p.addressType, p.network)
 	if err != nil {
-		return fmt.Errorf("--%s: %w", addressTypeFlag, err)
+		return err
 	}
 
-	signer, err := NewSigner(keyRaw, typ, network)
-	if err != nil {
-		return fmt.Errorf("--%s: %w", privateKeyFlag, err)
-	}
-
-	*out = signer
+	p.signer = signer
 
 	return nil
 }
@@ -92,26 +92,34 @@ func (p *hotWalletIncrementParams) Execute(outputter common.OutputFormatter) (co
 		return nil, err
 	}
 
+	return p.send(ctx, outputter, prov, addrs)
+}
+
+func (p *hotWalletIncrementParams) send(
+	ctx context.Context, outputter common.OutputFormatter, prov provider.ITxProvider, addrs *BridgeAddresses,
+) (common.ICommandResult, error) {
 	_, _ = outputter.Write([]byte("Submitting hot wallet increment..."))
 	outputter.WriteOutput()
 
-	chainNum := p.blade.Converter.ToChainIDNum(p.blade.ChainID)
-
-	return sendFund(ctx, prov, p.signer, addrs, chainNum, p.amount, provider.FeeRate(p.feeRate))
+	return sendFund(ctx, prov, p.signer, addrs, p.blade.Converter.ToChainIDNum(p.blade.ChainID), p.amount,
+		p.fee.Options(func(s string) {
+			_, _ = outputter.Write([]byte(s))
+			outputter.WriteOutput()
+		}))
 }
 
 func sendFund(
 	ctx context.Context, prov provider.ITxProvider, signer *Signer, addrs *BridgeAddresses,
-	chainNum uint8, amount uint64, feeRate provider.FeeRate,
+	chainNum uint8, amount uint64, opts SendOptions,
 ) (common.ICommandResult, error) {
 	res, err := SendDeposit(ctx, prov, signer, DepositRequest{
 		BridgeAddr: addrs.Bridge,
 		// a fund note still carries a receiver; it is not used
-		DstChainID: chainNum,
-		Receiver:   btcsendtx.Receiver{Encoding: btcsendtx.EncodingEVM, Bytes: make([]byte, 20)},
-		Amount:     amount,
-		Fund:       true,
-		FeeRate:    feeRate,
+		DstChainID:  chainNum,
+		Receiver:    btcsendtx.Receiver{Encoding: btcsendtx.EncodingEVM, Bytes: make([]byte, 20)},
+		Amount:      amount,
+		Fund:        true,
+		SendOptions: opts,
 	})
 	if err != nil {
 		return nil, err

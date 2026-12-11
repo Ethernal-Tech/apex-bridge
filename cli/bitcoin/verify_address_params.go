@@ -73,7 +73,7 @@ func verify(addrs *BridgeAddresses, bridging, fee string) (common.ICommandResult
 			status = "NOT SET"
 
 			errs = append(errs, fmt.Errorf("%s is not set", c.name))
-		case c.got != c.want:
+		case !addrs.SameAddress(c.got, c.want):
 			status = "MISMATCH"
 
 			errs = append(errs, fmt.Errorf("%s %s differs from the derived %s", c.name, c.got, c.want))
