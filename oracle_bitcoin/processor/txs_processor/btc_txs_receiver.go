@@ -2,7 +2,6 @@ package processor
 
 import (
 	"bytes"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/big"
@@ -742,8 +741,9 @@ func receiverAddress(receiver sendtx.Receiver) (string, error) {
 	case sendtx.EncodingCardano:
 		addr, err := cardanowallet.NewCardanoAddress(receiver.Bytes)
 		if err != nil {
-			// not a Cardano address: keep the bytes, no destination accepts this form
-			return "0x" + hex.EncodeToString(receiver.Bytes), nil //nolint:nilerr
+			// The deposit is refunded. It must not be bridged under another form of these bytes:
+			// 20 of them in hex would be a valid EVM address.
+			return "", fmt.Errorf("receiver is not a Cardano address: %w", err)
 		}
 
 		return addr.String(), nil

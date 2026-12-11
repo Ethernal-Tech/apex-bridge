@@ -427,6 +427,28 @@ func TestReceiverDepositShapes(t *testing.T) {
 		require.Zero(t, f.resolver.calls) // a deposit is not a batch: the bridge is not asked
 	})
 
+	// AD-1271: 20 bytes under the Cardano encoding are not a Cardano address. They must not become a
+	// hex EVM address and be bridged to it: the deposit is refunded.
+	t.Run("a Cardano receiver that is not a Cardano address is refunded", func(t *testing.T) {
+		t.Parallel()
+
+		bad := evmNote(sendtx.TypeBridge, 1500, 600)
+		bad.Receiver = sendtx.Receiver{
+			Encoding: sendtx.EncodingCardano,
+			Bytes:    goEthCommon.HexToAddress(testutil.TestEthAddr).Bytes(),
+		}
+
+		f := newReceiverFixture(t)
+		tx := f.deposit(15, 102_100, bad)
+
+		require.Len(t, f.feed(tx), 1)
+
+		got := f.unprocessed()
+		require.Len(t, got, 1)
+		require.Equal(t, common.TxTypeRefundRequest, mustType(t, got[0].Metadata))
+		require.Equal(t, testutil.SatsWei(102_100), got[0].Value)
+	})
+
 	t.Run("a valid note that also spends a bridge UTXO is a critical alert, no credit", func(t *testing.T) {
 		t.Parallel()
 
