@@ -34,9 +34,6 @@ type BitcoinChainObserverImpl struct {
 	indexerLogger       hclog.Logger
 	logger              hclog.Logger
 
-	// newSource builds the node client; tests replace it.
-	newSource func(config *oCore.BitcoinChainConfig, network btccommon.Network, logger hclog.Logger) (nodeSource, error)
-
 	blockHook func(chainID string, confirmedHeight int64)
 
 	outboxMu sync.Mutex
@@ -77,7 +74,6 @@ func NewBitcoinChainObserver(
 		txsReceiver:         txsReceiver,
 		indexerLogger:       indexerLogger,
 		logger:              logger,
-		newSource:           newBitcoindSource,
 		closedCh:            make(chan struct{}),
 		lastHeight:          int64(indexer.BeforeGenesisHeight),
 	}, nil
@@ -105,7 +101,7 @@ func (bo *BitcoinChainObserverImpl) Start() error {
 	// the node endpoint is logged through String(), never as the struct: it holds credentials
 	bo.logger.Debug("Starting bitcoin chain observer", "chainID", bo.config.ChainID, "node", bo.config.NodeRPC.String())
 
-	source, err := bo.newSource(bo.config, network, bo.indexerLogger)
+	source, err := newBitcoindSource(bo.config, network, bo.indexerLogger)
 	if err != nil {
 		return fmt.Errorf("failed to create the node client of chain %s: %w", bo.config.ChainID, err)
 	}

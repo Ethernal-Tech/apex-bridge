@@ -2,15 +2,12 @@ package chain
 
 import (
 	"bytes"
-	"errors"
 	"testing"
 
 	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/testutil"
-	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
-	btccommon "github.com/Ethernal-Tech/bitcoin-infrastructure/common"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
 	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/require"
@@ -56,7 +53,9 @@ func TestObserverStartDoesNotLogCredentials(t *testing.T) {
 
 	addrs := testutil.NewTestAddresses(t)
 	cfg := testutil.NewTestAppConfig(t, addrs).BitcoinChains[common.ChainIDStrBitcoin]
-	cfg.NodeRPC = bitcointx.NodeRPC{URL: "https://node.example/SECRETKEY", User: "SECRETUSER", Password: "SECRETPASS"}
+	// plain http to a remote host with credentials: the node client refuses it when it is built,
+	// before any request, so Start fails right after the log line without a node
+	cfg.NodeRPC = bitcointx.NodeRPC{URL: "http://node.example/SECRETKEY", User: "SECRETUSER", Password: "SECRETPASS"}
 
 	for _, json := range []bool{false, true} {
 		var buf bytes.Buffer
@@ -67,11 +66,7 @@ func TestObserverStartDoesNotLogCredentials(t *testing.T) {
 			t.Context(), cfg, []string{addrs.Bridge}, &core.BitcoinTxsReceiverMock{}, nil, logger, logger)
 		require.NoError(t, err)
 
-		observer.newSource = func(*oCore.BitcoinChainConfig, btccommon.Network, hclog.Logger) (nodeSource, error) {
-			return nil, errors.New("no node in a unit test")
-		}
-
-		require.Error(t, observer.Start())
+		require.ErrorContains(t, observer.Start(), "failed to create the node client")
 		require.Contains(t, buf.String(), "Starting bitcoin chain observer")
 		require.NotContains(t, buf.String(), "SECRET", "json=%v", json)
 	}
