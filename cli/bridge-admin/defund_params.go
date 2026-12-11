@@ -91,6 +91,13 @@ func (g *defundParams) ValidateFlags() error {
 		}
 	}
 
+	if g.chainIDConverter.IsBitcoinChainID(g.chainID) {
+		if err := validateBitcoinDefund(
+			g.chainIDConverter, g.chainID, currencyAmount, nativeTokenAmount, g.tokenID, g.address); err != nil {
+			return err
+		}
+	}
+
 	if !common.IsValidAddress(g.chainID, g.address, g.chainIDConverter) {
 		return fmt.Errorf("invalid address: --%s", addressFlag)
 	}
