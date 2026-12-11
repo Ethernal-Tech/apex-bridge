@@ -321,6 +321,12 @@ func (c *classifier) classify(tx *indexer.Tx) (*core.BitcoinTx, outcome, error) 
 	}
 	txHash := common.BitcoinTxHashBytesToString(tx.TxID[:])
 
+	// A coinbase tx is the block reward the miner pays out. It is relevant only when the miner
+	// paid one of its outputs to the bridging or fee address. It is never a bridging request:
+	// it has no inputs, so it has no sender to refund, and it carries no SKY note. Nothing is
+	// claimed for it and the value is an untracked donation, like a manual top-up. The output
+	// still lands in the indexer's UTXO set. Bitcoin lets it be spent only 100 blocks later
+	// (coinbase maturity), so the batcher must handle that when it selects coins (AD-1305).
 	if tx.Coinbase {
 		return btcTx, outcomeIgnored, nil
 	}
