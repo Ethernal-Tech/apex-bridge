@@ -3,12 +3,17 @@ package clibridgeadmin
 import (
 	"context"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	btccommon "github.com/Ethernal-Tech/bitcoin-infrastructure/common"
 	btcwallet "github.com/Ethernal-Tech/bitcoin-infrastructure/wallet"
+	ethcommon "github.com/ethereum/go-ethereum/common"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 
 	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
@@ -31,14 +36,20 @@ func btcConverter(t *testing.T) *common.ChainIDConverter {
 	return cfg.ToChainIDConverter()
 }
 
-type stubReader struct{ data []eth.ValidatorChainData }
+type stubReader struct {
+	data  []eth.ValidatorChainData
+	chain clibitcoin.RegisteredChain
+}
 
 func (r stubReader) ValidatorsChainData(context.Context, uint8) ([]eth.ValidatorChainData, error) {
 	return r.data, nil
 }
 
 func (r stubReader) RegisteredChain(context.Context, uint8) (clibitcoin.RegisteredChain, bool, error) {
-	return clibitcoin.RegisteredChain{ChainType: common.ChainTypeBitcoin}, true, nil
+	c := r.chain
+	c.ChainType = common.ChainTypeBitcoin
+
+	return c, true, nil
 }
 
 func validators(t *testing.T, n int) []eth.ValidatorChainData {
@@ -172,7 +183,8 @@ func TestBitcoinFeeTopUpValidate(t *testing.T) {
 
 	good := func() *bitcoinFeeTopUpParams {
 		p := &bitcoinFeeTopUpParams{
-			keyRaw: "0000000000000000000000000000000000000000000000000000000000000001", addressType: "p2wpkh", amount: 5000,
+			key: clibitcoin.KeyFlags{Key: "0000000000000000000000000000000000000000000000000000000000000001"},
+			fee: clibitcoin.FeeFlags{MaxFeeRate: 500}, addressType: "p2wpkh", amount: 5000,
 			node: clibitcoin.NodeFlags{URL: "http://127.0.0.1:18443"},
 		}
 		p.blade = clibitcoin.BladeFlags{
@@ -192,6 +204,104 @@ func TestBitcoinFeeTopUpValidate(t *testing.T) {
 	require.ErrorContains(t, p.ValidateFlags(), "--amount")
 
 	p = good()
-	p.keyRaw = ""
+	p.key = clibitcoin.KeyFlags{}
 	require.ErrorContains(t, p.ValidateFlags(), "--key")
+}
+
+// AD-1279: the fee top-up refuses when Blade holds other addresses than the validator keys give,
+// before any request to the node.
+func TestBitcoinFeeTopUpRefusesAMismatchWithBlade(t *testing.T) {
+	t.Parallel()
+
+	var requests atomic.Int64
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+
+	data := validators(t, 4)
+	conv := btcConverter(t)
+
+	good, err := clibitcoin.ResolveBridgeAddresses(context.Background(), stubReader{data: data}, conv, "bitcoin")
+	require.NoError(t, err)
+
+	other, err := bitcointx.DeriveBridgeScripts(validators(t, 4))
+	require.NoError(t, err)
+
+	wrongBridge, wrongFee, err := other.Addresses(btccommon.NetworkRegtest)
+	require.NoError(t, err)
+
+	for name, chain := range map[string]clibitcoin.RegisteredChain{
+		"bridging address": {AddressMultisig: wrongBridge, AddressFeePayer: good.Fee},
+		"fee address":      {AddressMultisig: good.Bridge, AddressFeePayer: wrongFee},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := filepath.Join(t.TempDir(), "c.json")
+			require.NoError(t, os.WriteFile(cfg, []byte(`{"chainIDs":[{"chainID":"bitcoin","chainIDNum":13,`+
+				`"chainType":"bitcoin","bitcoinNetwork":"regtest"}]}`), 0o600))
+
+			p := &bitcoinFeeTopUpParams{
+				key: clibitcoin.KeyFlags{Key: "0000000000000000000000000000000000000000000000000000000000000001"},
+				fee: clibitcoin.FeeFlags{MaxFeeRate: 500}, addressType: "p2wpkh", amount: 5000,
+				node: clibitcoin.NodeFlags{URL: srv.URL},
+			}
+			p.blade = clibitcoin.BladeFlags{
+				BridgeNodeURL: "http://127.0.0.1:10001", BridgeSCAddr: clibitcoin.DefaultBridgeSCAddress,
+				ChainID: "bitcoin", ChainIDsConfig: cfg,
+				NewReader: func(string, ethcommon.Address) (clibitcoin.ChainReader, error) {
+					return stubReader{data: data, chain: chain}, nil
+				},
+			}
+			require.NoError(t, p.ValidateFlags())
+
+			_, err := p.Execute(&captureOut{})
+			require.ErrorContains(t, err, "on Blade is")
+			require.EqualValues(t, 0, requests.Load(), "nothing may reach the node")
+		})
+	}
+}
+
+func TestBitcoinFeeTopUpKeyFlagNames(t *testing.T) {
+	t.Parallel()
+
+	p := &bitcoinFeeTopUpParams{}
+	cmd := &cobra.Command{}
+	p.RegisterFlags(cmd)
+
+	require.NotNil(t, cmd.Flags().Lookup("btc-key"))
+	require.NotNil(t, cmd.Flags().Lookup("btc-key-file"))
+	require.NotNil(t, cmd.Flags().Lookup("btc-max-fee-rate"))
+	require.NotNil(t, cmd.Flags().Lookup("force"))
+
+	// the flags set the defaults, so they are registered before the values are set
+	q := &bitcoinFeeTopUpParams{}
+	q.RegisterFlags(&cobra.Command{})
+	q.amount, q.addressType, q.fee = 5000, "p2wpkh", clibitcoin.FeeFlags{MaxFeeRate: 500}
+	q.node.URL = "http://127.0.0.1:1"
+	q.blade.BridgeNodeURL, q.blade.BridgeSCAddr, q.blade.ChainID =
+		"http://127.0.0.1:10001", clibitcoin.DefaultBridgeSCAddress, "bitcoin"
+
+	cfg := filepath.Join(t.TempDir(), "c.json")
+	require.NoError(t, os.WriteFile(cfg, []byte(`{"chainIDs":[{"chainID":"bitcoin","chainIDNum":13,`+
+		`"chainType":"bitcoin","bitcoinNetwork":"regtest"}]}`), 0o600))
+	q.blade.ChainIDsConfig = cfg
+
+	// AD-1279: the error names --btc-key, not --key
+	err := q.ValidateFlags()
+	require.ErrorContains(t, err, "--btc-key not specified")
+}
+
+func TestBitcoinAdditionalFlagsOrderIsFixed(t *testing.T) {
+	t.Parallel()
+
+	conv := btcConverter(t)
+	// both addresses are wrong: the first error is always about the bridging address
+	for range 20 {
+		err := validateBitcoinAdditionalFlags(conv, "bitcoin", "junk1", "junk2")
+		require.ErrorContains(t, err, "--bridging-addr")
+	}
 }

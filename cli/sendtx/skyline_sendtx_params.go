@@ -99,8 +99,10 @@ type sendSkylineTxParams struct {
 	btcNodeSrc     clibitcoin.NodeFlags
 	btcNodeDst     clibitcoin.NodeFlags
 	btcAddressType string
-	btcFeeRate     float64
 	btcSigner      *clibitcoin.Signer
+	btcBlade       clibitcoin.BladeFlags
+	btcKey         clibitcoin.KeyFlags
+	btcFee         clibitcoin.FeeFlags
 
 	feeAmount          *big.Int
 	operationFeeAmount *big.Int
@@ -226,7 +228,7 @@ func (p *sendSkylineTxParams) validateFlags() error {
 }
 
 func (p *sendSkylineTxParams) validateCommonFlags() error {
-	if p.privateKeyRaw == "" {
+	if p.privateKeyRaw == "" && !(p.txType == common.ChainTypeBitcoinStr && p.btcKey.KeyFile != "") {
 		return fmt.Errorf("flag --%s not specified", privateKeyFlag)
 	}
 
@@ -296,6 +298,10 @@ func (p *sendSkylineTxParams) validateCommonFlags() error {
 }
 
 func (p *sendSkylineTxParams) validateDestinationURLFlags() error {
+	if err := p.btcNodeDst.ValidateOptional(); err != nil {
+		return err
+	}
+
 	if p.btcNodeDst.IsSet() && !p.chainIDConverter.IsBitcoinChainID(p.chainIDDst) {
 		return fmt.Errorf("--%s should only be used for a Bitcoin destination", clibitcoin.URLFlagName(btcDstSuffix))
 	}
@@ -540,6 +546,10 @@ func (p *sendSkylineTxParams) parseReceivers() error {
 		amount, ok := new(big.Int).SetString(vals[1], 0)
 		if !ok {
 			return fmt.Errorf("--%s number %d has invalid amount: %s", receiverFlag, i, x)
+		}
+
+		if amount.Sign() < 0 {
+			return fmt.Errorf("--%s number %d: the amount must be positive: %s", receiverFlag, i, x)
 		}
 
 		if !common.IsValidAddress(p.chainIDDst, vals[0], p.chainIDConverter) {
@@ -1179,11 +1189,6 @@ func waitForSolanaSkylineTx(
 // Cardano inputs are already in DFM; Solana inputs are in lamports; EVM inputs are in Wei.
 func (p *sendSkylineTxParams) receiversInDfm() []*receiverAmount {
 	switch p.txType {
-	case common.ChainTypeBitcoinStr:
-		// satoshis to DFM, rounded down: waiting for a little less is safe
-		return convertReceiversAmounts(p.receiversParsed, func(sats *big.Int) *big.Int {
-			return new(big.Int).Div(sats, big.NewInt(common.SatsPerDfm))
-		})
 	case common.ChainTypeSolanaStr:
 		return convertReceiversAmounts(p.receiversParsed, common.LamportsToDfm)
 	case common.ChainTypeEVMStr:
@@ -1194,6 +1199,10 @@ func (p *sendSkylineTxParams) receiversInDfm() []*receiverAmount {
 }
 
 func (p *sendSkylineTxParams) waitForSkylineDestinationTx(ctx context.Context) (bool, error) {
+	if p.txType == common.ChainTypeBitcoinStr {
+		return p.waitFromBitcoinSource(ctx)
+	}
+
 	if p.chainIDConverter.IsBitcoinChainID(p.chainIDDst) {
 		return p.waitForBitcoinDestination(ctx)
 	}

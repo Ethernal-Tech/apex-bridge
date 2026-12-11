@@ -13,7 +13,6 @@ import (
 
 const (
 	btcAddressTypeFlag = "address-type"
-	btcFeeRateFlag     = "btc-fee-rate"
 	btcKeyFlag         = "btc-key"
 )
 
@@ -24,10 +23,10 @@ const (
 type bitcoinFeeTopUpParams struct {
 	blade       clibitcoin.BladeFlags
 	node        clibitcoin.NodeFlags
-	keyRaw      string
+	key         clibitcoin.KeyFlags
+	fee         clibitcoin.FeeFlags
 	addressType string
 	amount      uint64
-	feeRate     float64
 
 	signer *clibitcoin.Signer
 }
@@ -35,11 +34,11 @@ type bitcoinFeeTopUpParams struct {
 func (p *bitcoinFeeTopUpParams) RegisterFlags(cmd *cobra.Command) {
 	p.blade.RegisterFlags(cmd)
 	p.node.RegisterFlags(cmd, "", "")
-	cmd.Flags().StringVar(&p.keyRaw, btcKeyFlag, "", "bitcoin private key (64 hex characters) that pays")
+	p.key.RegisterFlags(cmd, btcKeyFlag, true)
+	p.fee.RegisterFlags(cmd)
 	cmd.Flags().StringVar(&p.addressType, btcAddressTypeFlag, string(clibitcoin.AddressTypeP2WPKH),
 		"address type of the key: p2wpkh or p2tr")
 	cmd.Flags().Uint64Var(&p.amount, amountFlag, 0, "amount to send to the fee address, in satoshis")
-	cmd.Flags().Float64Var(&p.feeRate, btcFeeRateFlag, 0, "bitcoin fee rate in sat/vB (0 = node estimate)")
 }
 
 func (p *bitcoinFeeTopUpParams) ValidateFlags() error {
@@ -55,8 +54,18 @@ func (p *bitcoinFeeTopUpParams) ValidateFlags() error {
 		return fmt.Errorf("--%s must be greater than 0", amountFlag)
 	}
 
-	return clibitcoin.NewSignerFromFlags(
-		p.keyRaw, p.addressType, p.blade.Converter.BitcoinNetworks[p.blade.ChainID], &p.signer)
+	if err := p.fee.Validate(); err != nil {
+		return err
+	}
+
+	signer, err := p.key.Signer(p.addressType, p.blade.Converter.BitcoinNetworks[p.blade.ChainID])
+	if err != nil {
+		return err
+	}
+
+	p.signer = signer
+
+	return nil
 }
 
 func (p *bitcoinFeeTopUpParams) Execute(outputter common.OutputFormatter) (common.ICommandResult, error) {
@@ -76,10 +85,19 @@ func (p *bitcoinFeeTopUpParams) Execute(outputter common.OutputFormatter) (commo
 		return nil, err
 	}
 
+	return p.send(ctx, outputter, prov, addrs)
+}
+
+func (p *bitcoinFeeTopUpParams) send(
+	ctx context.Context, outputter common.OutputFormatter, prov provider.ITxProvider, addrs *clibitcoin.BridgeAddresses,
+) (common.ICommandResult, error) {
 	_, _ = outputter.Write([]byte("Sending to the fee address " + addrs.Fee + "..."))
 	outputter.WriteOutput()
 
-	res, err := clibitcoin.SendPlain(ctx, prov, p.signer, addrs.Fee, p.amount, provider.FeeRate(p.feeRate))
+	res, err := clibitcoin.SendPlain(ctx, prov, p.signer, addrs.Fee, p.amount, p.fee.Options(func(s string) {
+		_, _ = outputter.Write([]byte(s))
+		outputter.WriteOutput()
+	}))
 	if err != nil {
 		return nil, err
 	}

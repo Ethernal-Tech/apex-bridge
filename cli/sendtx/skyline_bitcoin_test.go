@@ -68,6 +68,7 @@ func bitcoinParams(t *testing.T) *sendSkylineTxParams {
 		multisigAddrSrc:    bridgeAddr(t),
 		btcAddressType:     "p2wpkh",
 		btcNodeSrc:         clibitcoin.NodeFlags{URL: "http://127.0.0.1:18443"},
+		btcFee:             clibitcoin.FeeFlags{MaxFeeRate: clibitcoin.DefaultMaxFeeRateSatPerVB},
 	}
 }
 
@@ -101,7 +102,7 @@ func TestSendBitcoinValidateFlags(t *testing.T) {
 		"bad receiver":        {func(p *sendSkylineTxParams) { p.receivers = []string{"nope:1000"} }, "invalid address"},
 		"bitcoin to bitcoin":  {func(p *sendSkylineTxParams) { p.chainIDDst = "bitcoin" }, "not supported"},
 		"source not bitcoin":  {func(p *sendSkylineTxParams) { p.chainIDSrc = "prime" }, "must be a Bitcoin chain"},
-		"negative fee rate":   {func(p *sendSkylineTxParams) { p.btcFeeRate = -1 }, "--btc-fee-rate"},
+		"negative fee rate":   {func(p *sendSkylineTxParams) { p.btcFee.FeeRate = -1 }, "--btc-fee-rate"},
 		"unknown src":         {func(p *sendSkylineTxParams) { p.chainIDSrc = "nope" }, "unsupported chain ID"},
 		"evm wait no token":   {func(p *sendSkylineTxParams) { p.rpcURL = "http://127.0.0.1:8545" }, "dst-token-contract-addr"},
 		"ogmios for evm":      {func(p *sendSkylineTxParams) { p.ogmiosURLDst = "http://127.0.0.1:1337" }, "--ogmios-dst"},
@@ -211,8 +212,7 @@ func TestSendToBitcoinDestination(t *testing.T) {
 
 	// the bitcoin node url must be valid
 	p = withNode(cardano("5000"), "nope")
-	require.NoError(t, validate(p))
-	require.ErrorContains(t, p.parseReceivers(), "--btc-node-url-dst")
+	require.ErrorContains(t, validate(p), "--btc-node-url-dst")
 
 	// another chain's url is not how a Bitcoin destination is watched
 	p = withNode(cardano("5000"), "http://127.0.0.1:18443")
@@ -245,18 +245,6 @@ func TestReceiverSatsIsWholeOrRefused(t *testing.T) {
 	sats, err = p.receiverSats(big.NewInt(7))
 	require.NoError(t, err)
 	require.EqualValues(t, 700, sats.Int64())
-}
-
-func TestReceiversInDfmForBitcoinSource(t *testing.T) {
-	t.Parallel()
-
-	p := &sendSkylineTxParams{
-		txType:          common.ChainTypeBitcoinStr,
-		receiversParsed: []*receiverAmount{{ReceiverAddr: "a", Amount: big.NewInt(12_345)}},
-	}
-
-	// rounded down: waiting for a little less is safe
-	require.EqualValues(t, 123, p.receiversInDfm()[0].Amount.Int64())
 }
 
 // balanceProvider reports a balance that grows after the first reads.

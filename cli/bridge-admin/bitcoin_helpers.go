@@ -87,8 +87,10 @@ func validateBitcoinAdditionalFlags(
 		return err
 	}
 
-	for flag, addr := range map[string]string{bridgingAddrFlag: bridging, feeAddrFlag: fee} {
-		script, err := btcwallet.PkScriptFromAddress(addr, network)
+	for _, a := range []struct{ flag, addr string }{{bridgingAddrFlag, bridging}, {feeAddrFlag, fee}} {
+		flag := a.flag
+
+		script, err := btcwallet.PkScriptFromAddress(a.addr, network)
 		if err != nil {
 			return fmt.Errorf("invalid --%s: %w", flag, err)
 		}

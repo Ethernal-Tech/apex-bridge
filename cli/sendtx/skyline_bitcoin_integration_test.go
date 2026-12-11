@@ -124,7 +124,7 @@ func TestIntegrationSendTxSkylineBitcoin(t *testing.T) {
 					chainIDsConfig:     chainIDsConfigFile(t),
 					multisigAddrSrc:    bridgeAddress,
 					btcAddressType:     typ,
-					btcFeeRate:         3,
+					btcFee:             clibitcoin.FeeFlags{FeeRate: 3, MaxFeeRate: 500},
 					btcNodeSrc: clibitcoin.NodeFlags{
 						URL: node.RPCURL, Auth: node.RPCUser + ":" + node.RPCPassword,
 					},
