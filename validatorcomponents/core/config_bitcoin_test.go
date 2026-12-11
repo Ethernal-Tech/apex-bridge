@@ -63,3 +63,89 @@ func TestBitcoinDirectionConfig(t *testing.T) {
 	}
 	require.Error(t, cfg.ValidateDirectionConfig())
 }
+
+// AD-1272: token pairs to and from Bitcoin must track the Bitcoin side.
+func TestValidateBitcoinPairsTracked(t *testing.T) {
+	t.Parallel()
+
+	const (
+		btcID   = uint16(1)
+		wbtcID  = uint16(2)
+		adaID   = uint16(3)
+		wadaID  = uint16(4)
+		btc     = common.ChainIDStrBitcoin
+		prime   = common.ChainIDStrPrime
+		cardano = common.ChainIDStrCardano
+	)
+
+	newConfig := func(fromBTC, toBTC, other common.TokenPair) *AppConfig {
+		return &AppConfig{
+			BitcoinChains: map[string]*oracleCore.BitcoinChainConfig{btc: {ChainID: btc}},
+			DirectionConfig: map[string]common.DirectionConfig{
+				btc:   {DestinationChains: map[string]common.TokenPairs{prime: {fromBTC}}},
+				prime: {DestinationChains: map[string]common.TokenPairs{btc: {toBTC}, cardano: {other}}},
+			},
+		}
+	}
+
+	tracked := func(src, dst uint16) common.TokenPair {
+		return common.TokenPair{SourceTokenID: src, DestinationTokenID: dst, TrackSourceToken: true, TrackDestinationToken: true}
+	}
+
+	untrackedOther := common.TokenPair{SourceTokenID: adaID, DestinationTokenID: wadaID}
+
+	t.Run("both directions track the bitcoin side", func(t *testing.T) {
+		t.Parallel()
+
+		require.NoError(t, newConfig(tracked(btcID, wbtcID), tracked(wbtcID, btcID), untrackedOther).validateBitcoinPairsTracked())
+	})
+
+	t.Run("only the bitcoin side has to be tracked", func(t *testing.T) {
+		t.Parallel()
+
+		require.NoError(t, newConfig(
+			common.TokenPair{SourceTokenID: btcID, DestinationTokenID: wbtcID, TrackSourceToken: true},
+			common.TokenPair{SourceTokenID: wbtcID, DestinationTokenID: btcID, TrackDestinationToken: true},
+			untrackedOther).validateBitcoinPairsTracked())
+	})
+
+	t.Run("from bitcoin without tracking the source", func(t *testing.T) {
+		t.Parallel()
+
+		fromBTC := tracked(btcID, wbtcID)
+		fromBTC.TrackSourceToken = false
+
+		require.ErrorContains(t, newConfig(fromBTC, tracked(wbtcID, btcID), untrackedOther).validateBitcoinPairsTracked(),
+			"must track the source token")
+	})
+
+	t.Run("toward bitcoin without tracking the destination", func(t *testing.T) {
+		t.Parallel()
+
+		toBTC := tracked(wbtcID, btcID)
+		toBTC.TrackDestinationToken = false
+
+		require.ErrorContains(t, newConfig(tracked(btcID, wbtcID), toBTC, untrackedOther).validateBitcoinPairsTracked(),
+			"must track the destination token")
+	})
+
+	t.Run("checked by ValidateDirectionConfig", func(t *testing.T) {
+		t.Parallel()
+
+		cfg := bitcoinTestAppConfig()
+
+		require.NoError(t, cfg.SetupDirectionConfig(&common.DirectionConfigFile{
+			EcosystemTokens: []common.EcosystemToken{{ID: 1, Name: "BTC"}},
+			Directions: map[string]common.DirectionConfig{
+				btc: {
+					Tokens: map[uint16]common.Token{1: {ChainSpecific: bitcointx.CurrencyTokenName}},
+					DestinationChains: map[string]common.TokenPairs{
+						btc: {{SourceTokenID: 1, DestinationTokenID: 1, TrackDestinationToken: true}},
+					},
+				},
+			},
+		}))
+
+		require.ErrorContains(t, cfg.ValidateDirectionConfig(), "must track the source token")
+	})
+}
