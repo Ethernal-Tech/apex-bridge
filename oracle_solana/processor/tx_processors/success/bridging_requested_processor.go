@@ -344,6 +344,10 @@ func (p *BridgingRequestedProcessorImpl) validateOperationAndReceiverLimits(
 		return fmt.Errorf("operation fee in metadata is less than minimum: %v", metadata)
 	}
 
+	// Bitcoin destination: the bridge puts at most MaxNumberOfTransactions requests of the chain in
+	// one batch, so MaxNumberOfTransactions x MaxReceiversPerBridgingRequest x 43 vB (a P2TR/P2WSH
+	// output) must fit txbuilder.ReceiverOutputBudget (~9,550 vB at 5 validators, less per extra
+	// input), or the batcher alerts ErrTooManyOutputs. An operator rule; see README (bridge-admin).
 	if len(metadata.Transactions) > appConfig.BridgingSettings.MaxReceiversPerBridgingRequest {
 		return fmt.Errorf("number of receivers in metadata greater than maximum allowed - no: %v, max: %v, metadata: %v",
 			len(metadata.Transactions), appConfig.BridgingSettings.MaxReceiversPerBridgingRequest, metadata)

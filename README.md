@@ -653,6 +653,12 @@ $ apex-bridge bridge-admin update-chain-max-number-of-transactions \
         --key 922769e22b70614d4172fc899126785841f4de7d7c009fc338923ce50683023d
 ```
 - instead of `--key` it is possible to set key secret manager configuration file with `--key-config /path/config.json`.
+- Bitcoin chain: the receivers of one batch must fit a single TRUC transaction. Keep
+  `max-number-of-transactions × MaxReceiversPerBridgingRequest × 43 vB` (a P2TR/P2WSH output) within
+  the batcher's receiver output budget (`txbuilder.ReceiverOutputBudget`): 9,600 / 9,550 / 9,483 /
+  9,366 vB at 4 / 5 / 7 / 10 validators with one bridging and one fee input, less for each extra
+  input. Example: 20 × 4 × 43 = 3,440 vB. A batch that does not fit is not built and the batcher
+  logs an `ErrTooManyOutputs` alert.
 
 ```shell
 $ apex-bridge bridge-admin set-min-amounts \
