@@ -5,6 +5,7 @@ import (
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
+	successtxprocessors "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/processor/tx_processors/success"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/testutil"
 	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
@@ -514,4 +515,28 @@ func TestReceiverBatchTagMismatch(t *testing.T) {
 		require.Contains(t, f.logs.String(), "batch_tag_mismatch")
 		require.Zero(t, f.resolver.calls)
 	})
+}
+
+// AD-1276: a batch settlement never falls through to the refund processor, even when its own
+// processor is missing from the collection.
+func TestBatchSettlementNeverRefunded(t *testing.T) {
+	t.Parallel()
+
+	f := newReceiverFixture(t)
+	onlyRefund := NewTxProcessorsCollection([]core.BitcoinTxSuccessProcessor{
+		successtxprocessors.NewRefundRequestProcessor(f.logger),
+	})
+
+	for _, txType := range []common.BridgingTxType{common.BridgingTxTypeBatchExecution, core.BtcTxTypeBatchExecutionFailed} {
+		metadata, err := core.MarshalBtcMetadata(core.BatchExecutedBtcMetadata{BridgingTxType: txType, BatchNonceID: 4})
+		require.NoError(t, err)
+
+		tx := &core.BitcoinTx{
+			OriginChainID: common.ChainIDStrBitcoin, TxID: core.Hash{0xca}, InnerActionHash: core.Hash{0xb0},
+			Metadata: metadata,
+		}
+
+		_, err = onlyRefund.getSuccess(tx, f.cfg)
+		require.ErrorContains(t, err, "no processor for a batch settlement", txType)
+	}
 }
