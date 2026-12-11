@@ -17,7 +17,8 @@ import (
 const (
 	maxNumberOfTransactionsFlag = "max-number-of-transactions"
 
-	maxNumberOfTransactionsFlagDesc = "max number of transactions per chain batch"
+	maxNumberOfTransactionsFlagDesc = "max number of transactions per chain batch. For a Bitcoin chain, " +
+		"this x MaxReceiversPerBridgingRequest x 43 vB must fit the batch receiver output budget (see README)"
 )
 
 type updateChainMaxNumberOfTransactionsParams struct {

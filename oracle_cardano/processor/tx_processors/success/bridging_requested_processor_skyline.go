@@ -33,6 +33,8 @@ type receiverValidationCtxCardanoSrc struct {
 	cardanoSrcConfig *cCore.CardanoChainConfig
 	metadata         *common.BridgingRequestMetadata
 	feeSum           uint64
+	// bitcoinRule is set for a Bitcoin destination
+	bitcoinRule *cUtils.BitcoinReceiverRule
 }
 
 func NewSkylineBridgingRequestedProcessor(
@@ -153,6 +155,19 @@ func (p *BridgingRequestedProcessorSkylineImpl) addBridgingRequestClaim(
 				destChain.Solana.Tokens,
 				totalTokensAmount,
 			)
+		case common.ChainTypeBitcoinStr:
+			// validation admits only BTC, the currency of the Bitcoin chain, so the amount is
+			// paid as currency (whole satoshis: 1 DFM of wrapped BTC is 100 sat)
+			return p.processReceiverEthOrSol(
+				cardanoSrcConfig,
+				metadata.DestinationChainID,
+				receiver,
+				currencySrcID,
+				destChainInfo.CurrencyTokenID,
+				false,
+				destChain.Bitcoin.Tokens,
+				totalTokensAmount,
+			)
 		default:
 			return nil, fmt.Errorf("unknown destination chain type: %s", destChain.GetChainType())
 		}
@@ -258,6 +273,7 @@ func (p *BridgingRequestedProcessorSkylineImpl) validate(
 			CardanoDestConfig: destChain.Cardano,
 			EthDestConfig:     destChain.Eth,
 			SolanaDestConfig:  destChain.Solana,
+			BitcoinDestConfig: destChain.Bitcoin,
 			DestFeeAddress:    destChainInfo.FeeAddress,
 			BridgingSettings:  &appConfig.BridgingSettings,
 			MinColCoinsAllowedToBridge: cUtils.MaxBigInt(
@@ -269,8 +285,22 @@ func (p *BridgingRequestedProcessorSkylineImpl) validate(
 		},
 	}
 
+	if destChain.Bitcoin != nil {
+		receiverCtx.bitcoinRule, err = cUtils.NewBitcoinReceiverRule(destChain.Bitcoin, appConfig)
+		if err != nil {
+			return err
+		}
+	}
+
 	for _, receiver := range metadata.Transactions {
 		if err := p.validateReceiver(&receiver, receiverCtx); err != nil {
+			return err
+		}
+	}
+
+	if receiverCtx.bitcoinRule != nil {
+		// at least one payout, and the per transfer cap of the Bitcoin chain
+		if err := receiverCtx.bitcoinRule.ValidatePayouts(); err != nil {
 			return err
 		}
 	}
@@ -309,6 +339,10 @@ func (p *BridgingRequestedProcessorSkylineImpl) validateOperationAndReceiverLimi
 			metadata.OperationFee, cardanoSrcConfig.MinOperationFee, metadata)
 	}
 
+	// Bitcoin destination: the bridge puts at most MaxNumberOfTransactions requests of the chain in
+	// one batch, so MaxNumberOfTransactions x MaxReceiversPerBridgingRequest x 43 vB (a P2TR/P2WSH
+	// output) must fit txbuilder.ReceiverOutputBudget (~9,550 vB at 5 validators, less per extra
+	// input), or the batcher alerts ErrTooManyOutputs. An operator rule; see README (bridge-admin).
 	if len(metadata.Transactions) > appConfig.BridgingSettings.MaxReceiversPerBridgingRequest {
 		return fmt.Errorf("number of receivers in metadata greater than maximum allowed - no: %v, max: %v, metadata: %v",
 			len(metadata.Transactions), appConfig.BridgingSettings.MaxReceiversPerBridgingRequest, metadata)
@@ -354,9 +388,36 @@ func (p *BridgingRequestedProcessorSkylineImpl) validateReceiver(
 		return p.validateReceiverEth(ctx, receiver, tokenPair)
 	case ctx.SolanaDestConfig != nil:
 		return p.validateReceiverSolana(ctx, receiver, tokenPair)
+	case ctx.BitcoinDestConfig != nil:
+		return p.validateReceiverBitcoin(ctx, receiver, tokenPair)
 	default:
 		return fmt.Errorf("invalid destination chain config")
 	}
+}
+
+// validateReceiverBitcoin admits wrapped BTC toward BTC only, and a receiver the Bitcoin batcher
+// can pay: the amount (DFM, 1 DFM = 100 sat) goes through the batcher's receiver rule in wei.
+func (p *BridgingRequestedProcessorSkylineImpl) validateReceiverBitcoin(
+	ctx *receiverValidationCtxCardanoSrc,
+	receiver *sendtx.BridgingRequestMetadataTransaction,
+	tokenPair *common.TokenPair,
+) error {
+	if ctx.bitcoinRule == nil {
+		return fmt.Errorf("no bitcoin receiver rule for destination %s", ctx.metadata.DestinationChainID)
+	}
+
+	if err := ctx.bitcoinRule.ValidateTokenPair(tokenPair, ctx.cardanoSrcConfig.ChainID, ctx.CurrencySrcID); err != nil {
+		return fmt.Errorf("invalid receiver. metadata: %v, receiver: %v, err: %w", ctx.metadata, receiver, err)
+	}
+
+	receiverAddr := strings.Join(receiver.Address, "")
+	amountWei := common.DfmToWei(new(big.Int).SetUint64(receiver.Amount))
+
+	if err := ctx.bitcoinRule.ValidateReceiver(receiverAddr, amountWei); err != nil {
+		return fmt.Errorf("invalid bitcoin receiver. metadata: %v, receiver: %v, err: %w", ctx.metadata, receiver, err)
+	}
+
+	return p.validateReceiverEthOrSol(ctx, receiver, tokenPair, ctx.CurrencySrcID)
 }
 
 func (p *BridgingRequestedProcessorSkylineImpl) validateReceiverEthOrSol(

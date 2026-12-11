@@ -307,6 +307,10 @@ func (appConfig *AppConfig) ValidateDirectionConfig() error {
 		}
 	}
 
+	if err := appConfig.validateBitcoinPairsTracked(); err != nil {
+		return err
+	}
+
 	for _, srcChainID := range allChains {
 		srcDirConfig := appConfig.DirectionConfig[srcChainID]
 
@@ -337,6 +341,34 @@ func (appConfig *AppConfig) ValidateDirectionConfig() error {
 					return fmt.Errorf(
 						"tokenPair tokenID: %v not found in direction config tokens for chain: %s",
 						tokenPair.DestinationTokenID, dstChainID)
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+// validateBitcoinPairsTracked requires every token pair to and from a Bitcoin chain to track the
+// Bitcoin side: TrackSourceToken on a pair from Bitcoin, TrackDestinationToken on a pair toward
+// it. The bridge counts the BTC a Bitcoin chain holds from both; with one side untracked the count
+// only grows (or only shrinks) and stops matching the bridging address.
+func (appConfig *AppConfig) validateBitcoinPairsTracked() error {
+	for srcChainID, srcDirConfig := range appConfig.DirectionConfig {
+		_, srcIsBitcoin := appConfig.BitcoinChains[srcChainID]
+
+		for dstChainID, tokenPairs := range srcDirConfig.DestinationChains {
+			_, dstIsBitcoin := appConfig.BitcoinChains[dstChainID]
+
+			for _, tokenPair := range tokenPairs {
+				if srcIsBitcoin && !tokenPair.TrackSourceToken {
+					return fmt.Errorf("token pair %d -> %d from bitcoin chain %s to %s must track the source token",
+						tokenPair.SourceTokenID, tokenPair.DestinationTokenID, srcChainID, dstChainID)
+				}
+
+				if dstIsBitcoin && !tokenPair.TrackDestinationToken {
+					return fmt.Errorf("token pair %d -> %d from %s to bitcoin chain %s must track the destination token",
+						tokenPair.SourceTokenID, tokenPair.DestinationTokenID, srcChainID, dstChainID)
 				}
 			}
 		}

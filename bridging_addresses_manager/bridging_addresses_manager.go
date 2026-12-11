@@ -63,6 +63,12 @@ func NewBridgingAdressesManager(
 		registeredChainID := registeredChain.Id
 		chainIDStr := chainIDConverter.ToChainIDStr(registeredChainID)
 
+		// Bitcoin wiring, still open: Bitcoin chains are skipped, so GetAllPaymentAddresses and
+		// GetFeeMultisigAddress return nothing for them yet, and the oracles refuse (refund) every
+		// request toward Bitcoin. When the Bitcoin addresses are filled in here they must come from
+		// the same bitcointx.DeriveBridgeScripts result the Bitcoin batcher uses (on-chain validator
+		// keys), with the fee address in canonical lower-case bech32m (the string the batcher
+		// compares a fee receiver with), and a test must assert that equality.
 		if !chainIDConverter.IsExistingChainID(chainIDStr) || registeredChain.ChainType != 0 {
 			continue
 		}

@@ -29,6 +29,8 @@ type receiverValidationCtxSolanaSrc struct {
 	solanaSrcConfig *oCore.SolanaChainConfig
 	metadata        *core.BridgingRequestSolMetadata
 	feeSum          *big.Int
+	// bitcoinRule is set for a Bitcoin destination
+	bitcoinRule *oUtils.BitcoinReceiverRule
 }
 
 func NewSolanaBridgingRequestedProcessor(
@@ -115,6 +117,7 @@ func (p *BridgingRequestedProcessorImpl) validate(
 			CardanoDestConfig: destChain.Cardano,
 			EthDestConfig:     destChain.Eth,
 			SolanaDestConfig:  destChain.Solana,
+			BitcoinDestConfig: destChain.Bitcoin,
 			DestFeeAddress:    destChainInfo.FeeAddress,
 			BridgingSettings:  &appConfig.BridgingSettings,
 			MinColCoinsAllowedToBridge: oUtils.MaxBigInt(
@@ -126,8 +129,22 @@ func (p *BridgingRequestedProcessorImpl) validate(
 		},
 	}
 
+	if destChain.Bitcoin != nil {
+		receiverCtx.bitcoinRule, err = oUtils.NewBitcoinReceiverRule(destChain.Bitcoin, appConfig)
+		if err != nil {
+			return err
+		}
+	}
+
 	for _, receiver := range metadata.Transactions {
 		if err := p.validateReceiver(&receiver, receiverCtx); err != nil {
+			return err
+		}
+	}
+
+	if receiverCtx.bitcoinRule != nil {
+		// at least one payout, and the per transfer cap of the Bitcoin chain
+		if err := receiverCtx.bitcoinRule.ValidatePayouts(); err != nil {
 			return err
 		}
 	}
@@ -170,9 +187,34 @@ func (p *BridgingRequestedProcessorImpl) validateReceiver(
 		return p.validateReceiverEth(ctx, receiver, tokenPair)
 	case ctx.SolanaDestConfig != nil:
 		return p.validateReceiverSolana(ctx, receiver, tokenPair)
+	case ctx.BitcoinDestConfig != nil:
+		return p.validateReceiverBitcoin(ctx, receiver, tokenPair)
 	default:
 		return fmt.Errorf("invalid destination chain config")
 	}
+}
+
+// validateReceiverBitcoin admits wrapped BTC toward BTC only, and a receiver the Bitcoin batcher
+// can pay: the amount (wei: the 9 decimal amount times 10^9, so 1 sat is 10 units) goes through
+// the batcher's receiver rule, which refuses a sub-satoshi remainder instead of rounding it away.
+func (p *BridgingRequestedProcessorImpl) validateReceiverBitcoin(
+	ctx *receiverValidationCtxSolanaSrc,
+	receiver *core.BridgingRequestSolMetadataTransaction,
+	tokenPair *common.TokenPair,
+) error {
+	if ctx.bitcoinRule == nil {
+		return fmt.Errorf("no bitcoin receiver rule for destination %s", ctx.metadata.DestinationChainID)
+	}
+
+	if err := ctx.bitcoinRule.ValidateTokenPair(tokenPair, ctx.solanaSrcConfig.ChainID, ctx.CurrencySrcID); err != nil {
+		return fmt.Errorf("invalid receiver. metadata: %v, receiver: %v, err: %w", ctx.metadata, receiver, err)
+	}
+
+	if err := ctx.bitcoinRule.ValidateReceiver(receiver.Address, receiver.Amount); err != nil {
+		return fmt.Errorf("invalid bitcoin receiver. metadata: %v, receiver: %v, err: %w", ctx.metadata, receiver, err)
+	}
+
+	return p.validateReceiverEthOrSol(ctx, receiver, tokenPair)
 }
 
 func (p *BridgingRequestedProcessorImpl) validateReceiverCardano(
@@ -302,6 +344,10 @@ func (p *BridgingRequestedProcessorImpl) validateOperationAndReceiverLimits(
 		return fmt.Errorf("operation fee in metadata is less than minimum: %v", metadata)
 	}
 
+	// Bitcoin destination: the bridge puts at most MaxNumberOfTransactions requests of the chain in
+	// one batch, so MaxNumberOfTransactions x MaxReceiversPerBridgingRequest x 43 vB (a P2TR/P2WSH
+	// output) must fit txbuilder.ReceiverOutputBudget (~9,550 vB at 5 validators, less per extra
+	// input), or the batcher alerts ErrTooManyOutputs. An operator rule; see README (bridge-admin).
 	if len(metadata.Transactions) > appConfig.BridgingSettings.MaxReceiversPerBridgingRequest {
 		return fmt.Errorf("number of receivers in metadata greater than maximum allowed - no: %v, max: %v, metadata: %v",
 			len(metadata.Transactions), appConfig.BridgingSettings.MaxReceiversPerBridgingRequest, metadata)
@@ -380,6 +426,18 @@ func (p *BridgingRequestedProcessorImpl) addBridgingRequestClaim(
 				destChainInfo.CurrencyTokenID,
 				destChain.Solana.AlwaysTrackCurrencyAndWrappedCurrency,
 				destChain.Solana.Tokens,
+				totalTokensAmount,
+			)
+		case common.ChainTypeBitcoinStr:
+			// validation admits only BTC, the currency of the Bitcoin chain, in whole satoshis
+			return p.processReceiverEthOrSol(
+				srcChain.Solana,
+				metadata.DestinationChainID,
+				receiver,
+				srcCurrencyID,
+				destChainInfo.CurrencyTokenID,
+				false,
+				destChain.Bitcoin.Tokens,
 				totalTokensAmount,
 			)
 		default:
