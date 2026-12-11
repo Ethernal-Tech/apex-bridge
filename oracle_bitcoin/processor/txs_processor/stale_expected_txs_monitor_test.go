@@ -38,7 +38,7 @@ func TestStaleExpectedTxsMonitor(t *testing.T) {
 
 	stale := m.OnConfirmedBlock(common.ChainIDStrBitcoin, 110)
 	require.Equal(t, []core.Hash{{1}}, stale)
-	require.Contains(t, logs.String(), "was not seen on chain")
+	require.Contains(t, logs.String(), "was not settled on chain")
 
 	// the batch executed: the expected tx is gone, nothing is stale and the age is forgotten
 	db.txs = nil

@@ -141,11 +141,17 @@ type BridgeExpectedBitcoinTx struct {
 	ChainID  string `json:"chain_id"`
 	Hash     Hash   `json:"hash"`
 	Metadata []byte `json:"metadata"`
-	// TTL is the height from which the batch may be cancelled, not a height after which it has
-	// failed: a Bitcoin transaction never expires. It is part of the key only; no code derives
-	// a failure from it.
+	// TTL is the earliest height at which the batch may be cancelled: the lock time of cancel_b,
+	// H_b + CancelAfterBlocks. It is NOT a height after which the batch has failed, because a
+	// Bitcoin transaction never expires. It is informational (logs, the DB key); the oracle fails
+	// a batch only when a conflicting cancel is confirmed, never because a height was reached.
 	TTL      uint64 `json:"ttl"`
 	Priority uint8  `json:"priority"`
+	// Record is the compact batch record the bridge confirmed (b, the amount and group of every
+	// input, both scripts and cancel_b). The oracle needs it to tell which confirmed tx settles the
+	// batch: b, another version of b, cancel_b, or a conflicting spend it must not credit. Empty for
+	// an expected tx stored before the record was kept; such a batch is matched by its txid only.
+	Record []byte `json:"record,omitempty"`
 
 	IsProcessed bool `json:"is_processed"`
 	IsInvalid   bool `json:"is_invalid"`

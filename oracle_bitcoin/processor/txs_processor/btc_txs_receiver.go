@@ -40,14 +40,14 @@ type BtcTxsReceiverImpl struct {
 	db                          core.BitcoinTxsProcessorDB
 	txProcessors                *txProcessorsCollection
 	bridgingRequestStateUpdater common.BridgingRequestStateUpdater
-	resolver                    core.BitcoinBatchResolver
+	batchLookup                 core.BitcoinBatchLookup
 	txLookup                    core.TxLookup
 	logger                      hclog.Logger
 }
 
 var _ core.BitcoinTxsReceiver = (*BtcTxsReceiverImpl)(nil)
 
-// NewBtcTxsReceiver builds the receiver. resolver tells what the bridge knows about a batch id
+// NewBtcTxsReceiver builds the receiver. batchLookup tells what the bridge knows about a batch id
 // and txLookup reads the stored txs of the indexer (to recognise a spend of a bridge output by
 // its outpoint); both may be nil, then a tagged spend of an unknown batch is only deferred and
 // only the prevout script of an input marks a spend of bridge funds.
@@ -56,7 +56,7 @@ func NewBtcTxsReceiver(
 	db core.BitcoinTxsProcessorDB,
 	txProcessors *txProcessorsCollection,
 	bridgingRequestStateUpdater common.BridgingRequestStateUpdater,
-	resolver core.BitcoinBatchResolver,
+	batchLookup core.BitcoinBatchLookup,
 	txLookup core.TxLookup,
 	logger hclog.Logger,
 ) *BtcTxsReceiverImpl {
@@ -65,7 +65,7 @@ func NewBtcTxsReceiver(
 		db:                          db,
 		txProcessors:                txProcessors,
 		bridgingRequestStateUpdater: bridgingRequestStateUpdater,
-		resolver:                    resolver,
+		batchLookup:                 batchLookup,
 		txLookup:                    txLookup,
 		logger:                      logger,
 	}
@@ -83,17 +83,46 @@ type classifier struct {
 	// controlled by the validators, so an input that spends either is never a deposit.
 	bridgeScripts [][]byte
 	feeScripts    [][]byte
-	expectedTxs   []*core.BridgeExpectedBitcoinTx
+	// inFlight are the batches the bridge has in flight (the expected txs), with their records.
+	inFlight []*inFlightBatch
+	// settled maps the txid of a batch (its expected tx) to the tx that settled it: a settlement
+	// waiting for its claim, already claimed, or classified earlier in this call.
+	settled map[core.Hash]core.Hash
+	// halt is set when the chain is halted: no batch of it is settled by this oracle.
+	halt *core.BatchSettlementHalt
+	// unprocessed holds the txids of the txs that wait for their claim.
+	unprocessed map[core.Hash]struct{}
 }
 
-// NewUnprocessedTxs classifies the confirmed txs of the indexer outbox:
-//   - a tx that spends bridge funds (an input from a bridging or the fee address, found by the
-//     prevout script or by the outpoint in the indexer store) is a batch execution when it carries
-//     the batch tag (SKYB, batch id) and its txid is the one of the batch of that id; any other
-//     such tx is a critical alert (it needs a quorum of validators). A tagged one for a batch the
-//     oracle does not know yet is looked up at the bridge: it is claimed when it is the last
-//     batch's tx, dropped when the batch is finalised, an alert when it is another tx, and kept
-//     in the outbox for at most DeferredBatchTxMaxBlocks while the bridge has not reached the id;
+// known reports whether the oracle stored the tx already: processed, or waiting for its claim.
+func (c *classifier) known(txID core.Hash) (bool, error) {
+	if _, ok := c.unprocessed[txID]; ok {
+		return true, nil
+	}
+
+	processed, err := c.r.db.GetProcessedTx(oCore.DBTxID{ChainID: c.chainID, DBKey: txID[:]})
+	if err != nil {
+		return false, fmt.Errorf("failed to check whether tx %x is processed: %w", txID, err)
+	}
+
+	return processed != nil, nil
+}
+
+// NewUnprocessedTxs classifies the confirmed txs of the indexer outbox. Every tx in the outbox is
+// confirmed: the indexer hands a block over only once it is ConfirmationBlockCount deep.
+//   - a tx that spends an input of a batch the bridge has in flight settles it (batch_settlement.go):
+//     b or another version of b is a batch execution (BatchExecutedClaim), cancel_b or a cancel of
+//     another version is a batch failure (BatchExecutionFailedClaim), and any other such tx is a
+//     critical alert that halts the batches of the chain. No height and no time ever fails a batch;
+//   - any other tx that spends bridge or fee funds (an input from a bridging or the fee address,
+//     found by the prevout script or by the outpoint in the indexer store) is never credited: an
+//     untagged spend of bridge funds is a critical alert, a SKYB/SKYC tagged one whose id is an
+//     in-flight batch it does not settle is an alert. A tagged one for a batch the oracle does not
+//     know yet is looked up at the bridge: it settles the bridge's last batch when that batch is in
+//     progress and the tx settles it as above, it is dropped (with a counter or an alert) when the
+//     batch is already settled, and it is kept in the outbox for at most DeferredBatchTxMaxBlocks
+//     while the bridge has not reached the id (then dropped with an alert, never failed);
+//   - a tx the oracle stored already (a reindex offers it again) is not classified again;
 //   - a tx that pays the bridge address with a valid SKY note is a deposit (bridge) or a hot
 //     wallet increment (fund);
 //   - a tx that pays the bridge address without a valid note is refunded when the paid amount
@@ -117,6 +146,19 @@ func (r *BtcTxsReceiverImpl) NewUnprocessedTxs(
 	)
 
 	for _, tx := range txs {
+		// the indexer offers a tx again after a reindex: one the oracle stored already is not
+		// classified again, so a replay has no side effects (no second claim, lookup or alert)
+		known, err := cl.known(tx.TxID)
+		if err != nil {
+			return nil, err
+		}
+
+		if known {
+			handled = append(handled, tx)
+
+			continue
+		}
+
 		btcTx, result, err := cl.classify(tx)
 		if err != nil {
 			return nil, err
@@ -145,7 +187,7 @@ func (r *BtcTxsReceiverImpl) NewUnprocessedTxs(
 		}
 
 		txProcessorType := txProcessor.GetType()
-		btcTx.Priority = utils.GetTxPriority(txProcessorType)
+		btcTx.Priority = txPriority(txProcessorType)
 
 		relevantTxs = append(relevantTxs, btcTx)
 
@@ -196,6 +238,16 @@ func (r *BtcTxsReceiverImpl) NewUnprocessedTxs(
 	return handled, nil
 }
 
+// txPriority is the priority of the common processors, and that of a batch execution for a batch
+// failure: both settle a batch.
+func txPriority(txType common.BridgingTxType) uint8 {
+	if txType == core.BtcTxTypeBatchExecutionFailed {
+		return utils.GetTxPriority(common.BridgingTxTypeBatchExecution)
+	}
+
+	return utils.GetTxPriority(txType)
+}
+
 func (r *BtcTxsReceiverImpl) newClassifier(originChainID string, latestHeight int64) (*classifier, error) {
 	config := r.appConfig.BitcoinChains[originChainID]
 	if config == nil {
@@ -232,12 +284,7 @@ func (r *BtcTxsReceiverImpl) newClassifier(originChainID string, latestHeight in
 		}
 	}
 
-	expectedTxs, err := r.db.GetAllExpectedTxs(originChainID, 0)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get expected txs: %w", err)
-	}
-
-	return &classifier{
+	cl := &classifier{
 		r:             r,
 		chainID:       originChainID,
 		converter:     r.appConfig.ChainIDConverter,
@@ -246,8 +293,66 @@ func (r *BtcTxsReceiverImpl) newClassifier(originChainID string, latestHeight in
 		latestHeight:  latestHeight,
 		bridgeScripts: bridgeScripts,
 		feeScripts:    feeScripts,
-		expectedTxs:   expectedTxs,
-	}, nil
+		settled:       map[core.Hash]core.Hash{},
+	}
+
+	if err := cl.loadBatches(); err != nil {
+		return nil, err
+	}
+
+	return cl, nil
+}
+
+// loadBatches reads the in-flight batches, the settlements already recorded and the halt.
+func (c *classifier) loadBatches() error {
+	expectedTxs, err := c.r.db.GetAllExpectedTxs(c.chainID, 0)
+	if err != nil {
+		return fmt.Errorf("failed to get expected txs: %w", err)
+	}
+
+	for _, expected := range expectedTxs {
+		b, err := newInFlightBatch(expected)
+		if err != nil {
+			// the record of the bridge did not decode: only b itself can be recognised
+			c.alert(true, telemetry.BitcoinAlertBatchTxMismatch, "the record of an expected batch does not decode",
+				"txHash", common.BitcoinTxHashBytesToString(expected.Hash[:]), "err", err)
+
+			b = &inFlightBatch{expected: expected}
+		}
+
+		c.inFlight = append(c.inFlight, b)
+
+		processed, err := c.r.db.GetProcessedTxByInnerActionTxHash(c.chainID, expected.Hash[:])
+		if err != nil {
+			return fmt.Errorf("failed to get the settlement of an expected tx: %w", err)
+		}
+
+		if processed != nil {
+			c.settled[expected.Hash] = processed.TxID
+		}
+	}
+
+	unprocessed, err := c.r.db.GetAllUnprocessedTxs(c.chainID, 0)
+	if err != nil {
+		return fmt.Errorf("failed to get unprocessed txs: %w", err)
+	}
+
+	c.unprocessed = make(map[core.Hash]struct{}, len(unprocessed))
+
+	for _, tx := range unprocessed {
+		c.unprocessed[tx.TxID] = struct{}{}
+
+		if tx.InnerActionHash != (core.Hash{}) {
+			c.settled[tx.InnerActionHash] = tx.TxID
+		}
+	}
+
+	c.halt, err = c.r.db.GetBatchSettlementHalt(c.chainID)
+	if err != nil {
+		return fmt.Errorf("failed to get the batch settlement halt: %w", err)
+	}
+
+	return nil
 }
 
 func containsScript(scripts [][]byte, script []byte) bool {
@@ -338,6 +443,13 @@ func (c *classifier) classify(tx *indexer.Tx) (*core.BitcoinTx, outcome, error) 
 		return btcTx, outcomeInvalid, nil
 	}
 
+	// a tx that spends an input of an in-flight batch settles it, whatever scripts its inputs have
+	if b := c.unsettledTouchedBy(tx); b != nil {
+		res, outc := c.settle(btcTx, tx, txHash, b)
+
+		return res, outc, nil
+	}
+
 	scripts, err := c.spentScripts(tx)
 	if err != nil {
 		// the indexer store failed for this tx: look at it again later, the other txs go on
@@ -357,19 +469,10 @@ func (c *classifier) classify(tx *indexer.Tx) (*core.BitcoinTx, outcome, error) 
 		}
 	}
 
-	switch {
-	case spendsBridge:
-		res, outc := c.classifyBridgeSpend(btcTx, tx, txHash)
+	if spendsBridge || spendsFee {
+		res, outc := c.classifyControlledSpend(btcTx, tx, txHash, spendsBridge)
 
 		return res, outc, nil
-	case spendsFee:
-		// the fee address is the validators' too: what it pays out is never a deposit
-		if c.paidToBridge(tx) > 0 {
-			c.alert(false, telemetry.BitcoinAlertFeeAddressPayment,
-				"a spend of the fee address pays the bridge address, ignoring it", "txHash", txHash)
-		}
-
-		return btcTx, outcomeIgnored, nil
 	}
 
 	if c.paidToBridge(tx) == 0 {
@@ -406,131 +509,283 @@ func (c *classifier) paidToBridge(tx *indexer.Tx) int64 {
 	return paid
 }
 
-// batchTag returns the batch id of the one batch tag output of tx.
-func batchTag(tx *indexer.Tx) (id uint64, tagged bool) {
-	for _, out := range tx.Outputs {
-		if tagID, ok := txbuilder.ParseBatchTag(out.PkScript); ok {
-			if tagged {
-				return 0, false // two tags: not a batch
-			}
-
-			id, tagged = tagID, true
-		}
-	}
-
-	return id, tagged
-}
-
-func (c *classifier) classifyBridgeSpend(
-	btcTx *core.BitcoinTx, tx *indexer.Tx, txHash string,
+// classifyControlledSpend handles a tx that spends funds of the bridging or the fee address and
+// settles no in-flight batch (it spends none of their inputs).
+func (c *classifier) classifyControlledSpend(
+	btcTx *core.BitcoinTx, tx *indexer.Tx, txHash string, spendsBridge bool,
 ) (*core.BitcoinTx, outcome) {
-	batchID, tagged := batchTag(tx)
-	if !tagged {
-		c.unknownSpend(tx, txHash, false, 0)
+	tags := readTags(tx)
+
+	if !tags.any() {
+		if spendsBridge {
+			c.unknownSpend(tx, txHash, false, 0)
+
+			return btcTx, outcomeIgnored
+		}
+
+		// the fee address is the validators' too: what it pays out is never a deposit
+		if c.paidToBridge(tx) > 0 {
+			c.alert(false, telemetry.BitcoinAlertFeeAddressPayment,
+				"a spend of the fee address pays the bridge address, ignoring it", "txHash", txHash)
+		}
 
 		return btcTx, outcomeIgnored
 	}
 
-	hashKnown, idKnown := false, false
+	batchID, isCancel, ok := tags.single()
+	if !ok {
+		c.tagMismatch(txHash, tags, "more than one batch or cancel tag")
 
-	for _, expected := range c.expectedTxs {
-		metadata, err := core.UnmarshalBtcMetadata[core.BatchExecutedBtcMetadata](expected.Metadata)
-		if err != nil {
+		return btcTx, outcomeIgnored
+	}
+
+	for _, b := range c.inFlight {
+		if b.id != batchID {
 			continue
 		}
 
-		if expected.Hash == tx.TxID && metadata.BatchNonceID == batchID &&
-			metadata.BridgingTxType == common.BridgingTxTypeBatchExecution {
-			return c.batchExecuted(btcTx, expected.Metadata)
+		if settler, settled := c.settled[b.expected.Hash]; settled && settler != tx.TxID {
+			c.doubleSettlement(txHash, b, settler, "the batch is already settled by another tx")
+
+			return btcTx, outcomeIgnored
 		}
 
-		hashKnown = hashKnown || expected.Hash == tx.TxID
-		idKnown = idKnown || metadata.BatchNonceID == batchID
-	}
-
-	if hashKnown || idKnown {
-		// the batch (by txid or by id) is in flight, and this tx is not it
-		c.batchMismatch(txHash, batchID, "an expected batch has the same txid or the same batch id")
+		// every version and every cancel of the batch spends its required fee input
+		c.tagMismatch(txHash, tags, "tagged with the id of an in-flight batch but spends none of its inputs")
 
 		return btcTx, outcomeIgnored
 	}
 
-	return c.resolveUnknownBatch(btcTx, tx, txHash, batchID)
+	return c.lookupBatch(btcTx, tx, txHash, batchID, isCancel)
 }
 
-func (c *classifier) batchExecuted(btcTx *core.BitcoinTx, metadata []byte) (*core.BitcoinTx, outcome) {
+// unsettledTouchedBy returns the in-flight batch tx is or spends an input of, skipping a batch that
+// another tx settled already: a later batch may spend a bridging UTXO that the record of an earlier
+// batch held but the version that executed it did not spend.
+func (c *classifier) unsettledTouchedBy(tx *indexer.Tx) *inFlightBatch {
+	for _, b := range c.inFlight {
+		if settler, settled := c.settled[b.expected.Hash]; settled && settler != tx.TxID {
+			continue
+		}
+
+		if b.touchedBy(tx) {
+			return b
+		}
+	}
+
+	return nil
+}
+
+// settle claims the settlement of an in-flight batch b by tx, a tx that is b or spends an input of
+// b. b, another version of b or a cancel is relevant (its processor submits the claim); any other
+// tx halts the chain.
+func (c *classifier) settle(
+	btcTx *core.BitcoinTx, tx *indexer.Tx, txHash string, b *inFlightBatch,
+) (*core.BitcoinTx, outcome) {
+	kind := b.settlementOf(tx)
+
+	if b.batch == nil && kind != settledExecuted {
+		// an expected tx without its record: the txid is the batch's, the tag is another id
+		c.batchMismatch(txHash, readTagsID(tx), "an expected batch has the same txid and another batch id")
+
+		return btcTx, outcomeIgnored
+	}
+
+	var txType common.BridgingTxType
+
+	switch kind {
+	case settledExecuted:
+		txType = common.BridgingTxTypeBatchExecution
+	case settledCancelled:
+		txType = core.BtcTxTypeBatchExecutionFailed
+	case conflictingSpend:
+		return c.haltChain(btcTx, tx, txHash, b)
+	default:
+		return btcTx, outcomeIgnored // not reached: tx touches b
+	}
+
+	if c.halt != nil {
+		c.alert(true, telemetry.BitcoinAlertSettlementWithheld,
+			"the batch settlement of this chain is halted, no claim is submitted for the batch",
+			"txHash", txHash, "batchId", b.id, "settlement", kind.String(),
+			"haltBatchId", c.halt.BatchID,
+			"haltSpender", common.BitcoinTxHashBytesToString(c.halt.SpenderTxID[:]))
+
+		return btcTx, outcomeIgnored
+	}
+
+	metadata, err := core.MarshalBtcMetadata(core.BatchExecutedBtcMetadata{
+		BridgingTxType: txType, BatchNonceID: b.id,
+	})
+	if err != nil {
+		return btcTx, outcomeDeferred
+	}
+
+	c.settled[b.expected.Hash] = tx.TxID
+
+	c.r.logger.Info("Confirmed settlement of a batch",
+		"chainID", c.chainID, "batchId", b.id, "settlement", kind.String(), "txHash", txHash,
+		"batchTxHash", common.BitcoinTxHashBytesToString(b.expected.Hash[:]), "height", tx.Height)
+
 	btcTx.Metadata = metadata
-	btcTx.InnerActionHash = btcTx.TxID
+	// the inner action is the batch the bridge confirmed; TxID is the tx that settled it
+	btcTx.InnerActionHash = b.expected.Hash
 
 	return btcTx, outcomeRelevant
 }
 
-// resolveUnknownBatch handles a tagged spend whose batch is not an expected tx: the oracle only
-// knows the last batch of the bridge, so an older batch (a late start, a new validator, a reindex)
-// is asked of the bridge.
-func (c *classifier) resolveUnknownBatch(
-	btcTx *core.BitcoinTx, tx *indexer.Tx, txHash string, batchID uint64,
+// haltChain records that tx, a confirmed tx that spends an input of batch b and is neither b, a
+// version of b nor a cancel of it, halts the batch settlement of the chain. Such a tx needs a quorum
+// of the validators' keys. While the chain is halted this oracle submits no BatchExecutedClaim and
+// no BatchExecutionFailedClaim for it, so the batch stays IN_PROGRESS on the bridge and the bridge
+// creates no new batch for the chain (Claims.shouldCreateBatch): the chain's batcher has nothing to
+// build or sign. Other chains and deposits from this chain go on. An operator lifts the halt.
+func (c *classifier) haltChain(
+	btcTx *core.BitcoinTx, tx *indexer.Tx, txHash string, b *inFlightBatch,
 ) (*core.BitcoinTx, outcome) {
-	resolution := core.BatchFuture
-
-	if c.r.resolver != nil {
-		var err error
-
-		resolution, err = c.r.resolver.ResolveBatch(c.chainID, batchID, tx.TxID)
-		if err != nil {
-			// the bridge cannot be reached: keep the tx, it is looked at again
-			c.r.logger.Warn("Failed to resolve the batch of a spend of bridge UTXOs, deferring it",
-				"txHash", txHash, "batchId", batchID, "err", err)
-
-			return btcTx, outcomeDeferred
-		}
+	halt := &core.BatchSettlementHalt{
+		ChainID: c.chainID, BatchID: b.id, BatchHash: b.expected.Hash, SpenderTxID: tx.TxID, Height: tx.Height,
 	}
 
-	switch resolution {
-	case core.BatchMatches:
-		metadata, err := core.MarshalBtcMetadata(core.BatchExecutedBtcMetadata{
-			BridgingTxType: common.BridgingTxTypeBatchExecution, BatchNonceID: batchID,
-		})
-		if err != nil {
-			return btcTx, outcomeDeferred
-		}
+	if _, err := c.r.db.SetBatchSettlementHalt(halt); err != nil {
+		// the halt must be stored before the tx is let go: look at the tx again
+		c.r.logger.Error("Failed to store the batch settlement halt, deferring the tx", "txHash", txHash, "err", err)
 
-		// the state processor matches the batch execution to its expected tx: store it
-		if err := c.r.db.AddExpectedTxs([]*core.BridgeExpectedBitcoinTx{{
-			ChainID: c.chainID, Hash: tx.TxID, Metadata: metadata,
-		}}); err != nil {
-			c.r.logger.Warn("Failed to store the expected tx of a batch, deferring the tx",
-				"txHash", txHash, "batchId", batchID, "err", err)
+		return btcTx, outcomeDeferred
+	}
 
-			return btcTx, outcomeDeferred
-		}
+	if c.halt == nil {
+		c.halt = halt
+	}
 
-		return c.batchExecuted(btcTx, metadata)
-	case core.BatchAlreadyExecuted:
-		// the batch of this tx is the last one and it is executed: a restart or a reindex shows its tx again
+	c.alert(true, telemetry.BitcoinAlertConflictingBatchSpend,
+		"a confirmed tx spends an input of an in-flight batch and is neither the batch, a version of it "+
+			"nor its cancel. It needs a quorum of the validators' keys, which may be compromised. The batch "+
+			"settlement of this chain is HALTED: no claim is submitted for its batches, so the bridge creates "+
+			"no new batch for it until an operator lifts the halt",
+		"txHash", txHash, "height", tx.Height, "batchId", b.id,
+		"batchTxHash", common.BitcoinTxHashBytesToString(b.expected.Hash[:]))
+
+	return btcTx, outcomeIgnored
+}
+
+// lookupBatch handles a tagged spend of bridge or fee funds whose batch id is not an in-flight batch
+// of this oracle: the oracle only knows the last batch of the bridge, so the bridge is asked (a late
+// start, a new validator, a reindex). It credits nothing unless the batch is the bridge's last batch,
+// still in progress, and the tx settles it.
+func (c *classifier) lookupBatch(
+	btcTx *core.BitcoinTx, tx *indexer.Tx, txHash string, batchID uint64, isCancel bool,
+) (*core.BitcoinTx, outcome) {
+	if c.r.batchLookup == nil {
+		return c.deferTagged(btcTx, tx, txHash, batchID)
+	}
+
+	lookup, err := c.r.batchLookup.LookupBatch(c.chainID, batchID)
+	if err != nil {
+		// the bridge cannot be reached: keep the tx, it is looked at again
+		c.r.logger.Warn("Failed to look up the batch of a tagged spend, deferring it",
+			"txHash", txHash, "batchId", batchID, "err", err)
+
+		return btcTx, outcomeDeferred
+	}
+
+	if !lookup.Reached {
+		return c.deferTagged(btcTx, tx, txHash, batchID)
+	}
+
+	if lookup.Expected == nil {
+		return c.olderBatch(btcTx, txHash, batchID, isCancel, lookup.Status)
+	}
+
+	b, err := newInFlightBatch(lookup.Expected)
+	if err != nil {
+		c.batchMismatch(txHash, batchID, "the record of the bridge's last batch does not decode: "+err.Error())
+
+		return btcTx, outcomeIgnored
+	}
+
+	kind := b.settlementOf(tx)
+
+	switch {
+	case kind == notSettlement:
+		c.tagMismatch(txHash, readTags(tx), "tagged with the id of the bridge's last batch but spends none of its inputs")
+
+		return btcTx, outcomeIgnored
+	case kind == conflictingSpend:
+		return c.haltChain(btcTx, tx, txHash, b)
+	case lookup.Status == core.BatchStatusExecuted && kind == settledExecuted:
+		// the batch of this tx is the last one and it is executed: a restart or a reindex shows it again
 		c.r.logger.Info("Tx of the last batch, which is already executed on the bridge, nothing to claim",
 			"txHash", txHash, "batchId", batchID)
 		telemetry.UpdateOracleBitcoinAlertCounter(c.chainID, telemetry.BitcoinAlertBatchAlreadyExecuted)
 
 		return btcTx, outcomeIgnored
-	case core.BatchFinalised:
-		// KNOWN GAP (accepted as a follow-up): the bridge API gives the raw tx of the last batch only,
-		// so for an older batch that is executed the txid of this tx is NOT verified. A spend of bridge
-		// UTXOs that replays the tag of an old executed batch would be dropped here with a warning.
-		// Planned fix: verify the tx through the BEC claim votes in ClaimsHelper, that is
-		// numberOfVotes(keccak256(abi.encode("BEC", {0, batchID, chainIdNum, txid}))) >= quorum.
-		c.alert(false, telemetry.BitcoinAlertHistoricalBatch,
-			"a spend of bridge UTXOs for a batch that is already executed on the bridge, nothing to claim",
+	case lookup.Status == core.BatchStatusFailed && kind == settledCancelled:
+		c.r.logger.Info("Cancel of the last batch, which already failed on the bridge, nothing to claim",
 			"txHash", txHash, "batchId", batchID)
+		telemetry.UpdateOracleBitcoinAlertCounter(c.chainID, telemetry.BitcoinAlertBatchAlreadyFailed)
 
 		return btcTx, outcomeIgnored
-	case core.BatchMismatch:
-		c.batchMismatch(txHash, batchID, "the bridge has this batch with another transaction or it is not verifiable")
+	case lookup.Status != core.BatchStatusInProgress:
+		c.doubleSettlement(txHash, b, core.Hash{}, fmt.Sprintf(
+			"a %s settlement of a batch whose status on the bridge is %d", kind, lookup.Status))
 
 		return btcTx, outcomeIgnored
-	default: // core.BatchFuture
-		return c.deferTagged(btcTx, tx, txHash, batchID)
 	}
+
+	processed, err := c.r.db.GetProcessedTxByInnerActionTxHash(c.chainID, b.expected.Hash[:])
+	if err != nil {
+		return btcTx, outcomeDeferred
+	}
+
+	if processed != nil {
+		if processed.TxID != tx.TxID {
+			c.doubleSettlement(txHash, b, processed.TxID, "this oracle already claimed another settlement of the batch")
+		}
+
+		return btcTx, outcomeIgnored
+	}
+
+	// the state processor matches the settlement to its expected tx: store it (the fetcher builds the
+	// same expected tx, so the key is the same and nothing is stored twice)
+	if err := c.r.db.AddExpectedTxs([]*core.BridgeExpectedBitcoinTx{lookup.Expected}); err != nil {
+		c.r.logger.Warn("Failed to store the expected tx of a batch, deferring the tx",
+			"txHash", txHash, "batchId", batchID, "err", err)
+
+		return btcTx, outcomeDeferred
+	}
+
+	c.inFlight = append(c.inFlight, b)
+
+	return c.settle(btcTx, tx, txHash, b)
+}
+
+// olderBatch handles a tagged spend for a batch older than the bridge's last one. Its record is not
+// available, so the tx cannot be verified; nothing is ever claimed for it.
+func (c *classifier) olderBatch(
+	btcTx *core.BitcoinTx, txHash string, batchID uint64, isCancel bool, status uint8,
+) (*core.BitcoinTx, outcome) {
+	switch {
+	case status == core.BatchStatusExecuted && !isCancel,
+		status == core.BatchStatusFailed && isCancel:
+		// KNOWN GAP (accepted as a follow-up): the bridge API gives the raw tx of the last batch only,
+		// so for an older batch the txid of this tx is NOT verified. A spend of bridge UTXOs that
+		// replays the tag of an old settled batch would be dropped here with a warning. Planned fix:
+		// verify the tx through the claim votes in ClaimsHelper, that is
+		// numberOfVotes(keccak256(abi.encode("BEC"|"BEFC", {0, batchID, chainIdNum, txid}))) >= quorum.
+		c.alert(false, telemetry.BitcoinAlertHistoricalBatch,
+			"a tagged spend for an older batch the bridge already settled, nothing to claim",
+			"txHash", txHash, "batchId", batchID, "cancel", isCancel, "status", status)
+	case status == core.BatchStatusExecuted || status == core.BatchStatusFailed:
+		// a cancel of an executed batch, or a batch tx of a failed one: both cannot happen on one chain
+		c.alert(true, telemetry.BitcoinAlertDoubleSettlement,
+			"a tagged spend contradicts how the bridge settled an older batch: its receivers may be paid twice",
+			"txHash", txHash, "batchId", batchID, "cancel", isCancel, "status", status)
+	default:
+		c.batchMismatch(txHash, batchID, "an older batch that is not settled on the bridge")
+	}
+
+	return btcTx, outcomeIgnored
 }
 
 // deferTagged keeps a tx whose batch id the bridge has not reached for DeferredBatchTxMaxBlocks
@@ -568,6 +823,39 @@ func (c *classifier) batchMismatch(txHash string, batchID uint64, reason string)
 		"ALERT, operator action required; the oracle does not stop: a spend of bridge UTXOs carries the "+
 			"tag of a batch but is not the transaction of that batch",
 		"txHash", txHash, "batchId", batchID, "reason", reason)
+}
+
+// tagMismatch is the alert for a SKYB/SKYC tagged spend that settles no in-flight batch: it is
+// never credited.
+func (c *classifier) tagMismatch(txHash string, tags txTags, reason string) {
+	c.alert(true, telemetry.BitcoinAlertBatchTagMismatch,
+		"a spend of bridge or fee UTXOs carries a batch or cancel tag but settles no in-flight batch, "+
+			"nothing is claimed",
+		"txHash", txHash, "batchTags", tags.batch, "cancelTags", tags.cancel, "reason", reason)
+}
+
+// doubleSettlement is the alert for a second, different settlement of one batch. On one chain the
+// batch and its cancel cannot both confirm; both seen means a reorg deeper than the confirmation
+// depth or a wrong view of the chain. The first settlement stands; nothing is claimed for this one.
+func (c *classifier) doubleSettlement(txHash string, b *inFlightBatch, first core.Hash, reason string) {
+	c.alert(true, telemetry.BitcoinAlertDoubleSettlement,
+		"a second settlement of a batch was confirmed, nothing is claimed for it; check for a deep reorg",
+		"txHash", txHash, "batchId", b.id, "batchTxHash", common.BitcoinTxHashBytesToString(b.expected.Hash[:]),
+		"firstSettlement", common.BitcoinTxHashBytesToString(first[:]), "reason", reason)
+}
+
+// readTagsID is the batch id of the first tag of tx, for logs.
+func readTagsID(tx *indexer.Tx) uint64 {
+	tags := readTags(tx)
+
+	switch {
+	case len(tags.batch) > 0:
+		return tags.batch[0]
+	case len(tags.cancel) > 0:
+		return tags.cancel[0]
+	default:
+		return 0
+	}
 }
 
 // classifyPayment handles a tx that pays the bridge address and spends no funds of the bridge.

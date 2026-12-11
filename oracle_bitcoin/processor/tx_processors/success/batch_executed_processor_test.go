@@ -45,13 +45,26 @@ func TestBatchExecutedProcessor(t *testing.T) {
 		require.Equal(t, common.ChainIDIntBitcoin, claims.BatchExecutedClaims[0].ChainId)
 	})
 
-	t.Run("inner action hash is not the txid", func(t *testing.T) {
+	// AD-1276: another version of the batch confirmed: the claim carries the txid that confirmed
+	t.Run("another version of the batch", func(t *testing.T) {
 		t.Parallel()
 
 		tx := batchTx(t, 7)
-		tx.InnerActionHash = core.Hash{1}
+		tx.InnerActionHash = core.Hash{1} // the txid of b as the bridge confirmed it
+		claims := &oCore.BridgeClaims{}
 
-		require.ErrorContains(t, p.ValidateAndAddClaim(&oCore.BridgeClaims{}, tx, cfg), "inner action hash")
+		require.NoError(t, p.ValidateAndAddClaim(claims, tx, cfg))
+		require.Len(t, claims.BatchExecutedClaims, 1)
+		require.Equal(t, tx.TxID[:], claims.BatchExecutedClaims[0].ObservedTransactionHash)
+	})
+
+	t.Run("no batch txid", func(t *testing.T) {
+		t.Parallel()
+
+		tx := batchTx(t, 7)
+		tx.InnerActionHash = core.Hash{}
+
+		require.ErrorContains(t, p.ValidateAndAddClaim(&oCore.BridgeClaims{}, tx, cfg), "without the txid")
 	})
 
 	t.Run("chain not registered", func(t *testing.T) {

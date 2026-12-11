@@ -38,7 +38,30 @@ type BitcoinTxsDB interface {
 type BitcoinTxsProcessorDB interface {
 	BitcoinTxsDB
 	BridgeExpectedBitcoinTxsDB
+	BatchSettlementHaltDB
 	oCore.BlockSubmitterDB
+}
+
+// BatchSettlementHalt records that a confirmed tx spent an input of an in-flight batch and is
+// neither the batch, another version of it nor its cancel. Such a spend needs a quorum of the
+// validators' keys. While a chain has a halt, the oracle submits no BatchExecutedClaim and no
+// BatchExecutionFailedClaim for any batch of the chain: the batch stays IN_PROGRESS on the bridge,
+// so the bridge creates no new batch for the chain and its batcher has nothing to build or sign.
+// Only an operator lifts it.
+type BatchSettlementHalt struct {
+	ChainID   string `json:"chain_id"`
+	BatchID   uint64 `json:"batch_id"`
+	BatchHash Hash   `json:"batch_hash"`
+	// SpenderTxID is the conflicting tx and Height the height of its block.
+	SpenderTxID Hash  `json:"spender_tx_id"`
+	Height      int64 `json:"height"`
+}
+
+// BatchSettlementHaltDB keeps the halt of each chain. SetBatchSettlementHalt keeps the first halt
+// of a chain and reports whether it stored this one.
+type BatchSettlementHaltDB interface {
+	SetBatchSettlementHalt(halt *BatchSettlementHalt) (bool, error)
+	GetBatchSettlementHalt(chainID string) (*BatchSettlementHalt, error)
 }
 
 type Database interface {
@@ -57,30 +80,28 @@ type BitcoinTxsReceiver interface {
 		handled []*indexer.Tx, err error)
 }
 
-// BatchResolution is what the bridge says about the batch a spend of bridge UTXOs claims to be.
-type BatchResolution int
-
+// Batch statuses of the bridge contract (ConstantsLib).
 const (
-	// BatchFuture: the bridge has not reached the batch id yet (or has no batch at all).
-	BatchFuture BatchResolution = iota
-	// BatchMatches: the batch exists, its transaction id is the one of the tx and it is not
-	// finalised on the bridge yet.
-	BatchMatches
-	// BatchAlreadyExecuted: the batch is the last one, its transaction id is the one of the tx and
-	// it is already executed on the bridge; nothing is left to claim.
-	BatchAlreadyExecuted
-	// BatchFinalised: an older batch that is executed on the bridge; nothing is left to claim. The
-	// transaction id of the tx could not be verified (see BitcoinBridgeDataFetcherImpl.ResolveBatch).
-	BatchFinalised
-	// BatchMismatch: the batch exists and the tx is not its transaction, or the batch cannot be
-	// verified (an older batch that is not executed).
-	BatchMismatch
+	BatchStatusInProgress uint8 = 1
+	BatchStatusExecuted   uint8 = 2
+	BatchStatusFailed     uint8 = 3
 )
 
-// BitcoinBatchResolver asks the bridge about a batch by id; txID is the id of the tx that carries
-// the batch tag.
-type BitcoinBatchResolver interface {
-	ResolveBatch(chainID string, batchID uint64, txID Hash) (BatchResolution, error)
+// BatchLookup is what the bridge says about a batch id.
+type BatchLookup struct {
+	// Reached is false while the bridge has no batch with this id (or no batch at all).
+	Reached bool
+	// Status is the status of the batch on the bridge (BatchStatusInProgress, Executed or Failed).
+	Status uint8
+	// Expected is the expected tx of the batch, with its record, when the batch is the last batch of
+	// the bridge. It is nil for an older batch: the oracle API of the bridge gives the record of the
+	// last batch only.
+	Expected *BridgeExpectedBitcoinTx
+}
+
+// BitcoinBatchLookup asks the bridge about a batch by id.
+type BitcoinBatchLookup interface {
+	LookupBatch(chainID string, batchID uint64) (*BatchLookup, error)
 }
 
 // TxLookup reads a stored tx of the indexer by txid (indexer.StorageHandler implements it).
@@ -90,7 +111,7 @@ type TxLookup interface {
 
 type BitcoinBridgeDataFetcher interface {
 	oCore.BridgeDataFetcher
-	BitcoinBatchResolver
+	BitcoinBatchLookup
 	FetchExpectedTx(chainID string) (*BridgeExpectedBitcoinTx, error)
 }
 

@@ -264,3 +264,136 @@ func NewBatchRecord(tb testing.TB, batchID uint64, utxoSeed byte) []byte {
 
 	return record
 }
+
+// BatchSpec describes a batch with a fee input and its pre-signed cancel, the shape the Bitcoin
+// batcher builds: bridging inputs, the required fee input, the receivers, bridge change, fee
+// change, the P2A anchor and the SKYB tag. Versions of one batch share FeeInput and Receivers and
+// differ in BridgeChange (another fee rate) or BridgingInputs.
+type BatchSpec struct {
+	BatchID        uint64
+	BridgingInputs []wire.OutPoint
+	FeeInput       wire.OutPoint
+	Receivers      []*wire.TxOut
+	// BridgeChange is the change back to the bridge address; the fee of b is what is left.
+	BridgeChange int64
+	// SigningHeight is H_b; cancel_b is final from SigningHeight + the default CancelAfterBlocks.
+	SigningHeight uint32
+}
+
+const (
+	// BatchBridgingInputValue and BatchFeeInputValue are the values of the inputs of a BatchSpec.
+	BatchBridgingInputValue = int64(1_000_000)
+	BatchFeeInputValue      = int64(200_000)
+)
+
+// Receiver is a payout output to the P2WPKH address of seed.
+func Receiver(tb testing.TB, seed byte, value int64) *wire.TxOut {
+	tb.Helper()
+
+	_, script := P2WPKH(tb, seed)
+
+	return wire.NewTxOut(value, script)
+}
+
+// DefaultBatchSpec is a batch of one bridging input that pays two receivers.
+func DefaultBatchSpec(tb testing.TB, batchID uint64) BatchSpec {
+	tb.Helper()
+
+	seed := byte(batchID % 256)
+
+	return BatchSpec{
+		BatchID:        batchID,
+		BridgingInputs: []wire.OutPoint{{Hash: chainhash.Hash{0xb1, seed}, Index: 0}},
+		FeeInput:       wire.OutPoint{Hash: chainhash.Hash{0xfe, seed}, Index: 1},
+		Receivers:      []*wire.TxOut{Receiver(tb, 31, 300_000), Receiver(tb, 32, 200_000)},
+		BridgeChange:   495_000,
+		SigningHeight:  100,
+	}
+}
+
+// NewBatchWithCancel builds the batch of spec and its cancel_b with txbuilder.BuildCancel.
+func NewBatchWithCancel(tb testing.TB, spec BatchSpec) *wallet.Batch {
+	tb.Helper()
+
+	bridge, fee := testScriptObj(tb, 1), testScriptObj(tb, 2)
+
+	msg := wire.NewMsgTx(wallet.BatchTxVersion)
+
+	batch := &wallet.Batch{Tx: msg, Bridge: bridge, Fee: fee}
+
+	for _, op := range spec.BridgingInputs {
+		in := wire.NewTxIn(&op, nil, nil)
+		in.Sequence = txbuilder.BatchSequence
+
+		msg.AddTxIn(in)
+
+		batch.Amounts = append(batch.Amounts, BatchBridgingInputValue)
+		batch.Groups = append(batch.Groups, wallet.GroupBridging)
+	}
+
+	feeIn := wire.NewTxIn(&spec.FeeInput, nil, nil)
+	feeIn.Sequence = txbuilder.BatchSequence
+
+	msg.AddTxIn(feeIn)
+
+	batch.Amounts = append(batch.Amounts, BatchFeeInputValue)
+	batch.Groups = append(batch.Groups, wallet.GroupFee)
+
+	for _, out := range spec.Receivers {
+		msg.AddTxOut(wire.NewTxOut(out.Value, out.PkScript))
+	}
+
+	msg.AddTxOut(wire.NewTxOut(spec.BridgeChange, bridge.PkScript()))
+	msg.AddTxOut(wire.NewTxOut(BatchFeeInputValue-txbuilder.AnchorValue-1_000, fee.PkScript()))
+	msg.AddTxOut(wire.NewTxOut(txbuilder.AnchorValue, txbuilder.AnchorScript()))
+	msg.AddTxOut(wire.NewTxOut(0, txbuilder.BatchTagScript(spec.BatchID)))
+
+	require.NoError(tb, batch.Validate())
+
+	cancel, err := txbuilder.BuildCancel(batch, txbuilder.CancelParams{
+		BatchID: spec.BatchID, SigningHeight: spec.SigningHeight, BaseFeeRate: 1_000,
+	})
+	require.NoError(tb, err)
+
+	batch.Cancel = cancel
+	require.NoError(tb, batch.Validate())
+
+	return batch
+}
+
+// EncodeBatch is the compact record of a batch, as the bridge contract stores it.
+func EncodeBatch(tb testing.TB, batch *wallet.Batch) []byte {
+	tb.Helper()
+
+	record, err := wallet.EncodeBatch(batch)
+	require.NoError(tb, err)
+
+	return record
+}
+
+// IndexerTx is how the indexer reports a tx of a batch confirmed at height: the bridging inputs
+// spend the bridge address, the fee inputs the fee address.
+func IndexerTx(tx *wire.MsgTx, batch *wallet.Batch, height int64) *indexer.Tx {
+	result := &indexer.Tx{TxID: tx.TxHash(), Height: height}
+
+	for _, in := range tx.TxIn {
+		script, value := batch.Fee.PkScript(), BatchFeeInputValue
+
+		for i, bin := range batch.Tx.TxIn {
+			if bin.PreviousOutPoint == in.PreviousOutPoint && batch.Groups[i] == wallet.GroupBridging {
+				script, value = batch.Bridge.PkScript(), BatchBridgingInputValue
+			}
+		}
+
+		result.Inputs = append(result.Inputs, indexer.TxInput{
+			TxID: in.PreviousOutPoint.Hash, Vout: in.PreviousOutPoint.Index,
+			Prevout: &indexer.TxOutput{Value: value, PkScript: script},
+		})
+	}
+
+	for _, out := range tx.TxOut {
+		result.Outputs = append(result.Outputs, indexer.TxOutput{Value: out.Value, PkScript: out.PkScript})
+	}
+
+	return result
+}

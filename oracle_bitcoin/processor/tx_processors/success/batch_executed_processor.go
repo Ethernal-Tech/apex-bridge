@@ -59,16 +59,18 @@ func (p *BatchExecutedProcessorImpl) ValidateAndAddClaim(
 	return nil
 }
 
-// validate checks that the transaction is the batch the bridge expects: the oracle admits a
-// batch transaction only when its txid is an expected one and the tag matches (the receiver), so
-// here only the identity of the transaction is left to check.
+// validate checks that the transaction settles a batch the bridge expects. The receiver admits a
+// batch execution only when the tx is b or another version of b that pays the same receivers
+// (batch_settlement.go), and sets InnerActionHash to the txid of b as the bridge confirmed it. TxID
+// is the tx that confirmed: b itself, or another version of it. The claim carries TxID, the same for
+// every validator, since all of them see the same confirmed tx.
 func (*BatchExecutedProcessorImpl) validate(tx *core.BitcoinTx, appConfig *oCore.AppConfig) error {
 	if _, exists := appConfig.BitcoinChains[tx.OriginChainID]; !exists {
 		return fmt.Errorf("origin chain not registered: %v", tx.OriginChainID)
 	}
 
-	if tx.InnerActionHash != tx.TxID {
-		return fmt.Errorf("inner action hash is not the txid of the batch: %x", tx.InnerActionHash)
+	if tx.InnerActionHash == (core.Hash{}) {
+		return fmt.Errorf("batch execution without the txid of its batch: %x", tx.TxID)
 	}
 
 	return nil
