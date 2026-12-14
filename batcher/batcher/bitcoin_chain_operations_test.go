@@ -455,6 +455,69 @@ func TestBitcoinGenerate_ConfiguredInputCapAndConsolidation(t *testing.T) {
 	require.Equal(t, 5, countGroup(decodeRecord(t, data), btcwallet.GroupBridging))
 }
 
+// TestBitcoinGenerate_MaxFeeUtxoCountAtConfigMaximum (AD-1273 regression) checks that the largest
+// maxFeeUtxoCount the config accepts still builds: every batch adds one required fee input, and the
+// library refuses required plus further fee inputs above wallet.MaxWitnessSignatures / 2
+// (ErrInvalidParams).
+func TestBitcoinGenerate_MaxFeeUtxoCountAtConfigMaximum(t *testing.T) {
+	t.Parallel()
+
+	atMax := func(c *bitcointx.BitcoinChainConfig) { c.MaxFeeUtxoCount = bitcointx.MaxFeeUtxoCount }
+
+	t.Run("payout", func(t *testing.T) {
+		t.Parallel()
+
+		env := newBtcEnv(t, atMax)
+		ops, _ := env.ops(0, env.newStore(btcActiveTip), btcFeeRef(60, 12_000), nil)
+
+		data := mustGenerate(t, ops, env.simpleTxs(), 1)
+		require.Equal(t, eth.BatchTypeNormal, data.BatchType)
+	})
+
+	t.Run("payout with fee top-ups", func(t *testing.T) {
+		t.Parallel()
+
+		env := newBtcEnv(t, atMax)
+		store := env.newStore(btcActiveTip)
+		store.utxos = store.utxos[:5] // bridging coins only
+
+		// small fee coins: the batch needs several of them
+		for i := range 60 {
+			store.utxos = append(store.utxos, env.utxo(env.feeAddr, 100+i, 3_000, 10))
+		}
+
+		ops, _ := env.ops(0, store, btcFeeRef(60, 12_000), nil)
+		batch := decodeRecord(t, mustGenerate(t, ops, env.simpleTxs(), 1))
+
+		fee := countGroup(batch, btcwallet.GroupFee)
+		require.Greater(t, fee, 1)
+		require.LessOrEqual(t, fee, btcwallet.MaxWitnessSignatures/2)
+	})
+
+	t.Run("consolidation", func(t *testing.T) {
+		t.Parallel()
+
+		env := newBtcEnv(t, func(c *bitcointx.BitcoinChainConfig) {
+			atMax(c)
+			c.MaxInputsPerBatch = 5
+		})
+		store := env.newStore(btcActiveTip)
+		store.utxos = nil
+
+		for i := range 12 {
+			store.utxos = append(store.utxos, env.utxo(env.bridgeAddr, i, 100_000, 10))
+		}
+
+		store.utxos = append(store.utxos, env.utxo(env.feeAddr, 1000, 500_000, 10))
+
+		ops, _ := env.ops(0, store, btcFeeRef(60, 12_000), nil)
+		txs := []eth.ConfirmedTransaction{btcTx(1, common.BridgingConfirmedTxType, btcRecv(env.receiverAddr(1), 750_000))}
+
+		data := mustGenerate(t, ops, txs, 1)
+		require.Equal(t, eth.BatchTypeConsolidation, data.BatchType)
+	})
+}
+
 func TestBitcoinGenerate_NothingToConsolidate(t *testing.T) {
 	t.Parallel()
 
