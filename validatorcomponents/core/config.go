@@ -2,6 +2,8 @@ package core
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 
 	apiCore "github.com/Ethernal-Tech/apex-bridge/api/core"
 	batcherCore "github.com/Ethernal-Tech/apex-bridge/batcher/core"
@@ -354,13 +356,15 @@ func (appConfig *AppConfig) ValidateDirectionConfig() error {
 // it. The bridge counts the BTC a Bitcoin chain holds from both; with one side untracked the count
 // only grows (or only shrinks) and stops matching the bridging address.
 func (appConfig *AppConfig) validateBitcoinPairsTracked() error {
-	for srcChainID, srcDirConfig := range appConfig.DirectionConfig {
+	// sorted, so that the same config always reports the same pair
+	for _, srcChainID := range slices.Sorted(maps.Keys(appConfig.DirectionConfig)) {
+		srcDirConfig := appConfig.DirectionConfig[srcChainID]
 		_, srcIsBitcoin := appConfig.BitcoinChains[srcChainID]
 
-		for dstChainID, tokenPairs := range srcDirConfig.DestinationChains {
+		for _, dstChainID := range slices.Sorted(maps.Keys(srcDirConfig.DestinationChains)) {
 			_, dstIsBitcoin := appConfig.BitcoinChains[dstChainID]
 
-			for _, tokenPair := range tokenPairs {
+			for _, tokenPair := range srcDirConfig.DestinationChains[dstChainID] {
 				if srcIsBitcoin && !tokenPair.TrackSourceToken {
 					return fmt.Errorf("token pair %d -> %d from bitcoin chain %s to %s must track the source token",
 						tokenPair.SourceTokenID, tokenPair.DestinationTokenID, srcChainID, dstChainID)

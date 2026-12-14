@@ -129,6 +129,24 @@ func TestValidateBitcoinPairsTracked(t *testing.T) {
 			"must track the destination token")
 	})
 
+	t.Run("the same pair is reported every time", func(t *testing.T) {
+		t.Parallel()
+
+		untracked := common.TokenPair{SourceTokenID: wbtcID, DestinationTokenID: btcID}
+		cfg := &AppConfig{
+			BitcoinChains: map[string]*oracleCore.BitcoinChainConfig{btc: {ChainID: btc}},
+			DirectionConfig: map[string]common.DirectionConfig{
+				cardano: {DestinationChains: map[string]common.TokenPairs{btc: {untracked}}},
+				prime:   {DestinationChains: map[string]common.TokenPairs{btc: {untracked}}},
+				"zeta":  {DestinationChains: map[string]common.TokenPairs{btc: {untracked}}},
+			},
+		}
+
+		for range 30 {
+			require.ErrorContains(t, cfg.validateBitcoinPairsTracked(), "from "+cardano+" to bitcoin chain")
+		}
+	})
+
 	t.Run("checked by ValidateDirectionConfig", func(t *testing.T) {
 		t.Parallel()
 
