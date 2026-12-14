@@ -32,8 +32,9 @@ type settlement int
 const (
 	// notSettlement: the tx is not b and spends no input of b.
 	notSettlement settlement = iota
-	// settledExecuted: b, or a version of b (SKYB of its id, the same receivers) that spends F.
-	// BatchExecutedClaim.
+	// settledExecuted: b, or a version of b (SKYB of its id, the same receivers) that spends F, or
+	// any tx that spends F and pays exactly b's receivers (tagged or not): they are paid, and no
+	// other version of b can confirm. BatchExecutedClaim.
 	settledExecuted
 	// settledCancelled: cancel_b, or a cancel of a version (SKYC of its id, no receivers) that
 	// spends F. BatchExecutionFailedClaim.
@@ -42,8 +43,11 @@ const (
 	// quorum of the fee keys. b can never confirm any more, so it failed: BatchExecutionFailedClaim
 	// and a critical alert.
 	settledForeign
-	// foreignOverlap: as settledForeign, but the tx pays one of b's receivers. A failure claim would
-	// queue that payout again and pay it twice: critical alert, no claim, the batch stays in flight.
+	// foreignOverlap: as settledForeign, but the tx pays some of b's receivers, not exactly all of
+	// them. A failure claim would queue those payouts again and pay them twice, an execution claim
+	// would leave the others unpaid: critical alert, no claim, the batch stays in flight. No admin
+	// action on the contracts closes such a batch today, so Bitcoin batching for the chain stops
+	// until a contract upgrade. It needs a compromised quorum of the fee keys.
 	foreignOverlap
 	// inputConflict: the tx spends inputs of b but not F. A version of b that does not spend those
 	// inputs may still confirm, so this proves nothing: critical alert only.
@@ -120,7 +124,11 @@ func (b *inFlightBatch) touchedBy(tx *indexer.Tx) bool {
 //   - batch 1: the oldest confirmed non-coinbase fee UTXO, by (height, txid as displayed, vout). F is
 //     the oldest of all fee UTXOs, so it is the oldest of the record's fee inputs too.
 //
-// It returns nil when F cannot be told (a tx is not in the indexer store, or no input matches).
+// It returns nil when F cannot be told (a tx is not in the indexer store, or no input matches, or
+// two match). A nil F is safe: only liveness is lost. Without F no spend proves that every version
+// of b is dead, so settlementOf fails nothing on it (inputConflict, an alert): only b, cancel_b by
+// txid, or a version that spends a fee input of b settles it. The batch stays IN_PROGRESS, which
+// never pays anyone twice.
 func requiredFeeInput(b *wallet.Batch, id uint64, lookup core.TxLookup) (*wire.OutPoint, error) {
 	var fees []wire.OutPoint
 
@@ -210,7 +218,9 @@ func olderOutPoint(ha int64, a wire.OutPoint, hb int64, b wire.OutPoint) bool {
 // version carries the SKYB tag of the id and pays the same receivers as the record (the same
 // scripts and amounts, in any order; bridge change, fee change, the anchor and the tags are not
 // receivers), a cancel carries the SKYC tag and pays no receiver. A tx is a settlement only when it is
-// b or cancel_b by txid, or spends f, which is how the batcher finds the settling tx.
+// b or cancel_b by txid, or spends f, which is how the batcher finds the settling tx. A tx that spends
+// f and pays exactly the record's receivers executes b whatever its tags: the receivers are paid,
+// so a failure claim would pay them twice. One that pays only some of them is foreignOverlap.
 //
 // When f is unknown, a version that spends a fee input of b is still taken as executed (a BEC for a
 // confirmed payout of the same receivers cannot pay anyone twice), but nothing else fails the batch:
@@ -229,7 +239,8 @@ func settlementOf(tx *indexer.Tx, batch *wallet.Batch, id uint64, f *wire.OutPoi
 	bridge, fee := batch.Bridge.PkScript(), batch.Fee.PkScript()
 	payouts := payoutsOf(tx.Outputs, bridge, fee)
 	recorded := payoutsOf(wireOutputs(batch.Tx.TxOut), bridge, fee)
-	isVersion := tags.onlyBatch(id) && maps.Equal(receiverSet(payouts), receiverSet(recorded))
+	exactPayout := len(recorded) > 0 && maps.Equal(receiverSet(payouts), receiverSet(recorded))
+	isVersion := tags.onlyBatch(id) && exactPayout
 	isCancel := tags.onlyCancel(id) && len(payouts) == 0
 
 	switch {
@@ -241,6 +252,8 @@ func settlementOf(tx *indexer.Tx, batch *wallet.Batch, id uint64, f *wire.OutPoi
 		return settledExecuted
 	case isCancel:
 		return settledCancelled
+	case exactPayout:
+		return settledExecuted
 	case paysAny(payouts, recorded):
 		return foreignOverlap
 	default:

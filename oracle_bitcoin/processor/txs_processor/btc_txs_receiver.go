@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sync"
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
@@ -45,6 +46,15 @@ type BtcTxsReceiverImpl struct {
 	logger                      hclog.Logger
 	// alertHook, when set, is called with the kind of every alert (tests read the alerts with it).
 	alertHook func(kind string)
+	// unconfirmed holds the txs above the latest confirmed height that were alerted already, with
+	// their heights: the alert is raised once per tx, not on every tick (pruned once confirmed).
+	unconfirmedLock sync.Mutex
+	unconfirmed     map[unconfirmedKey]int64
+}
+
+type unconfirmedKey struct {
+	chainID string
+	txID    core.Hash
 }
 
 var _ core.BitcoinTxsReceiver = (*BtcTxsReceiverImpl)(nil)
@@ -127,6 +137,8 @@ func (r *BtcTxsReceiverImpl) NewUnprocessedTxs(
 	if err != nil {
 		return nil, err
 	}
+
+	r.pruneUnconfirmed(originChainID, latestConfirmedHeight)
 
 	var (
 		bridgingRequests []*common.NewBridgingRequestStateModel
@@ -325,6 +337,39 @@ func (c *classifier) alert(critical bool, kind, msg string, keyvals ...any) {
 	c.count(kind)
 }
 
+// firstUnconfirmed records a tx seen above the latest confirmed height and reports whether it is the
+// first time.
+func (r *BtcTxsReceiverImpl) firstUnconfirmed(chainID string, txID core.Hash, height int64) bool {
+	r.unconfirmedLock.Lock()
+	defer r.unconfirmedLock.Unlock()
+
+	key := unconfirmedKey{chainID: chainID, txID: txID}
+	if _, seen := r.unconfirmed[key]; seen {
+		return false
+	}
+
+	if r.unconfirmed == nil {
+		r.unconfirmed = make(map[unconfirmedKey]int64)
+	}
+
+	r.unconfirmed[key] = height
+
+	return true
+}
+
+// pruneUnconfirmed forgets the txs of chainID at or below the latest confirmed height: they are
+// confirmed now, and an alert for one of them again means it went back above the height.
+func (r *BtcTxsReceiverImpl) pruneUnconfirmed(chainID string, latestConfirmedHeight int64) {
+	r.unconfirmedLock.Lock()
+	defer r.unconfirmedLock.Unlock()
+
+	for key, height := range r.unconfirmed {
+		if key.chainID == chainID && height <= latestConfirmedHeight {
+			delete(r.unconfirmed, key)
+		}
+	}
+}
+
 // count counts an event of the given kind without logging it.
 func (c *classifier) count(kind string) {
 	telemetry.UpdateOracleBitcoinAlertCounter(c.chainID, kind)
@@ -383,27 +428,46 @@ func (c *classifier) classify(tx *indexer.Tx) (*core.BitcoinTx, outcome, error) 
 		return btcTx, outcomeIgnored, nil
 	}
 
-	// a tx that cannot be read completely cannot be told from a spend of bridge funds
-	if len(tx.Inputs) == 0 || hasNilPrevout(tx) {
-		c.alert(true, telemetry.BitcoinAlertUnclassifiableTx, "tx without inputs or without the prevout of an input",
-			"txHash", txHash, "inputs", len(tx.Inputs))
-
-		return btcTx, outcomeInvalid, nil
-	}
-
 	// SAFETY INVARIANT (batch_settlement.go): every tx is confirmed, at or below the latest confirmed
 	// height. One above it would settle a batch on an unconfirmed view: it is never classified.
 	if tx.Height > c.latestHeight {
-		c.alert(true, telemetry.BitcoinAlertUnconfirmedTx,
-			"a tx above the latest confirmed height reached the oracle, it is not classified",
-			"txHash", txHash, "height", tx.Height, "latestConfirmedHeight", c.latestHeight)
+		if c.r.firstUnconfirmed(c.chainID, tx.TxID, tx.Height) {
+			c.alert(true, telemetry.BitcoinAlertUnconfirmedTx,
+				"a tx above the latest confirmed height reached the oracle, it is not classified",
+				"txHash", txHash, "height", tx.Height, "latestConfirmedHeight", c.latestHeight)
+		}
 
 		return btcTx, outcomeDeferred, nil
 	}
 
-	// a tx that spends an input of an in-flight batch settles it, whatever scripts its inputs have
+	// settlement matching needs only the outpoints the tx spends, so it comes before the check that
+	// the tx is complete: a spend of F whose prevout the node did not report still settles the batch
 	if b := c.unsettledTouchedBy(tx); b != nil {
 		return c.settle(btcTx, tx, txHash, b)
+	}
+
+	// a tx that cannot be read completely cannot be told from a spend of bridge funds
+	if len(tx.Inputs) == 0 || hasNilPrevout(tx) {
+		if len(tx.Inputs) > 0 {
+			// the bridge's last batch is matched by outpoints too (a complete tx gets to it through
+			// classifyControlledSpend)
+			last, err := c.last()
+			if err != nil {
+				c.r.logger.Warn("Failed to look up the bridge's last batch, deferring an incomplete tx",
+					"txHash", txHash, "err", err)
+
+				return btcTx, outcomeDeferred, nil
+			}
+
+			if last != nil && last.b != nil && last.b.touchedBy(tx) {
+				return c.settleLast(btcTx, tx, txHash, last)
+			}
+		}
+
+		c.alert(true, telemetry.BitcoinAlertUnclassifiableTx, "tx without inputs or without the prevout of an input",
+			"txHash", txHash, "inputs", len(tx.Inputs))
+
+		return btcTx, outcomeInvalid, nil
 	}
 
 	scripts, err := c.spentScripts(tx)

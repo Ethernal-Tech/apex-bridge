@@ -250,8 +250,10 @@ func (c *classifier) claimSettlement(
 	case foreignOverlap:
 		c.alert(true, telemetry.BitcoinAlertBatchConflictPaysReceiver,
 			"a confirmed tx spends the required fee input of an in-flight batch, is neither a version nor a "+
-				"cancel of it and pays a receiver of the batch. A failure claim would pay that receiver twice: "+
-				"nothing is claimed, the batch stays in flight. Operator action required",
+				"cancel of it and pays some, not all, receivers of the batch. It needs a quorum of the fee keys. "+
+				"A failure claim would pay those receivers twice: nothing is claimed, the batch stays in flight. "+
+				"No admin action on the contracts closes it today: Bitcoin batching for this chain stops until "+
+				"a contract upgrade. Operator action required",
 			"txHash", txHash, "height", tx.Height, "batchId", b.id, "batchTxHash", batchHash)
 
 		return btcTx, outcomeIgnored, nil
@@ -376,6 +378,8 @@ func (c *classifier) settleLast(
 
 	settlesIt := kind == settledExecuted || kind == settledCancelled || kind == settledForeign
 
+	// the order matters: a replay of the settlement the bridge has comes before the double settlement
+	// check, and a kind that settles nothing is an alert only, whatever the status
 	switch status := last.lookup.Status; {
 	case status == core.BatchStatusExecuted && kind == settledExecuted:
 		// the batch of this tx is the last one and it is executed: a restart or a reindex shows it again
