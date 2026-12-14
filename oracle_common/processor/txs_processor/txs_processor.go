@@ -67,6 +67,11 @@ func (p *TxsProcessorImpl) Start() {
 			case <-time.After(p.TickTime * time.Millisecond):
 			}
 
+			// both cases may be ready at once: a cancelled context means stop
+			if p.ctx.Err() != nil {
+				return
+			}
+
 			p.processAllStartingWithChain(key)
 		}
 	}
@@ -131,6 +136,16 @@ func (p *TxsProcessorImpl) processAllStartingWithChain(
 		batchTxs, err := p.retrieveTxsForEachBatchFromClaims(bridgeClaims)
 		if err != nil {
 			p.logger.Error("retrieving txs for submitted batches", "err", err)
+
+			return
+		}
+
+		// the context may have been cancelled while the claims were built: submit nothing then, and
+		// persist nothing, so the txs are processed again on the next start. A submission already
+		// sent when it is cancelled may still complete.
+		if p.ctx.Err() != nil {
+			p.logger.Info("Not submitting bridge claims: the txs processor is stopping",
+				"chainType", p.stateProcessor.GetChainType())
 
 			return
 		}
