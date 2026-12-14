@@ -4,6 +4,7 @@ package chain_test
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -18,6 +19,7 @@ import (
 	btctxprocessor "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/processor/txs_processor"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/testutil"
 	cDatabaseaccess "github.com/Ethernal-Tech/apex-bridge/oracle_common/database_access"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
 	indexerdb "github.com/Ethernal-Tech/bitcoin-infrastructure/indexer/db/bbolt"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/sendtx"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/testutil/regtest"
@@ -76,6 +78,13 @@ func TestIntegrationDepositIsIndexedAndClassified(t *testing.T) {
 	require.NoError(t, observer.Start())
 
 	t.Cleanup(func() { _ = observer.Dispose() })
+
+	// the first sync pass reaches the node's tip (AD-1307)
+	select {
+	case <-observer.Synced():
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "the observer did not complete its first sync")
+	}
 
 	// the deposit: 100000 sats to bridge, 1500 bridging fee, 600 operation fee
 	const paid = 102_100
@@ -151,4 +160,99 @@ func TestIntegrationDepositIsIndexedAndClassified(t *testing.T) {
 	require.Equal(t, userAddr, md.SenderAddr)
 	require.Equal(t, testutil.TestEthAddr, md.Transactions[0].Address)
 	require.Equal(t, testutil.SatsWei(paid-2100), md.Transactions[0].Amount)
+}
+
+// TestIntegrationDeepReorgIsFatalAgainAfterARestart replaces confirmed blocks on a regtest node. The
+// indexer stops with a fatal error and the observer reports it to its hook. A new observer on the
+// same indexer database (a restart) finds the deep reorg again during its first sync: it reports
+// the fatal error again and never reports a clean sync, so its owner never starts processing.
+// AD-1307.
+func TestIntegrationDeepReorgIsFatalAgainAfterARestart(t *testing.T) {
+	node := regtest.Start(t)
+
+	addrs := testutil.NewTestAddresses(t)
+	cfg := testutil.NewTestAppConfig(t, addrs)
+	chainCfg := cfg.BitcoinChains[common.ChainIDStrBitcoin]
+	chainCfg.ConfirmationBlockCount = 2
+	chainCfg.RestartSyncerPullCheck = time.Hour
+	chainCfg.NodeRPC.URL = node.RPCURL
+	chainCfg.NodeRPC.User = node.RPCUser
+	chainCfg.NodeRPC.Password = node.RPCPassword
+
+	indexerDB, err := indexerdb.NewDatabase(filepath.Join(t.TempDir(), "indexer.db"))
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = indexerDB.Close() })
+
+	logger := hclog.NewNullLogger()
+	receiver := &core.BitcoinTxsReceiverMock{
+		NewUnprocessedTxsFn: func(_ string, txs []*indexer.Tx) ([]*indexer.Tx, error) { return txs, nil },
+	}
+
+	start := func() (*btcchain.BitcoinChainObserverImpl, chan error) {
+		observer, err := btcchain.NewBitcoinChainObserver(
+			t.Context(), chainCfg, []string{addrs.Bridge, addrs.Fee}, receiver, indexerDB, logger, logger)
+		require.NoError(t, err)
+
+		fatal := make(chan error, 2)
+
+		observer.SetFatalErrorHook(func(_ string, err error) { fatal <- err })
+
+		require.NoError(t, observer.Start())
+
+		return observer, fatal
+	}
+
+	observer, fatal := start()
+
+	select {
+	case <-observer.Synced():
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "the observer did not complete its first sync")
+	}
+
+	node.Mine(t, 3)
+
+	tip := node.BlockCount(t)
+
+	// the indexer confirmed up to tip-1 (two confirmations)
+	require.Eventually(t, func() bool {
+		point, err := indexerDB.GetLatestConfirmedPoint()
+
+		return err == nil && point != nil && point.Height == tip-1
+	}, 30*time.Second, 200*time.Millisecond)
+
+	// replace the last three blocks, two of them confirmed, by a longer branch
+	var replaced string
+
+	node.Call(t, "getblockhash", &replaced, tip-2)
+	node.Call(t, "invalidateblock", nil, replaced)
+	node.MineTo(t, node.NewAddress(t), 5)
+
+	select {
+	case err := <-fatal:
+		require.True(t, errors.Is(err, indexer.ErrBlockIndexerFatal), err.Error())
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "the deep reorg did not reach the fatal error hook")
+	}
+
+	require.NoError(t, observer.Dispose())
+
+	// the restart: the deep reorg is still there
+	restarted, fatalAgain := start()
+
+	t.Cleanup(func() { _ = restarted.Dispose() })
+
+	select {
+	case err := <-fatalAgain:
+		require.True(t, errors.Is(err, indexer.ErrBlockIndexerFatal), err.Error())
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "the restarted observer did not find the deep reorg again")
+	}
+
+	select {
+	case <-restarted.Synced():
+		require.FailNow(t, "the restarted observer reported a clean sync over a deep reorg")
+	default:
+	}
 }

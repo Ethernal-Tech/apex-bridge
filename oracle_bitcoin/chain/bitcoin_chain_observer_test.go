@@ -3,6 +3,7 @@ package chain
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"testing"
@@ -198,4 +199,168 @@ func TestProcessOutboxStopsWhenTheContextIsCancelled(t *testing.T) {
 	require.NoError(t, observer.processOutbox())
 	require.NoError(t, observer.confirmedBlockHandler(&indexer.Block{Height: 11}, nil))
 	require.Equal(t, int32(1), calls.Load(), "no tx is handed over after the stop")
+}
+
+// fakeIndexerHandler stands in for the BlockIndexer under firstSyncHandler.
+type fakeIndexerHandler struct {
+	forwardErr error
+	retried    int
+}
+
+func (h *fakeIndexerHandler) RollForward(indexer.BlockHeader, indexer.BlockRetriever) error {
+	return h.forwardErr
+}
+
+func (h *fakeIndexerHandler) RollBackward(indexer.BlockPoint) error { return nil }
+func (h *fakeIndexerHandler) Reset() (indexer.BlockPoint, error)    { return indexer.BlockPoint{}, nil }
+func (h *fakeIndexerHandler) AnchorHeight() int64                   { return 0 }
+func (h *fakeIndexerHandler) SetAlertFunc(func(error))              {}
+func (h *fakeIndexerHandler) RetryMissing(indexer.BlockRetriever)   { h.retried++ }
+
+// tipRetriever is the syncer as the handler sees it: it knows the node's best height.
+type tipRetriever struct {
+	indexer.BlockRetriever
+	tip int64
+}
+
+func (r tipRetriever) NodeTipHeight() int64 { return r.tip }
+
+// AD-1307: the first sync is done when a pass reaches the node's best block with no error, either
+// by rolling forward to it or by finding it already delivered (RetryMissing). The wrapper keeps
+// every optional interface of the indexer, which the syncer finds by type assertion.
+func TestFirstSyncHandler(t *testing.T) {
+	t.Parallel()
+
+	var synced atomic.Int32
+
+	inner := &fakeIndexerHandler{}
+	handler := &firstSyncHandler{indexerHandler: inner, onSynced: func() { synced.Add(1) }}
+
+	var syncerHandler indexer.BlockSyncerHandler = handler
+
+	_, ok := syncerHandler.(indexer.AnchorHeighter)
+	require.True(t, ok)
+	_, ok = syncerHandler.(indexer.AlertReceiver)
+	require.True(t, ok)
+	_, ok = syncerHandler.(indexer.IdleRetrier)
+	require.True(t, ok)
+
+	// below the tip: catching up
+	require.NoError(t, handler.RollForward(indexer.BlockHeader{Height: 9}, tipRetriever{tip: 10}))
+	require.Zero(t, synced.Load())
+
+	// the tip, but the indexer refused the block
+	inner.forwardErr = errors.New("no prevouts")
+
+	require.Error(t, handler.RollForward(indexer.BlockHeader{Height: 10}, tipRetriever{tip: 10}))
+	require.Zero(t, synced.Load())
+
+	inner.forwardErr = nil
+
+	require.NoError(t, handler.RollForward(indexer.BlockHeader{Height: 10}, tipRetriever{tip: 10}))
+	require.Equal(t, int32(1), synced.Load())
+
+	handler.RetryMissing(tipRetriever{tip: 10})
+	require.Equal(t, 1, inner.retried)
+	require.Equal(t, int32(2), synced.Load())
+}
+
+// AD-1307: Synced is closed by the first clean sync, once.
+func TestObserverSynced(t *testing.T) {
+	t.Parallel()
+
+	observer := newTestObserver(t, t.Context(), &core.BitcoinTxsReceiverMock{}, nil)
+
+	select {
+	case <-observer.Synced():
+		require.FailNow(t, "synced before any sync pass")
+	default:
+	}
+
+	observer.markSynced()
+	observer.markSynced()
+
+	select {
+	case <-observer.Synced():
+	default:
+		require.FailNow(t, "not synced after a clean sync pass")
+	}
+}
+
+// AD-1307: with a hand-over gate, the observer hands no tx to the receiver until the gate opens
+// (after a restart the stored outbox may come from a replaced chain), then hands the outbox over
+// at once.
+func TestObserverHandsOverOnlyAfterTheGateOpens(t *testing.T) {
+	t.Parallel()
+
+	var calls atomic.Int32
+
+	receiver := &core.BitcoinTxsReceiverMock{
+		NewUnprocessedTxsFn: func(_ string, txs []*indexer.Tx) ([]*indexer.Tx, error) {
+			calls.Add(1)
+
+			return txs, nil
+		},
+	}
+
+	observer := newTestObserver(t, t.Context(), receiver, outboxDB{})
+	gate := make(chan struct{})
+	observer.SetHandOverGate(gate)
+	observer.setSyncer(newFakeSyncer())
+
+	require.NoError(t, observer.processOutbox())
+	require.NoError(t, observer.confirmedBlockHandler(&indexer.Block{Height: 11}, nil))
+	require.Zero(t, calls.Load(), "nothing is handed over before the gate opens")
+
+	watchDone := make(chan struct{})
+
+	go func() {
+		defer close(watchDone)
+
+		observer.watch()
+	}()
+
+	close(gate)
+
+	require.Eventually(t, func() bool { return calls.Load() == 1 }, 5*time.Second, time.Millisecond,
+		"the outbox is handed over when the gate opens")
+
+	require.NoError(t, observer.processOutbox())
+	require.Equal(t, int32(2), calls.Load())
+
+	require.NoError(t, observer.Dispose())
+	<-watchDone
+}
+
+// cancellingOutboxDB is an outbox whose read is in flight when the owner stops.
+type cancellingOutboxDB struct {
+	outboxDB
+	cancel context.CancelFunc
+}
+
+func (d cancellingOutboxDB) GetUnprocessedConfirmedTxs(maxCnt int) ([]*indexer.Tx, error) {
+	d.cancel()
+
+	return d.outboxDB.GetUnprocessedConfirmedTxs(maxCnt)
+}
+
+// AD-1307: when the owner stops while the outbox is read, the txs read are not handed over.
+func TestProcessOutboxDropsAReadThatTheStopOvertook(t *testing.T) {
+	t.Parallel()
+
+	var calls atomic.Int32
+
+	receiver := &core.BitcoinTxsReceiverMock{
+		NewUnprocessedTxsFn: func(_ string, txs []*indexer.Tx) ([]*indexer.Tx, error) {
+			calls.Add(1)
+
+			return txs, nil
+		},
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	observer := newTestObserver(t, ctx, receiver, cancellingOutboxDB{cancel: cancel})
+
+	require.NoError(t, observer.processOutbox())
+	require.Zero(t, calls.Load())
 }

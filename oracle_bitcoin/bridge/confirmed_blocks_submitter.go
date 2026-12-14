@@ -77,7 +77,12 @@ func (bs *ConfirmedBlocksSubmitterImpl) Start(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-time.After(waitTime):
-				if err := bs.execute(); err != nil {
+				// both cases may be ready at once: a stopped oracle submits nothing more
+				if ctx.Err() != nil {
+					return
+				}
+
+				if err := bs.execute(ctx); err != nil {
 					bs.logger.Error("error while executing", "chainID", bs.chainID, "err", err)
 				}
 			}
@@ -85,7 +90,9 @@ func (bs *ConfirmedBlocksSubmitterImpl) Start(ctx context.Context) {
 	}()
 }
 
-func (bs *ConfirmedBlocksSubmitterImpl) execute() error {
+// execute submits the confirmed blocks after the last submitted one. It submits nothing once ctx is
+// done; a submission already sent when ctx is cancelled may still complete.
+func (bs *ConfirmedBlocksSubmitterImpl) execute(ctx context.Context) error {
 	// BlockNumOrSlot is the last submitted height once anything was submitted (also at height 0);
 	// before that the first block to submit is the first one the indexer stores.
 	from := bs.latestInfo.BlockNumOrSlot
@@ -100,6 +107,11 @@ func (bs *ConfirmedBlocksSubmitterImpl) execute() error {
 	blocksToSubmit, latestInfo, err := bs.getBlocksToSubmit(from)
 	if err != nil {
 		return err
+	}
+
+	// reading the blocks takes a while: the oracle may have stopped in the meantime
+	if ctx.Err() != nil {
+		return nil
 	}
 
 	if err := bs.bridgeSubmitter.SubmitBlocks(bs.chainID, blocksToSubmit); err != nil {

@@ -26,10 +26,13 @@ import (
 type OracleImpl struct {
 	// ctx is derived from the context passed to NewBitcoinOracle; every component of the oracle runs
 	// on it, and cancel stops them all (on a fatal indexer error or on Dispose).
-	ctx                      context.Context
-	cancel                   context.CancelFunc
-	errorCh                  chan error
-	fatalOnce                sync.Once
+	ctx       context.Context
+	cancel    context.CancelFunc
+	errorCh   chan error
+	fatalOnce sync.Once
+	// syncedCh is closed once every chain's indexer has synced cleanly with its node; it is the
+	// observers' hand-over gate.
+	syncedCh                 chan struct{}
 	appConfig                *oCore.AppConfig
 	bitcoinTxsProcessor      oCore.TxsProcessor
 	expectedTxsFetcher       oCore.ExpectedTxsFetcher
@@ -186,17 +189,32 @@ func NewBitcoinOracle(
 
 	built = true
 
+	return newOracle(ctx, cancel, appConfig, bitcoinTxsProcessor, expectedTxsFetcher,
+		bitcoinChainObservers, confirmedBlockSubmitters, logger), nil
+}
+
+func newOracle(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	appConfig *oCore.AppConfig,
+	txsProcessor oCore.TxsProcessor,
+	expectedTxsFetcher oCore.ExpectedTxsFetcher,
+	observers []core.BitcoinChainObserver,
+	submitters []oCore.ConfirmedBlocksSubmitter,
+	logger hclog.Logger,
+) *OracleImpl {
 	return &OracleImpl{
 		ctx:                      ctx,
 		cancel:                   cancel,
 		errorCh:                  make(chan error, 1),
+		syncedCh:                 make(chan struct{}),
 		appConfig:                appConfig,
-		bitcoinChainObservers:    bitcoinChainObservers,
-		confirmedBlockSubmitters: confirmedBlockSubmitters,
+		bitcoinChainObservers:    observers,
+		confirmedBlockSubmitters: submitters,
 		logger:                   logger,
-		bitcoinTxsProcessor:      bitcoinTxsProcessor,
+		bitcoinTxsProcessor:      txsProcessor,
 		expectedTxsFetcher:       expectedTxsFetcher,
-	}, nil
+	}
 }
 
 func compact(addrs []string) []string {
@@ -211,18 +229,16 @@ func compact(addrs []string) []string {
 	return result
 }
 
+// Start starts the chain observers. The tx processor, the expected txs fetcher and the confirmed
+// blocks submitters start, and the observers hand confirmed txs over, only once every chain's
+// indexer has synced cleanly with its node (see startProcessingWhenSynced); Start does not wait
+// for that.
 func (o *OracleImpl) Start() error {
 	o.logger.Debug("Starting BitcoinOracle")
 
-	go o.bitcoinTxsProcessor.Start()
-	go o.expectedTxsFetcher.Start()
-
-	for _, cbs := range o.confirmedBlockSubmitters {
-		cbs.Start(o.ctx)
-	}
-
 	for _, bitcoinChainObserver := range o.bitcoinChainObservers {
 		bitcoinChainObserver.SetFatalErrorHook(o.stopOnFatalError)
+		bitcoinChainObserver.SetHandOverGate(o.syncedCh)
 
 		if err := bitcoinChainObserver.Start(); err != nil {
 			return fmt.Errorf("failed to start bitcoin chain observer for %s: %w",
@@ -230,9 +246,46 @@ func (o *OracleImpl) Start() error {
 		}
 	}
 
+	go o.startProcessingWhenSynced()
+
 	o.logger.Debug("Started BitcoinOracle")
 
 	return nil
+}
+
+// startProcessingWhenSynced waits until the indexer of every chain has synced cleanly with its node,
+// then lets the observers hand confirmed txs over and starts the tx processor, the expected txs
+// fetcher and the confirmed blocks submitters.
+//
+// The stored state may be stale after a restart that follows a fatal indexer error (a deep reorg):
+// the unprocessed txs and the confirmed blocks may belong to a replaced chain. A clean sync checks
+// the stored state against the node first, and finds the deep reorg again if it persists. In that
+// case the oracle stops before anything was processed or submitted, and an operator has to step in
+// (re-index). There is no persisted halt marker: a clean sync is the condition to go on. When a
+// node is unreachable, processing waits.
+func (o *OracleImpl) startProcessingWhenSynced() {
+	for _, bitcoinChainObserver := range o.bitcoinChainObservers {
+		select {
+		case <-o.ctx.Done():
+			return
+		case <-bitcoinChainObserver.Synced():
+		}
+	}
+
+	if o.ctx.Err() != nil {
+		return
+	}
+
+	o.logger.Info("Every bitcoin indexer synced with its node, starting the bitcoin oracle's processing")
+
+	close(o.syncedCh)
+
+	go o.bitcoinTxsProcessor.Start()
+	go o.expectedTxsFetcher.Start()
+
+	for _, cbs := range o.confirmedBlockSubmitters {
+		cbs.Start(o.ctx)
+	}
 }
 
 // ErrorCh implements core.Oracle.
@@ -242,17 +295,44 @@ func (o *OracleImpl) ErrorCh() <-chan error {
 
 // stopOnFatalError stops the whole oracle when the indexer of a chain stopped with a fatal error:
 // the confirmed view the oracle works from may be wrong, so it must not process txs nor submit
-// blocks any more. The error goes to ErrorCh for the owner of the oracle.
+// blocks any more. Cancelling the context stops the tx processor, the expected txs fetcher, the
+// confirmed blocks submitters and the observers' hand-over; a call one of them is already making
+// (a claims or blocks submission, a hand-over in the receiver) may still complete. Every
+// observer is then disposed, which closes its syncer.
+//
+// The first fatal error goes to ErrorCh for the owner of the oracle; later ones are only logged. A
+// fatal error that comes after a shutdown (Dispose or the parent context) is not reported: the
+// oracle was stopping anyway.
 func (o *OracleImpl) stopOnFatalError(chainID string, err error) {
-	o.logger.Error("CRITICAL ALERT: stopping the bitcoin oracle after a fatal indexer error",
-		"alert", "critical", "chainID", chainID, "err", err)
+	shutdown := o.ctx.Err() != nil // only Dispose, the parent context or this method cancel it
+	first := false
 
-	o.cancel()
-
-	// the first fatal error is enough to stop the validator; the buffer of one never blocks the send
 	o.fatalOnce.Do(func() {
+		first = true
+
+		if shutdown {
+			o.logger.Warn("A bitcoin indexer stopped with a fatal error during the oracle's shutdown",
+				"chainID", chainID, "err", err)
+
+			return
+		}
+
+		o.logger.Error("CRITICAL ALERT: stopping the bitcoin oracle after a fatal indexer error",
+			"alert", "critical", "chainID", chainID, "err", err)
+
+		o.cancel()
+
+		// the buffer of one never blocks this single send
 		o.errorCh <- fmt.Errorf("bitcoin indexer of chain %s stopped with a fatal error: %w", chainID, err)
+
+		// close every chain's syncer; not on the caller's goroutine, which is an observer's watch
+		go func() { _ = o.disposeObservers() }()
 	})
+
+	if !first {
+		o.logger.Error("The bitcoin oracle is already stopped, fatal error from another indexer",
+			"alert", "critical", "chainID", chainID, "err", err)
+	}
 }
 
 func (o *OracleImpl) Dispose() error {
@@ -260,6 +340,11 @@ func (o *OracleImpl) Dispose() error {
 	// stop
 	o.cancel()
 
+	return o.disposeObservers()
+}
+
+// disposeObservers disposes every chain observer; disposing one twice is a no-op.
+func (o *OracleImpl) disposeObservers() error {
 	errs := make([]error, 0)
 
 	for _, bitcoinChainObserver := range o.bitcoinChainObservers {

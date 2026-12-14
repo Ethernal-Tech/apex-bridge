@@ -15,6 +15,12 @@ type BitcoinChainObserver interface {
 	// error (a deep reorg or an inconsistency between the node and the stored state). Call it
 	// before Start.
 	SetFatalErrorHook(hook func(chainID string, err error))
+	// Synced is closed once a sync pass of the chain's indexer has reached the node's best block
+	// with no error since Start: the stored state has then been checked against the node's chain.
+	Synced() <-chan struct{}
+	// SetHandOverGate holds back the hand-over of confirmed txs to the txs receiver until gate is
+	// closed. Call it before Start.
+	SetHandOverGate(gate <-chan struct{})
 }
 
 type Oracle interface {

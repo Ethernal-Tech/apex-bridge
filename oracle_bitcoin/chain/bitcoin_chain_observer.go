@@ -31,6 +31,45 @@ type blockSyncer interface {
 
 var _ blockSyncer = (*indexer.BlockSyncer)(nil)
 
+// indexerHandler is what the syncer uses of *indexer.BlockIndexer, its optional interfaces
+// included: the syncer finds those by type assertion, so firstSyncHandler must keep them all.
+type indexerHandler interface {
+	indexer.BlockSyncerHandler
+	indexer.AnchorHeighter
+	indexer.AlertReceiver
+	indexer.IdleRetrier
+}
+
+var _ indexerHandler = (*indexer.BlockIndexer)(nil)
+
+// firstSyncHandler tells when a sync pass reaches the node's best block with no error. A pass
+// first finds where the node's chain leaves the stored one and rolls back to it (a deep reorg is
+// fatal there), and only then rolls forward. So reaching the tip means the stored state has been
+// checked against the node. The syncer reaches the tip either with the RollForward of the node's
+// best block or, when that block is already delivered, with RetryMissing; both are the last step
+// of a pass that succeeds.
+type firstSyncHandler struct {
+	indexerHandler
+	onSynced func()
+}
+
+func (h *firstSyncHandler) RollForward(header indexer.BlockHeader, retriever indexer.BlockRetriever) error {
+	if err := h.indexerHandler.RollForward(header, retriever); err != nil {
+		return err
+	}
+
+	if hinter, ok := retriever.(indexer.TipHinter); ok && header.Height >= hinter.NodeTipHeight() {
+		h.onSynced()
+	}
+
+	return nil
+}
+
+func (h *firstSyncHandler) RetryMissing(retriever indexer.BlockRetriever) {
+	h.indexerHandler.RetryMissing(retriever)
+	h.onSynced()
+}
+
 // BitcoinChainObserverImpl runs the bitcoin-infrastructure indexer on the bridging and fee
 // addresses of a chain and hands every confirmed tx to the txs receiver. A watchdog restarts the
 // indexer when it stops making progress. The indexer database is owned by the caller (the batcher
@@ -46,6 +85,15 @@ type BitcoinChainObserverImpl struct {
 
 	blockHook func(chainID string, confirmedHeight int64)
 	fatalHook func(chainID string, err error)
+	// handOverGate, when set, holds back the hand-over of confirmed txs until it is closed.
+	handOverGate <-chan struct{}
+
+	// newSource and newSyncer build the node client and the syncer; tests replace them.
+	newSource func() (nodeSource, error)
+	newSyncer func() (blockSyncer, error)
+
+	syncedCh   chan struct{}
+	syncedOnce sync.Once
 
 	outboxMu sync.Mutex
 
@@ -77,7 +125,7 @@ func NewBitcoinChainObserver(
 		return nil, fmt.Errorf("chain %s: no addresses of interest", config.ChainID)
 	}
 
-	return &BitcoinChainObserverImpl{
+	bo := &BitcoinChainObserverImpl{
 		ctx:                 ctx,
 		config:              config,
 		addressesOfInterest: addressesOfInterest,
@@ -86,8 +134,19 @@ func NewBitcoinChainObserver(
 		indexerLogger:       indexerLogger,
 		logger:              logger,
 		closedCh:            make(chan struct{}),
+		syncedCh:            make(chan struct{}),
 		lastHeight:          int64(indexer.BeforeGenesisHeight),
-	}, nil
+	}
+	bo.newSource = bo.bitcoindSource
+	bo.newSyncer = bo.newBlockSyncer
+
+	return bo, nil
+}
+
+func (bo *BitcoinChainObserverImpl) bitcoindSource() (nodeSource, error) {
+	network, _ := btccommon.ParseNetwork(bo.config.Network) // checked by the constructor
+
+	return newBitcoindSource(bo.config, network, bo.indexerLogger)
 }
 
 func newBitcoindSource(
@@ -104,15 +163,10 @@ func newBitcoindSource(
 }
 
 func (bo *BitcoinChainObserverImpl) Start() error {
-	network, err := btccommon.ParseNetwork(bo.config.Network)
-	if err != nil {
-		return err
-	}
-
 	// the node endpoint is logged through String(), never as the struct: it holds credentials
 	bo.logger.Debug("Starting bitcoin chain observer", "chainID", bo.config.ChainID, "node", bo.config.NodeRPC.String())
 
-	source, err := newBitcoindSource(bo.config, network, bo.indexerLogger)
+	source, err := bo.newSource()
 	if err != nil {
 		return fmt.Errorf("failed to create the node client of chain %s: %w", bo.config.ChainID, err)
 	}
@@ -121,7 +175,7 @@ func (bo *BitcoinChainObserverImpl) Start() error {
 	bo.source = source
 	bo.mu.Unlock()
 
-	// txs confirmed before a restart that were not processed
+	// txs confirmed before a restart that were not processed (with a hand-over gate, they wait for it)
 	if err := bo.processOutbox(); err != nil {
 		bo.logger.Error("Failed to process the unprocessed confirmed txs", "chainID", bo.config.ChainID, "err", err)
 	}
@@ -179,7 +233,7 @@ func (bo *BitcoinChainObserverImpl) indexerConfig() indexer.BlockIndexerConfig {
 	}
 }
 
-func (bo *BitcoinChainObserverImpl) newSyncer() (blockSyncer, error) {
+func (bo *BitcoinChainObserverImpl) newBlockSyncer() (blockSyncer, error) {
 	blockIndexer, err := indexer.NewBlockIndexer(
 		bo.indexerConfig(), bo.indexerDB, bo.confirmedBlockHandler, bo.indexerLogger.Named("block_indexer"))
 	if err != nil {
@@ -190,8 +244,31 @@ func (bo *BitcoinChainObserverImpl) newSyncer() (blockSyncer, error) {
 	source := bo.source
 	bo.mu.Unlock()
 
+	handler := &firstSyncHandler{indexerHandler: blockIndexer, onSynced: bo.markSynced}
+
 	return indexer.NewBlockSyncer(
-		source, blockIndexer, indexer.BlockSyncerConfig{}, nil, bo.indexerLogger.Named("block_syncer")), nil
+		source, handler, indexer.BlockSyncerConfig{}, nil, bo.indexerLogger.Named("block_syncer")), nil
+}
+
+// markSynced records that a sync pass reached the node's best block with no error.
+func (bo *BitcoinChainObserverImpl) markSynced() {
+	bo.syncedOnce.Do(func() {
+		bo.logger.Info("The bitcoin indexer completed its first sync with the node", "chainID", bo.config.ChainID)
+		close(bo.syncedCh)
+	})
+}
+
+// Synced is closed once a sync pass of the indexer has reached the node's best block with no
+// error since Start: the stored state has then been checked against the node's chain.
+func (bo *BitcoinChainObserverImpl) Synced() <-chan struct{} {
+	return bo.syncedCh
+}
+
+// SetHandOverGate holds back the hand-over of confirmed txs to the txs receiver until gate is
+// closed; the outbox is handed over as soon as it is. Without a gate the txs are handed over at
+// once. Call it before Start.
+func (bo *BitcoinChainObserverImpl) SetHandOverGate(gate <-chan struct{}) {
+	bo.handOverGate = gate
 }
 
 func (bo *BitcoinChainObserverImpl) setSyncer(syncer blockSyncer) {
@@ -256,9 +333,10 @@ func (bo *BitcoinChainObserverImpl) processOutbox() error {
 	bo.outboxMu.Lock()
 	defer bo.outboxMu.Unlock()
 
-	// the owner stopped (shutdown or a fatal indexer error): nothing more is handed over. The txs
-	// stay in the outbox and are offered again after a restart.
-	if bo.ctx.Err() != nil {
+	// Nothing is handed over before the gate opens (the owner waits for a clean sync of the node)
+	// nor after the owner stopped (shutdown or a fatal indexer error). The txs stay in the outbox
+	// and are handed over once a later run has synced cleanly.
+	if !bo.mayHandOver() {
 		return nil
 	}
 
@@ -277,6 +355,12 @@ func (bo *BitcoinChainObserverImpl) processOutbox() error {
 		return err
 	} else if point != nil {
 		latest = point.Height
+	}
+
+	// the owner may have stopped while the outbox was read; a hand-over already in the receiver
+	// when it stops completes
+	if !bo.mayHandOver() {
+		return nil
 	}
 
 	handled, err := bo.txsReceiver.NewUnprocessedTxs(bo.config.ChainID, txs, latest)
@@ -306,13 +390,35 @@ func (bo *BitcoinChainObserverImpl) processOutbox() error {
 	return nil
 }
 
+// mayHandOver tells whether confirmed txs may go to the receiver: the owner has not stopped and
+// the hand-over gate, if any, is open.
+func (bo *BitcoinChainObserverImpl) mayHandOver() bool {
+	if bo.ctx.Err() != nil {
+		return false
+	}
+
+	if bo.handOverGate == nil {
+		return true
+	}
+
+	select {
+	case <-bo.handOverGate:
+		return true
+	default:
+		return false
+	}
+}
+
 // watch forwards the alerts of the syncer, stops on its fatal error (and reports it to the fatal
-// error hook) and restarts it when it stalls.
+// error hook), hands the outbox over once the hand-over gate opens and restarts the syncer when it
+// stalls.
 func (bo *BitcoinChainObserverImpl) watch() {
 	interval := bo.config.RestartSyncerPullCheck
 	if interval <= 0 {
 		interval = oCore.DefaultRestartSyncerPullCheck
 	}
+
+	gate := bo.handOverGate
 
 	for {
 		syncer := bo.currentSyncer()
@@ -322,6 +428,12 @@ func (bo *BitcoinChainObserverImpl) watch() {
 			return
 		case <-bo.closedCh:
 			return
+		case <-gate:
+			gate = nil // a closed channel is always ready: hand over once
+
+			if err := bo.processOutbox(); err != nil {
+				bo.logger.Error("Failed to process the unprocessed confirmed txs", "chainID", bo.config.ChainID, "err", err)
+			}
 		case err := <-syncer.ErrorCh():
 			// the syncer has stopped itself: a deep reorg or an inconsistency between the node and the
 			// stored state. Restarting it would only fail again, an operator has to step in.
