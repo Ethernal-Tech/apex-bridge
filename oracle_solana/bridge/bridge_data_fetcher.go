@@ -18,12 +18,6 @@ import (
 
 const (
 	MaxRetries = 5
-
-	// TTL for solana tx is caped to 150 blocks
-	// source: https://solana.com/developers/guides/advanced/confirmation#how-does-transaction-expiration-work
-	// we add 50 blocks on top of the ttl to be safe
-
-	TTLOfset = 200
 )
 
 type SolanaBridgeDataFetcherImpl struct {
@@ -100,12 +94,19 @@ func (df *SolanaBridgeDataFetcherImpl) FetchExpectedTx(chainID string) (*core.Br
 				return nil, fmt.Errorf("block height for blockhash %s is unknown", blockhash)
 			}
 
+			// The TTL below is safe only if the batch expires BatchTTL slots after the blockhash's block,
+			// so a signed expiry slot from another batch TTL config is rejected instead of trusted.
+			batchTTL := df.appConfig.SolanaChains[chainID].BatchTTL()
+			if err := checkExpirySlot(indexerDB, payload, batchTTL); err != nil {
+				return nil, err
+			}
+
 			hash := sha256.Sum256(lastBatchRawTx)
 
 			expectedTx := &core.BridgeExpectedSolanaTx{
 				ChainID:  chainID,
 				Hash:     hash,
-				TTL:      blockNumber + TTLOfset + df.appConfig.SolanaChains[chainID].TTLNumberInc,
+				TTL:      blockNumber + batchTTL,
 				Metadata: txMetadata,
 				Priority: 0,
 			}
@@ -138,4 +139,23 @@ func (df *SolanaBridgeDataFetcherImpl) GetBatchTransactions(chainID string, batc
 	df.logger.Info("Batch transactions retrieved", "chainID", chainID, "batchID", batchID, "txs", len(txs))
 
 	return txs, nil
+}
+
+// checkExpirySlot checks that the batch expires batchTTL slots after the slot of its blockhash's block.
+func checkExpirySlot(indexerDB solanaTxsStore.StorageHandler, payload sendtx.SolanaPayload, batchTTL uint64) error {
+	if payload.ExpirySlot < batchTTL {
+		return fmt.Errorf("expiry slot %d is lower than the batch TTL %d", payload.ExpirySlot, batchTTL)
+	}
+
+	block, err := indexerDB.GetBlockBySlot(payload.ExpirySlot - batchTTL)
+	if err != nil {
+		return fmt.Errorf("failed to get block for expiry slot %d. err: %w", payload.ExpirySlot, err)
+	}
+
+	if block.BlockSlot != payload.ExpirySlot-batchTTL || block.BlockHash != solana.Hash(payload.Blockhash) {
+		return fmt.Errorf("expiry slot %d is not %d slots after the block of blockhash %s",
+			payload.ExpirySlot, batchTTL, solana.Hash(payload.Blockhash))
+	}
+
+	return nil
 }

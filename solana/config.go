@@ -9,6 +9,10 @@ import (
 	"github.com/Ethernal-Tech/apex-bridge/common"
 )
 
+// BatchTTLOffset covers the 150 blocks a blockhash stays valid, plus 50 blocks of margin.
+// source: https://solana.com/developers/guides/advanced/confirmation#how-does-transaction-expiration-work
+const BatchTTLOffset = 200
+
 type SolanaChainConfig struct {
 	ConfirmationTimeout                   time.Duration                `json:"confirmationTimeout"`
 	TTLNumberInc                          uint64                       `json:"ttlNumberIncrement"`
@@ -20,6 +24,14 @@ type SolanaChainConfig struct {
 	AlwaysTrackCurrencyAndWrappedCurrency bool                         `json:"alwaysTrackCurrencyAndWrappedCurrency"`
 	TxProviderEndpoint                    string                       `json:"txProviderEndpoint"`
 	ProgramID                             string                       `json:"trackedProgram"`
+}
+
+// BatchTTL is how many slots after the slot of its blockhash's block a batch can execute. The batcher
+// signs that slot as the batch's expiry slot, which the program enforces. The oracle declares the
+// batch failed once the block height grows by BatchTTL past the blockhash's block: the height grows
+// by at most one per slot, so by then the expiry slot has passed and the batch can no longer be paid.
+func (c *SolanaChainConfig) BatchTTL() uint64 {
+	return BatchTTLOffset + c.TTLNumberInc
 }
 
 func NewSolanaChainConfig(rawMessage json.RawMessage) (*SolanaChainConfig, error) {

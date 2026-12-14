@@ -61,6 +61,10 @@ func (r *SolEventReceiverImpl) NewUnprocessedEvent(originChainID string, event t
 		return err
 	}
 
+	if tx == nil {
+		return nil
+	}
+
 	r.logger.Debug("Parsed event", "tx", tx) // remove
 
 	var (
@@ -180,6 +184,10 @@ func (r *SolEventReceiverImpl) parseBridgeRequestEvent(
 	}, nil
 }
 
+// parseHotWalletIncrementEvent returns nil, and no error, for an increment of a mint that is not in the
+// chain's token config. Anyone can send such an increment, and it never changes on retry, so returning
+// an error would stop the tracker on it for good. It is not stored either: the processed tx is keyed by
+// the tx signature, which it can share with a valid event.
 func (r *SolEventReceiverImpl) parseHotWalletIncrementEvent(
 	originChainID string, event tracker.EventNotification,
 ) (*core.SolanaTx, error) {
@@ -191,7 +199,10 @@ func (r *SolEventReceiverImpl) parseHotWalletIncrementEvent(
 	if hotWalletIncrementEvent.Mint.String() != skyline.NATIVE_SOL_MINT.String() {
 		if _, err := r.appConfig.SolanaChains[originChainID].GetTokenIDByName(
 			hotWalletIncrementEvent.Mint.String()); err != nil {
-			return nil, fmt.Errorf("failed to get token id by mint: %w", err)
+			r.logger.Warn("Ignoring hot wallet increment of an unconfigured mint",
+				"chainID", originChainID, "tx", event.TxSignature, "mint", hotWalletIncrementEvent.Mint, "err", err)
+
+			return nil, nil
 		}
 	}
 
