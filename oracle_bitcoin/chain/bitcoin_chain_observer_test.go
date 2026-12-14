@@ -5,6 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/build"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -249,6 +257,10 @@ func TestFirstSyncHandler(t *testing.T) {
 	require.NoError(t, handler.RollForward(indexer.BlockHeader{Height: 9}, tipRetriever{tip: 10}))
 	require.Zero(t, synced.Load())
 
+	// the tip is not known yet (-1 before the syncer asked the node)
+	require.NoError(t, handler.RollForward(indexer.BlockHeader{Height: 0}, tipRetriever{tip: -1}))
+	require.Zero(t, synced.Load())
+
 	// the tip, but the indexer refused the block
 	inner.forwardErr = errors.New("no prevouts")
 
@@ -363,4 +375,93 @@ func TestProcessOutboxDropsAReadThatTheStopOvertook(t *testing.T) {
 
 	require.NoError(t, observer.processOutbox())
 	require.Zero(t, calls.Load())
+}
+
+// AD-1307: the syncer finds the optional interfaces of its handler by type assertion, so the
+// wrapper around the BlockIndexer must implement every interface of the indexer package that the
+// BlockIndexer implements. The indexer's sources are read so that an interface added there makes
+// this test fail until it is listed (and, if the BlockIndexer implements it, wrapped).
+func TestFirstSyncHandlerKeepsEveryInterfaceOfTheIndexer(t *testing.T) {
+	t.Parallel()
+
+	known := map[string]reflect.Type{
+		"ErrorEmitter":       reflect.TypeOf((*indexer.ErrorEmitter)(nil)).Elem(),
+		"Closable":           reflect.TypeOf((*indexer.Closable)(nil)).Elem(),
+		"ChainSource":        reflect.TypeOf((*indexer.ChainSource)(nil)).Elem(),
+		"BlockRetriever":     reflect.TypeOf((*indexer.BlockRetriever)(nil)).Elem(),
+		"BlockSyncerHandler": reflect.TypeOf((*indexer.BlockSyncerHandler)(nil)).Elem(),
+		"AnchorHeighter":     reflect.TypeOf((*indexer.AnchorHeighter)(nil)).Elem(),
+		"HeadTrigger":        reflect.TypeOf((*indexer.HeadTrigger)(nil)).Elem(),
+		"StorageHandler":     reflect.TypeOf((*indexer.StorageHandler)(nil)).Elem(),
+		"Database":           reflect.TypeOf((*indexer.Database)(nil)).Elem(),
+		"FeeStatsStorage":    reflect.TypeOf((*indexer.FeeStatsStorage)(nil)).Elem(),
+		"FeeStatsDatabase":   reflect.TypeOf((*indexer.FeeStatsDatabase)(nil)).Elem(),
+		"TipHinter":          reflect.TypeOf((*indexer.TipHinter)(nil)).Elem(),
+		"IdleRetrier":        reflect.TypeOf((*indexer.IdleRetrier)(nil)).Elem(),
+		"AlertReceiver":      reflect.TypeOf((*indexer.AlertReceiver)(nil)).Elem(),
+		"FeeChainSource":     reflect.TypeOf((*indexer.FeeChainSource)(nil)).Elem(),
+	}
+
+	pkg, err := build.Default.Import("github.com/Ethernal-Tech/bitcoin-infrastructure/indexer", ".", build.FindOnly)
+	require.NoError(t, err)
+
+	fset := token.NewFileSet()
+	declared := []string{}
+
+	for _, name := range pkgGoFiles(t, pkg.Dir) {
+		file, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
+		require.NoError(t, err)
+
+		for _, decl := range file.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.TYPE {
+				continue
+			}
+
+			for _, spec := range gen.Specs {
+				typeSpec, ok := spec.(*ast.TypeSpec)
+				if !ok || !typeSpec.Name.IsExported() {
+					continue
+				}
+
+				if _, isInterface := typeSpec.Type.(*ast.InterfaceType); isInterface {
+					declared = append(declared, typeSpec.Name.Name)
+				}
+			}
+		}
+	}
+
+	require.NotEmpty(t, declared)
+
+	indexerType := reflect.TypeOf(&indexer.BlockIndexer{})
+	wrapperType := reflect.TypeOf(&firstSyncHandler{})
+
+	for _, name := range declared {
+		iface, ok := known[name]
+		require.True(t, ok, "the indexer declares the interface %s: list it in this test", name)
+
+		if indexerType.Implements(iface) {
+			require.True(t, wrapperType.Implements(iface),
+				"*indexer.BlockIndexer implements %s, firstSyncHandler must too", name)
+		}
+	}
+}
+
+// pkgGoFiles lists the non-test Go files of a package directory.
+func pkgGoFiles(t *testing.T, dir string) []string {
+	t.Helper()
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+
+	files := []string{}
+
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() && strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") {
+			files = append(files, filepath.Join(dir, name))
+		}
+	}
+
+	return files
 }

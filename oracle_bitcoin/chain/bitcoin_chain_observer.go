@@ -53,13 +53,24 @@ type firstSyncHandler struct {
 	onSynced func()
 }
 
+// the syncer finds these by type assertion; the wrapper must keep them
+var (
+	_ indexer.BlockSyncerHandler = (*firstSyncHandler)(nil)
+	_ indexer.AnchorHeighter     = (*firstSyncHandler)(nil)
+	_ indexer.AlertReceiver      = (*firstSyncHandler)(nil)
+	_ indexer.IdleRetrier        = (*firstSyncHandler)(nil)
+)
+
 func (h *firstSyncHandler) RollForward(header indexer.BlockHeader, retriever indexer.BlockRetriever) error {
 	if err := h.indexerHandler.RollForward(header, retriever); err != nil {
 		return err
 	}
 
-	if hinter, ok := retriever.(indexer.TipHinter); ok && header.Height >= hinter.NodeTipHeight() {
-		h.onSynced()
+	// the tip is unknown (negative) before the syncer has asked the node for it
+	if hinter, ok := retriever.(indexer.TipHinter); ok {
+		if tip := hinter.NodeTipHeight(); tip >= 0 && header.Height >= tip {
+			h.onSynced()
+		}
 	}
 
 	return nil
@@ -430,6 +441,10 @@ func (bo *BitcoinChainObserverImpl) watch() {
 			return
 		case <-gate:
 			gate = nil // a closed channel is always ready: hand over once
+
+			// Deliberately inline: while this hand-over runs, a slow receiver holds back the
+			// fatal error and alert cases. It runs once and is bounded by the size of the outbox,
+			// and the fatal error case is checked as soon as it returns.
 
 			if err := bo.processOutbox(); err != nil {
 				bo.logger.Error("Failed to process the unprocessed confirmed txs", "chainID", bo.config.ChainID, "err", err)

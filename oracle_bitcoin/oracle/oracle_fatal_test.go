@@ -1,9 +1,11 @@
 package oracle
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -450,4 +452,58 @@ func TestNewBitcoinOracleStopsItsComponentsOnAFatalError(t *testing.T) {
 
 	require.NoError(t, o.Dispose())
 	require.NoError(t, o.Dispose())
+}
+
+// syncBuffer is a log output safe to read while the oracle's goroutines write to it.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.String()
+}
+
+// AD-1307: while it waits for the first clean sync (a node that is down), the oracle keeps logging
+// the chains that have not synced yet.
+func TestWaitingForTheFirstSyncLogsTheChainsNotSynced(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeOracle(t)
+
+	var logs syncBuffer
+
+	f.logger = hclog.New(&hclog.LoggerOptions{Output: &logs, Level: hclog.Debug})
+	f.syncWaitLogInterval = 5 * time.Millisecond
+
+	require.NoError(t, f.Start())
+
+	close(f.observers[0].synced)
+
+	// a warning that names only the chain still waiting
+	require.Eventually(t, func() bool {
+		for _, line := range strings.Split(logs.String(), "\n") {
+			if strings.Contains(line, "[WARN]") && strings.Contains(line, "Waiting for the first clean sync") &&
+				strings.Contains(line, `chains=["bitcoin2"]`) {
+				return true
+			}
+		}
+
+		return false
+	}, waitFor, tick)
+	require.False(t, f.anyStarted())
+
+	close(f.observers[1].synced)
+	require.Eventually(t, f.allStarted, waitFor, tick)
+	require.NoError(t, f.Dispose())
 }

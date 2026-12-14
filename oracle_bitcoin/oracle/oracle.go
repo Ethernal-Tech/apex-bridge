@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/eth"
@@ -23,6 +24,10 @@ import (
 	"go.etcd.io/bbolt"
 )
 
+// syncWaitLogInterval is how often the oracle logs the chains whose indexer has not synced yet
+// while it waits to start processing.
+const syncWaitLogInterval = time.Minute
+
 type OracleImpl struct {
 	// ctx is derived from the context passed to NewBitcoinOracle; every component of the oracle runs
 	// on it, and cancel stops them all (on a fatal indexer error or on Dispose).
@@ -33,6 +38,7 @@ type OracleImpl struct {
 	// syncedCh is closed once every chain's indexer has synced cleanly with its node; it is the
 	// observers' hand-over gate.
 	syncedCh                 chan struct{}
+	syncWaitLogInterval      time.Duration // syncWaitLogInterval; tests shorten it
 	appConfig                *oCore.AppConfig
 	bitcoinTxsProcessor      oCore.TxsProcessor
 	expectedTxsFetcher       oCore.ExpectedTxsFetcher
@@ -218,6 +224,7 @@ func newOracle(
 		cancel:                   cancel,
 		errorCh:                  make(chan error, 1),
 		syncedCh:                 make(chan struct{}),
+		syncWaitLogInterval:      syncWaitLogInterval,
 		appConfig:                appConfig,
 		bitcoinChainObservers:    observers,
 		confirmedBlockSubmitters: submitters,
@@ -272,13 +279,36 @@ func (o *OracleImpl) Start() error {
 // the stored state against the node first, and finds the deep reorg again if it persists. In that
 // case the oracle stops before anything was processed or submitted, and an operator has to step in
 // (re-index). There is no persisted halt marker: a clean sync is the condition to go on. When a
-// node is unreachable, processing waits.
+// node is unreachable, processing waits, and the chains not synced yet are logged every
+// syncWaitLogInterval.
+//
+// A re-index keeps the oracle database: the txs it stored from the blocks a deep reorg replaced
+// are still unprocessed. The state processor claims a tx only while the indexer still confirms it,
+// and marks one whose block was replaced invalid with a critical alert. A tx the re-indexed view
+// cannot decide on (a re-index that starts above its height) is left unprocessed and unclaimed: an
+// operator has to review it.
 func (o *OracleImpl) startProcessingWhenSynced() {
-	for _, bitcoinChainObserver := range o.bitcoinChainObservers {
+	ticker := time.NewTicker(o.syncWaitLogInterval)
+	defer ticker.Stop()
+
+	for {
+		waiting := o.notSyncedObservers()
+		if len(waiting) == 0 {
+			break
+		}
+
 		select {
 		case <-o.ctx.Done():
 			return
-		case <-bitcoinChainObserver.Synced():
+		case <-waiting[0].Synced():
+		case <-ticker.C:
+			chainIDs := make([]string, 0, len(waiting))
+			for _, observer := range waiting {
+				chainIDs = append(chainIDs, observer.GetConfig().ChainID)
+			}
+
+			o.logger.Warn("Waiting for the first clean sync of the bitcoin indexers before processing",
+				"chains", chainIDs)
 		}
 	}
 
@@ -296,6 +326,21 @@ func (o *OracleImpl) startProcessingWhenSynced() {
 	for _, cbs := range o.confirmedBlockSubmitters {
 		cbs.Start(o.ctx)
 	}
+}
+
+// notSyncedObservers returns the observers whose indexer has not synced cleanly yet.
+func (o *OracleImpl) notSyncedObservers() []core.BitcoinChainObserver {
+	waiting := make([]core.BitcoinChainObserver, 0, len(o.bitcoinChainObservers))
+
+	for _, bitcoinChainObserver := range o.bitcoinChainObservers {
+		select {
+		case <-bitcoinChainObserver.Synced():
+		default:
+			waiting = append(waiting, bitcoinChainObserver)
+		}
+	}
+
+	return waiting
 }
 
 // ErrorCh implements core.Oracle.

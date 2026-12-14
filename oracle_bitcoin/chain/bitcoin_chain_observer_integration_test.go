@@ -256,3 +256,75 @@ func TestIntegrationDeepReorgIsFatalAgainAfterARestart(t *testing.T) {
 	default:
 	}
 }
+
+// TestIntegrationRestartOnAnUnchangedChainSyncs restarts the observer on the same indexer database
+// while the chain does not change: the restarted observer must report its first clean sync, or the
+// oracle would never start processing after a restart. With two confirmations the restart replays
+// the head block above the latest confirmed one (the RollForward of the tip); with one the tip is
+// already stored and the syncer only finds it again (RetryMissing). AD-1307.
+func TestIntegrationRestartOnAnUnchangedChainSyncs(t *testing.T) {
+	for _, confirmations := range []uint{2, 1} {
+		t.Run(fmt.Sprintf("%d confirmations", confirmations), func(t *testing.T) {
+			node := regtest.Start(t)
+
+			addrs := testutil.NewTestAddresses(t)
+			cfg := testutil.NewTestAppConfig(t, addrs)
+			chainCfg := cfg.BitcoinChains[common.ChainIDStrBitcoin]
+			chainCfg.ConfirmationBlockCount = confirmations
+			chainCfg.RestartSyncerPullCheck = time.Hour
+			chainCfg.NodeRPC.URL = node.RPCURL
+			chainCfg.NodeRPC.User = node.RPCUser
+			chainCfg.NodeRPC.Password = node.RPCPassword
+
+			indexerDB, err := indexerdb.NewDatabase(filepath.Join(t.TempDir(), "indexer.db"))
+			require.NoError(t, err)
+
+			t.Cleanup(func() { _ = indexerDB.Close() })
+
+			logger := hclog.NewNullLogger()
+			receiver := &core.BitcoinTxsReceiverMock{
+				NewUnprocessedTxsFn: func(_ string, txs []*indexer.Tx) ([]*indexer.Tx, error) { return txs, nil },
+			}
+
+			// the first pass must report the sync: with two confirmations the RollForward of the
+			// tip, with one RetryMissing. The next pass comes only after the poll interval.
+			const firstPass = indexer.DefaultPollInterval - time.Second
+
+			start := func() *btcchain.BitcoinChainObserverImpl {
+				observer, err := btcchain.NewBitcoinChainObserver(
+					t.Context(), chainCfg, []string{addrs.Bridge, addrs.Fee}, receiver, indexerDB, logger, logger)
+				require.NoError(t, err)
+
+				require.NoError(t, observer.Start())
+
+				select {
+				case <-observer.Synced():
+				case <-time.After(firstPass):
+					require.FailNow(t, "the observer did not complete its first sync in its first pass")
+				}
+
+				return observer
+			}
+
+			node.Mine(t, 3)
+
+			first := start()
+			tip := node.BlockCount(t)
+
+			// the indexer stored everything that the confirmations allow
+			require.Eventually(t, func() bool {
+				point, err := indexerDB.GetLatestConfirmedPoint()
+
+				return err == nil && point != nil && point.Height == tip-int64(confirmations)+1
+			}, 30*time.Second, 200*time.Millisecond)
+
+			require.NoError(t, first.Dispose())
+
+			// the restart, on the unchanged chain
+			restarted := start()
+
+			require.NoError(t, restarted.Dispose())
+			require.Equal(t, tip, node.BlockCount(t), "the chain did not change")
+		})
+	}
+}
