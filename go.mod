@@ -1,6 +1,6 @@
 module github.com/Ethernal-Tech/apex-bridge
 
-go 1.27.3
+go 1.27.5
 
 // Points to a forked version of the gouroboros library, which raises the CBOR
 // nesting limit that otherwise halts block-fetch on some blocks. The same
