@@ -1,6 +1,7 @@
 package bitcointx
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
+	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -236,6 +238,17 @@ func TestNodeRPCDoesNotLeak(t *testing.T) {
 	err := NodeRPC{URL: "ftp://host.example/SECRETKEY"}.validate()
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "SECRET")
+
+	// AD-1271: hclog in JSON format marshals a struct field by field, so the redacting String()
+	// is what must be logged, never the struct itself
+	for _, format := range []bool{false, true} {
+		var buf bytes.Buffer
+
+		logger := hclog.New(&hclog.LoggerOptions{Output: &buf, JSONFormat: format, Level: hclog.Debug})
+		logger.Debug("node", "node", n.String())
+		assert.NotContains(t, buf.String(), "SECRET", "json=%v", format)
+		assert.Contains(t, buf.String(), "host.example")
+	}
 }
 
 // AD-1268: boundary values of the rule of indexer.noBatchPeriodOnBothSides (the library has no test of it).

@@ -1,0 +1,232 @@
+package oracle
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/Ethernal-Tech/apex-bridge/common"
+	"github.com/Ethernal-Tech/apex-bridge/eth"
+	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/bridge"
+	btc_chain "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/chain"
+	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
+	databaseaccess "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/database_access"
+	successtxprocessors "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/processor/tx_processors/success"
+	btctxprocessor "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/processor/txs_processor"
+	oChain "github.com/Ethernal-Tech/apex-bridge/oracle_common/chain"
+	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
+	txsprocessor "github.com/Ethernal-Tech/apex-bridge/oracle_common/processor/txs_processor"
+	oUtils "github.com/Ethernal-Tech/apex-bridge/oracle_common/utils"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
+	"github.com/hashicorp/go-hclog"
+	"go.etcd.io/bbolt"
+)
+
+type OracleImpl struct {
+	ctx                      context.Context
+	appConfig                *oCore.AppConfig
+	bitcoinTxsProcessor      oCore.TxsProcessor
+	expectedTxsFetcher       oCore.ExpectedTxsFetcher
+	bitcoinChainObservers    []core.BitcoinChainObserver
+	confirmedBlockSubmitters []oCore.ConfirmedBlocksSubmitter
+	logger                   hclog.Logger
+}
+
+var _ core.Oracle = (*OracleImpl)(nil)
+
+// NewBitcoinOracle builds the oracle of the Bitcoin chains of the app config. indexerDbs holds the
+// open indexer database of every chain; the caller owns them (the batcher reads the same ones) and
+// closes them after Dispose.
+func NewBitcoinOracle(
+	ctx context.Context,
+	boltDB *bbolt.DB,
+	typeRegister common.TypeRegister,
+	appConfig *oCore.AppConfig,
+	cardanoChainInfos map[string]*oChain.CardanoChainInfo,
+	oracleBridgeSC eth.IOracleBridgeSmartContract,
+	bridgeSubmitter oCore.BridgeSubmitter,
+	logger hclog.Logger,
+	indexerDbs map[string]indexer.Database,
+	bridgingRequestStateUpdater common.BridgingRequestStateUpdater,
+) (*OracleImpl, error) {
+	// the oracle refuses to start with a chain whose per transfer cap is not set
+	for _, chainConfig := range appConfig.BitcoinChains {
+		if err := chainConfig.ValidateOracleSettings(); err != nil {
+			return nil, err
+		}
+	}
+
+	db := &databaseaccess.BBoltDatabase{}
+	db.Init(boltDB, appConfig, typeRegister)
+
+	bridgeDataFetcher := bridge.NewBitcoinBridgeDataFetcher(
+		ctx, oracleBridgeSC, logger.Named("bitcoin_bridge_data_fetcher"))
+
+	expectedTxsFetcher := bridge.NewExpectedTxsFetcher(
+		ctx, bridgeDataFetcher, appConfig, db, logger.Named("bitcoin_expected_txs_fetcher"))
+
+	var (
+		refundRequestProcessor core.BitcoinTxSuccessRefundProcessor = successtxprocessors.NewRefundDisabledProcessor()
+
+		successProcessors = []core.BitcoinTxSuccessProcessor{}
+	)
+
+	if appConfig.RefundEnabled {
+		refundRequestProcessor = successtxprocessors.NewRefundRequestProcessor(logger)
+		successProcessors = append(successProcessors, refundRequestProcessor)
+	}
+
+	successProcessors = append(successProcessors,
+		successtxprocessors.NewBitcoinBatchExecutedProcessor(logger),
+		successtxprocessors.NewBitcoinHotWalletIncrementProcessor(logger),
+		successtxprocessors.NewBitcoinBridgingRequestedProcessor(refundRequestProcessor, logger, cardanoChainInfos),
+	)
+
+	txProcessors := btctxprocessor.NewTxProcessorsCollection(successProcessors)
+
+	bitcoinStateProcessor := btctxprocessor.NewBtcStateProcessor(
+		ctx,
+		appConfig,
+		db,
+		txProcessors,
+		logger.Named("bitcoin_state_processor"),
+	)
+
+	bitcoinTxsProcessor := txsprocessor.NewTxsProcessorImpl(
+		ctx,
+		appConfig,
+		bitcoinStateProcessor,
+		bridgeDataFetcher,
+		bridgeSubmitter,
+		bridgingRequestStateUpdater,
+		logger.Named("bitcoin_txs_processor"),
+	)
+
+	bitcoinChainObservers := make([]core.BitcoinChainObserver, 0, len(appConfig.BitcoinChains))
+	confirmedBlockSubmitters := make([]oCore.ConfirmedBlocksSubmitter, 0, len(appConfig.BitcoinChains))
+
+	for _, bitcoinChainConfig := range appConfig.BitcoinChains {
+		chainID := bitcoinChainConfig.ChainID
+
+		indexerDB := indexerDbs[chainID]
+		if indexerDB == nil {
+			return nil, fmt.Errorf("no indexer database for bitcoin chain `%s`", chainID)
+		}
+
+		cbs, err := bridge.NewConfirmedBlocksSubmitter(
+			bridgeSubmitter, appConfig, db, indexerDB, chainID, logger)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create bitcoin block submitter for `%s`: %w", chainID, err)
+		}
+
+		confirmedBlockSubmitters = append(confirmedBlockSubmitters, cbs)
+
+		indexerLogger, err := oUtils.NewIndexerLogger(appConfig.Settings.Logger, chainID, logger)
+		if err != nil {
+			return nil, err
+		}
+
+		// the bridging addresses and the fee address of the chain
+		addressesOfInterest := append(
+			append([]string(nil), appConfig.GetBridgingMultisigAddresses(chainID)...),
+			appConfig.GetFeeMultisigAddress(chainID),
+		)
+
+		// one receiver per chain: it reads the tx store of the chain's indexer to recognise a spend of
+		// bridge funds by its outpoint
+		bitcoinTxsReceiver := btctxprocessor.NewBtcTxsReceiver(
+			appConfig,
+			db,
+			txProcessors,
+			bridgingRequestStateUpdater,
+			bridgeDataFetcher,
+			indexerDB,
+			logger.Named("bitcoin_txs_receiver_"+chainID),
+		)
+
+		bitcoinChainObserver, err := btc_chain.NewBitcoinChainObserver(
+			ctx,
+			bitcoinChainConfig,
+			compact(addressesOfInterest),
+			bitcoinTxsReceiver,
+			indexerDB,
+			indexerLogger.Named("bitcoin_indexer_"+chainID),
+			logger.Named("bitcoin_chain_observer_"+chainID),
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		staleMonitor := btctxprocessor.NewStaleExpectedTxsMonitor(
+			db, bitcoinChainConfig, logger.Named("bitcoin_oracle_"+chainID))
+		bitcoinChainObserver.SetBlockHook(func(chainID string, height int64) {
+			staleMonitor.OnConfirmedBlock(chainID, height)
+		})
+
+		bitcoinChainObservers = append(bitcoinChainObservers, bitcoinChainObserver)
+	}
+
+	return &OracleImpl{
+		ctx:                      ctx,
+		appConfig:                appConfig,
+		bitcoinChainObservers:    bitcoinChainObservers,
+		confirmedBlockSubmitters: confirmedBlockSubmitters,
+		logger:                   logger,
+		bitcoinTxsProcessor:      bitcoinTxsProcessor,
+		expectedTxsFetcher:       expectedTxsFetcher,
+	}, nil
+}
+
+func compact(addrs []string) []string {
+	result := make([]string, 0, len(addrs))
+
+	for _, addr := range addrs {
+		if addr != "" {
+			result = append(result, addr)
+		}
+	}
+
+	return result
+}
+
+func (o *OracleImpl) Start() error {
+	o.logger.Debug("Starting BitcoinOracle")
+
+	go o.bitcoinTxsProcessor.Start()
+	go o.expectedTxsFetcher.Start()
+
+	for _, cbs := range o.confirmedBlockSubmitters {
+		cbs.Start(o.ctx)
+	}
+
+	for _, bitcoinChainObserver := range o.bitcoinChainObservers {
+		if err := bitcoinChainObserver.Start(); err != nil {
+			return fmt.Errorf("failed to start bitcoin chain observer for %s: %w",
+				bitcoinChainObserver.GetConfig().ChainID, err)
+		}
+	}
+
+	o.logger.Debug("Started BitcoinOracle")
+
+	return nil
+}
+
+func (o *OracleImpl) Dispose() error {
+	errs := make([]error, 0)
+
+	for _, bitcoinChainObserver := range o.bitcoinChainObservers {
+		if err := bitcoinChainObserver.Dispose(); err != nil {
+			chainID := bitcoinChainObserver.GetConfig().ChainID
+
+			o.logger.Error("error while disposing bitcoin chain observer", "chainId", chainID, "err", err)
+			errs = append(errs,
+				fmt.Errorf("error while disposing bitcoin chain observer. chainId: %v, err: %w", chainID, err))
+		}
+	}
+
+	if len(errs) > 0 {
+		return fmt.Errorf("errors while disposing oracle_bitcoin. errors: %w", errors.Join(errs...))
+	}
+
+	return nil
+}

@@ -161,6 +161,9 @@ func IsTxReady(triesCount uint32, lastTimeTried time.Time, settings RetryUnproce
 type BlocksSubmitterInfo struct {
 	BlockNumOrSlot uint64 `json:"blockNumOrSlot"`
 	CounterEmpty   int    `json:"counterEmpty"`
+	// Submitted tells that a block was submitted or passed, so BlockNumOrSlot is a real height even
+	// when it is 0. Records written before the field have BlockNumOrSlot > 0 when they hold one.
+	Submitted bool `json:"submitted,omitempty"`
 }
 
 type ReceiverValidationContext struct {

@@ -88,6 +88,10 @@ func (p *TxsProcessorImpl) getSortedChainIDs() []string {
 		for k := range p.appConfig.SolanaChains {
 			keys = append(keys, k)
 		}
+	case common.ChainTypeBitcoinStr:
+		for k := range p.appConfig.BitcoinChains {
+			keys = append(keys, k)
+		}
 	default:
 		p.logger.Error("Invalid chainType", "chainType", p.stateProcessor.GetChainType())
 	}
