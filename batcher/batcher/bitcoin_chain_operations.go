@@ -99,6 +99,9 @@ type BitcoinChainOperations struct {
 	mu sync.Mutex
 	// lastRecord is the record GenerateBatchTransaction built last: the only one that is signed
 	lastRecord []byte
+	// pinned is the required fee input of the record built last, with its batch id. Every later
+	// version of batch 1 must spend it too (see requiredFeeInput)
+	pinned *pinnedFeeInput
 	// alerted holds the last batch id each kind of ALERT was logged for, so a stuck batch alerts once
 	alerted map[string]uint64
 	// unresolved holds, per previous batch id, the confirmed tip height at which it was first found
@@ -270,7 +273,7 @@ func (bco *BitcoinChainOperations) GenerateBatchTransaction(
 		return nil, err
 	}
 
-	required, others, err := bco.requiredFeeInput(prev, feeUtxos, feeCoinbase)
+	required, others, err := bco.requiredFeeInput(prev, feeUtxos, feeCoinbase, bco.pinnedFeeInput(batchNonceID))
 	if err != nil {
 		return nil, bco.wrapBuildError(destinationChain, batchNonceID, err)
 	}
@@ -324,6 +327,7 @@ func (bco *BitcoinChainOperations) GenerateBatchTransaction(
 
 	bco.mu.Lock()
 	bco.lastRecord = record
+	bco.pinned = &pinnedFeeInput{batchID: batchNonceID, outPoint: required.OutPoint}
 	bco.mu.Unlock()
 
 	// the fee address is not short of coins: clear the gauge a failed round set

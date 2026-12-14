@@ -420,26 +420,59 @@ func (bco *BitcoinChainOperations) findSpender(op wire.OutPoint, feeAddr string)
 	return nil, fmt.Errorf("the fee input %s was spent in block %d but no indexed transaction of it spends it", op, low)
 }
 
+// pinnedFeeInput is the required fee input of the record this batcher built last, for batch batchID.
+type pinnedFeeInput struct {
+	batchID  uint64
+	outPoint wire.OutPoint
+}
+
+// pinnedFeeInput returns the required fee input of the last record built for batchID, nil when the
+// last record is of another batch (or none was built since the start).
+func (bco *BitcoinChainOperations) pinnedFeeInput(batchID uint64) *wire.OutPoint {
+	bco.mu.Lock()
+	defer bco.mu.Unlock()
+
+	if bco.pinned == nil || bco.pinned.batchID != batchID {
+		return nil
+	}
+
+	op := bco.pinned.outPoint
+
+	return &op
+}
+
 // requiredFeeInput picks the fee input every version of the batch must spend and returns it with
 // the other fee UTXOs (as of H), sorted by value, largest first.
 //
 //   - batch N > 1: the fee change of the transaction that settled batch N-1; when it is not in the UTXO
 //     set as of H the round is skipped;
-//   - batch 1: the oldest confirmed NON-coinbase fee UTXO by (height, txid, vout), which a later top-up
-//     never changes. A coinbase coin is never the required input, even a mature one: it would be
-//     required only from the block it matures in, so two versions of batch 1 built before and after
-//     that block would require different inputs, might not conflict, and could pay out twice
+//   - batch 1, once a record of it was built (pinned): the required fee input of that record. Blade keeps
+//     the votes of every version, so an earlier version could still reach a quorum; it must conflict
+//     with every later one. When the pinned input is not in the UTXO set as of H the round is skipped,
+//     as for N > 1: it was spent, or a newer oldest coin would give a version that does not conflict;
+//   - batch 1, first record: the oldest confirmed NON-coinbase fee UTXO by (height, txid, vout), which a
+//     later top-up never changes. A coinbase coin is never the required input, even a mature one: it
+//     would be required only from the block it matures in, so two versions of batch 1 built before and
+//     after that block would require different inputs, might not conflict, and could pay out twice
 //     (AD-1305). With only coinbase fee coins the fee pool counts as insufficient.
+//
+// Blade stores a record only once it has a quorum, and the next batch id is then the one after it, so
+// while batch 1 is built the only record of it is the one this batcher built last. The pin lives in
+// memory: after a restart the first record of batch 1 is chosen again by age.
 //
 // coinbase holds the outpoints of the coinbase UTXOs in feeUtxos (the immature ones are not there).
 func (bco *BitcoinChainOperations) requiredFeeInput(
-	prev *previousBatch, feeUtxos []provider.Utxo, coinbase map[wire.OutPoint]bool,
+	prev *previousBatch, feeUtxos []provider.Utxo, coinbase map[wire.OutPoint]bool, pinned *wire.OutPoint,
 ) (required provider.Utxo, others []provider.Utxo, err error) {
 	if len(feeUtxos) == 0 {
 		return provider.Utxo{}, nil, fmt.Errorf("%w: the fee address has no UTXO", txbuilder.ErrFeePoolInsufficient)
 	}
 
 	var idx int
+
+	if prev.feeChange == nil && pinned != nil {
+		prev = &previousBatch{height: prev.height, feeChange: &provider.Utxo{OutPoint: *pinned}}
+	}
 
 	if prev.feeChange != nil {
 		idx = slices.IndexFunc(feeUtxos, func(u provider.Utxo) bool { return u.OutPoint == prev.feeChange.OutPoint })
