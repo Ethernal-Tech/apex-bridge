@@ -1107,3 +1107,48 @@ func TestClaimSettlementUnreachableKind(t *testing.T) {
 	require.ErrorIs(t, err, errUnreachableSettlement)
 	require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertUnclassifiableTx])
 }
+
+// AD-1276 (Codex P1): a consolidation record has no receivers. A SKYB version of it that spends F
+// executes it; an untagged spend of F fails it (nobody can be paid twice, no version can confirm).
+func TestReceiverConsolidationSettlement(t *testing.T) {
+	t.Parallel()
+
+	spec := testutil.DefaultBatchSpec(t, 4)
+	spec.Receivers = nil
+	spec.BridgeChange = testutil.BatchBridgingInputValue - 5_000 // the whole bridging value comes back
+
+	t.Run("a SKYB version with no receivers that spends F: one BEC", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		b := testutil.NewBatchWithCancel(t, spec)
+		expected := f.expectRecord(b)
+		v := version(t, spec)
+		require.NotEqual(t, expected.Hash, core.Hash(v.TxHash()))
+
+		require.Len(t, f.feed(testutil.IndexerTx(v.Tx, v, settleHeight)), 1)
+
+		claims := f.tick()
+		require.Empty(t, claims.BatchExecutionFailedClaims)
+		require.Len(t, claims.BatchExecutedClaims, 1)
+		require.Empty(t, f.expectedLeft())
+		require.Empty(t, f.alerts)
+	})
+
+	t.Run("an untagged spend of F that pays nobody: one BEFC and a critical alert", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		b := testutil.NewBatchWithCancel(t, spec)
+		f.expectRecord(b)
+
+		require.Len(t, f.feed(spendOf(b, settleHeight, append([]wire.OutPoint{spec.FeeInput}, spec.BridgingInputs...),
+			wire.NewTxOut(900_000, b.Bridge.PkScript()), wire.NewTxOut(150_000, b.Fee.PkScript()))), 1)
+
+		claims := f.tick()
+		require.Empty(t, claims.BatchExecutedClaims)
+		require.Len(t, claims.BatchExecutionFailedClaims, 1)
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertBatchConflictingSpend])
+	})
+}
+

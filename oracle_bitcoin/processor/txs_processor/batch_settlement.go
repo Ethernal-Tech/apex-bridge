@@ -220,7 +220,9 @@ func olderOutPoint(ha int64, a wire.OutPoint, hb int64, b wire.OutPoint) bool {
 // receivers), a cancel carries the SKYC tag and pays no receiver. A tx is a settlement only when it is
 // b or cancel_b by txid, or spends f, which is how the batcher finds the settling tx. A tx that spends
 // f and pays exactly the record's receivers executes b whatever its tags: the receivers are paid,
-// so a failure claim would pay them twice. One that pays only some of them is foreignOverlap.
+// so a failure claim would pay them twice. One that pays only some of them is foreignOverlap. A
+// consolidation record has no receivers: a SKYB version of it pays none and executes it, an untagged
+// spend of f is settledForeign (nobody can be paid twice, and no version can confirm any more).
 //
 // When f is unknown, a version that spends a fee input of b is still taken as executed (a BEC for a
 // confirmed payout of the same receivers cannot pay anyone twice), but nothing else fails the batch:
@@ -239,8 +241,11 @@ func settlementOf(tx *indexer.Tx, batch *wallet.Batch, id uint64, f *wire.OutPoi
 	bridge, fee := batch.Bridge.PkScript(), batch.Fee.PkScript()
 	payouts := payoutsOf(tx.Outputs, bridge, fee)
 	recorded := payoutsOf(wireOutputs(batch.Tx.TxOut), bridge, fee)
-	exactPayout := len(recorded) > 0 && maps.Equal(receiverSet(payouts), receiverSet(recorded))
-	isVersion := tags.onlyBatch(id) && exactPayout
+	sameReceivers := maps.Equal(receiverSet(payouts), receiverSet(recorded))
+	// a consolidation record has no receivers: its SKYB versions pay none either (as the batcher's
+	// isSettlementOf), but an untagged tx that pays none is no payout of it
+	isVersion := tags.onlyBatch(id) && sameReceivers
+	exactPayout := len(recorded) > 0 && sameReceivers
 	isCancel := tags.onlyCancel(id) && len(payouts) == 0
 
 	switch {
