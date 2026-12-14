@@ -192,7 +192,10 @@ func newEVMSmartContractTransaction(
 	confirmedTransactions []eth.ConfirmedTransaction,
 	minFeeForBridging *big.Int,
 ) (*eth.EVMSmartContractTransaction, error) {
-	sourceAddrTxMap := map[string][]eth.EVMSmartContractTransactionReceiver{}
+	// Keyed by the parsed address, so the same address spelled differently (letter case, 0x prefix) is merged
+	// into one receiver. Two entries with the same address and token would sort in map iteration order, and
+	// validators would sign different batches.
+	sourceAddrTxMap := map[ethcommon.Address][]eth.EVMSmartContractTransactionReceiver{}
 	feeAmount := big.NewInt(0)
 
 	currencyID, err := config.GetCurrencyID()
@@ -201,17 +204,19 @@ func newEVMSmartContractTransaction(
 	}
 
 	updateAmount := func(
-		mp map[string][]eth.EVMSmartContractTransactionReceiver,
-		addr string,
+		mp map[ethcommon.Address][]eth.EVMSmartContractTransactionReceiver,
+		addrStr string,
 		tokenID uint16,
 		amount *big.Int,
 	) {
 		var newEntry eth.EVMSmartContractTransactionReceiver
+
+		addr := common.HexToAddress(addrStr)
 		val, exists := mp[addr]
 
 		if !exists || len(val) == 0 {
 			newEntry.Amount = amount
-			newEntry.Address = common.HexToAddress(addr)
+			newEntry.Address = addr
 			newEntry.TokenID = tokenID
 
 			val = append(val, newEntry)
@@ -231,7 +236,7 @@ func newEVMSmartContractTransaction(
 
 			if !found {
 				newEntry.Amount = amount
-				newEntry.Address = common.HexToAddress(addr)
+				newEntry.Address = addr
 				newEntry.TokenID = tokenID
 
 				val = append(val, newEntry)

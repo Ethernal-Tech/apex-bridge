@@ -529,3 +529,37 @@ func filterWorkingSet(alloc []addressConsolidation) []AddressConsolidationData {
 
 	return newInputsWorkingSet
 }
+
+// selectCollateralUtxo picks the ADA-only UTxO with the largest amount, ties broken by hash and index.
+// Every validator must pick the same UTxO, otherwise their batch transactions differ and no quorum forms.
+func selectCollateralUtxo(utxos []cardanowallet.Utxo) (cardanowallet.Utxo, bool) {
+	var (
+		selected cardanowallet.Utxo
+		found    bool
+	)
+
+	for _, utxo := range utxos {
+		if len(utxo.Tokens) > 0 {
+			continue
+		}
+
+		if !found || isBetterCollateral(utxo, selected) {
+			selected = utxo
+			found = true
+		}
+	}
+
+	return selected, found
+}
+
+func isBetterCollateral(a, b cardanowallet.Utxo) bool {
+	if a.Amount != b.Amount {
+		return a.Amount > b.Amount
+	}
+
+	if a.Hash != b.Hash {
+		return a.Hash < b.Hash
+	}
+
+	return a.Index < b.Index
+}

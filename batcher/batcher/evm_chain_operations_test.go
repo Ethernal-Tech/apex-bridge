@@ -313,6 +313,63 @@ func TestEthChain_newEVMSmartContractTransaction(t *testing.T) {
 	}, *result)
 }
 
+func TestEthChain_newEVMSmartContractTransaction_SameAddressDifferentSpelling(t *testing.T) {
+	const (
+		batchNonceID = uint64(7)
+		ttl          = uint64(1000)
+		currencyID   = uint16(1)
+	)
+
+	batcherConfig := cardanotx.BatcherEVMChainConfig{
+		Tokens: map[uint16]common.Token{
+			currencyID: {ChainSpecific: "lovelace"},
+		},
+	}
+
+	// one address in checksum case, lower case and without the 0x prefix, with different amounts
+	receiver := func(addr string, amount int64) eth.ConfirmedTransaction {
+		return eth.ConfirmedTransaction{
+			Receivers: []eth.BridgeReceiver{{
+				Amount:             common.DfmToWei(big.NewInt(amount)),
+				AmountWrapped:      big.NewInt(0),
+				DestinationAddress: addr,
+			}},
+		}
+	}
+
+	confirmedTxs := []eth.ConfirmedTransaction{
+		receiver("0xAbCdEf0123456789aBcDeF0123456789AbCdEf01", 10),
+		receiver("0xabcdef0123456789abcdef0123456789abcdef01", 20),
+		receiver("abcdef0123456789abcdef0123456789abcdef01", 30),
+		receiver("0x00000000000000000000000000000000000000ff", 5),
+	}
+
+	expected := eth.EVMSmartContractTransaction{
+		BatchNonceID: batchNonceID,
+		TTL:          ttl,
+		FeeAmount:    big.NewInt(0),
+		Receivers: []eth.EVMSmartContractTransactionReceiver{
+			{
+				Address: common.HexToAddress("0xff"),
+				Amount:  common.DfmToWei(big.NewInt(5)),
+				TokenID: currencyID,
+			},
+			{
+				Address: common.HexToAddress("0xabcdef0123456789abcdef0123456789abcdef01"),
+				Amount:  common.DfmToWei(big.NewInt(60)),
+				TokenID: currencyID,
+			},
+		},
+	}
+
+	// map iteration order is random, so build the batch many times: every batcher must get the same one
+	for range 50 {
+		result, err := newEVMSmartContractTransaction(&batcherConfig, batchNonceID, ttl, confirmedTxs, big.NewInt(0))
+		require.NoError(t, err)
+		require.Equal(t, expected, *result)
+	}
+}
+
 func TestEthChain_newEVMSmartContractTransactionRefund(t *testing.T) {
 	batchNonceID := uint64(213)
 	ttl := uint64(39203902)
