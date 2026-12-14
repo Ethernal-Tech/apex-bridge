@@ -22,6 +22,7 @@ jobs:
       - name: Install Dependencies
         run: ./setup-ci.sh
       - name: Install solcjs
-        run: npm install -g solc
+        # solc 0.9.0 cannot compile the test contracts (pragma <0.9.0); keep the 0.8 line
+        run: npm install -g solc@0.8.39
       - name: Run Go Test
         run: make unit-test
