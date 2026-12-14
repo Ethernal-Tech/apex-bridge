@@ -153,7 +153,9 @@ func TestSettlementOf(t *testing.T) {
 	require.Equal(t, unknownRequired, settlementOf(testutil.IndexerTx(v.Cancel, v, settleHeight), b, 4, nil))
 	require.Equal(t, inputConflict, settlementOf(spendOf(b, settleHeight, spec.BridgingInputs,
 		append(recordReceivers(spec), skyb)...), b, 4, nil), "a version that spends no fee input cannot spend F")
-	require.Equal(t, inputConflict, settlementOf(spendOf(b, settleHeight, []wire.OutPoint{*f}, feeChange), b, 4, nil))
+	// AD-1276 (Codex round 4): an untagged spend of a fee input may be a spend of F: deferred too
+	require.Equal(t, unknownRequired, settlementOf(spendOf(b, settleHeight, []wire.OutPoint{*f}, feeChange), b, 4, nil))
+	require.Equal(t, inputConflict, settlementOf(spendOf(b, settleHeight, spec.BridgingInputs, user), b, 4, nil))
 }
 
 // AD-1276: F is told from the chain the way the batcher chooses it.
@@ -940,7 +942,7 @@ func TestReceiverUnknownRequiredFeeInput(t *testing.T) {
 
 	for name, setup := range creators {
 		for _, spent := range []wire.OutPoint{spec.FeeInput, topUp} {
-			t.Run(name+": a foreign spend of fee input "+spent.String()+" is an input conflict", func(t *testing.T) {
+			t.Run(name+": a foreign spend of fee input "+spent.String()+" is deferred", func(t *testing.T) {
 				t.Parallel()
 
 				f := newReceiverFixture(t)
@@ -948,9 +950,12 @@ func TestReceiverUnknownRequiredFeeInput(t *testing.T) {
 				f.expectRecord(b)
 				setup(f)
 
-				require.Len(t, f.feed(spendOf(b, settleHeight, []wire.OutPoint{spent}, testutil.Receiver(t, 40, 150_000))), 1)
+				// AD-1276 (Codex round 4): the input may be F: kept for a later classification
+				foreign := spendOf(b, settleHeight, []wire.OutPoint{spent}, testutil.Receiver(t, 40, 150_000))
+				require.Empty(t, f.feed(foreign))
+				require.Nil(t, f.processed(foreign))
 				requireNoBatchClaims(t, f.tick())
-				require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertBatchInputConflict])
+				require.Zero(t, f.alerts[telemetry.BitcoinAlertBatchInputConflict])
 				require.Zero(t, f.alerts[telemetry.BitcoinAlertBatchConflictingSpend])
 				require.Len(t, f.expectedLeft(), 1)
 
@@ -1417,4 +1422,79 @@ func TestReceiverUnknownFVersionDeferred(t *testing.T) {
 		require.Len(t, f.feed(testutil.IndexerTx(v.Tx, v, settleHeight+1)), 1)
 		require.Len(t, f.tick().BatchExecutedClaims, 1)
 	})
+}
+
+// AD-1276 (Codex round 4): with F unknown, an untagged spend of a fee input is deferred, not marked
+// processed, and classified once F is known: F spent gives BEFC (or BEC for an exact payout), another
+// fee input gives an input conflict.
+func TestReceiverUnknownFUntaggedSpendDeferred(t *testing.T) {
+	t.Parallel()
+
+	topUp := wire.OutPoint{Hash: chainhash.Hash{0xfa}, Index: 0}
+	spec := testutil.DefaultBatchSpec(t, 4)
+	spec.ExtraFeeInputs = []wire.OutPoint{topUp}
+
+	// F becomes known: the fee change of the settlement of batch 3
+	learnF := func(f *receiverFixture) {
+		f.lookup[spec.FeeInput.Hash] = &indexer.Tx{TxID: spec.FeeInput.Hash, Height: 50,
+			Outputs: []indexer.TxOutput{{PkScript: txbuilder.CancelTagScript(3)}}}
+		f.lookup[topUp.Hash] = &indexer.Tx{TxID: topUp.Hash, Height: 10}
+	}
+
+	tests := []struct {
+		name  string
+		spent wire.OutPoint
+		outs  []*wire.TxOut
+		check func(t *testing.T, f *receiverFixture, claims *oCore.BridgeClaims)
+	}{
+		{
+			name: "the input turns out to be F: BEFC and the foreign-spend alert", spent: spec.FeeInput,
+			outs: []*wire.TxOut{testutil.Receiver(t, 40, 150_000)},
+			check: func(t *testing.T, f *receiverFixture, claims *oCore.BridgeClaims) {
+				t.Helper()
+				require.Len(t, claims.BatchExecutionFailedClaims, 1)
+				require.Empty(t, claims.BatchExecutedClaims)
+				require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertBatchConflictingSpend])
+			},
+		},
+		{
+			name: "the input turns out to be F, an exact payout: BEC", spent: spec.FeeInput, outs: recordReceivers(spec),
+			check: func(t *testing.T, _ *receiverFixture, claims *oCore.BridgeClaims) {
+				t.Helper()
+				require.Len(t, claims.BatchExecutedClaims, 1)
+				require.Empty(t, claims.BatchExecutionFailedClaims)
+			},
+		},
+		{
+			name: "the input turns out not to be F: input conflict, no claim", spent: topUp,
+			outs: []*wire.TxOut{testutil.Receiver(t, 40, 150_000)},
+			check: func(t *testing.T, f *receiverFixture, claims *oCore.BridgeClaims) {
+				t.Helper()
+				requireNoBatchClaims(t, claims)
+				require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertBatchInputConflict])
+				require.Len(t, f.expectedLeft(), 1)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newReceiverFixture(t)
+			b := testutil.NewBatchWithCancel(t, spec)
+			f.expectRecord(b)
+
+			tx := spendOf(b, settleHeight, []wire.OutPoint{tc.spent}, tc.outs...)
+			require.Empty(t, f.feed(tx))
+			require.Nil(t, f.processed(tx), "deferred, not processed")
+			requireNoBatchClaims(t, f.tick())
+			require.Zero(t, f.alerts[telemetry.BitcoinAlertBatchInputConflict])
+
+			// a new classifier call reads F again
+			learnF(f)
+			require.Len(t, f.feed(tx), 1)
+			tc.check(t, f, f.tick())
+		})
+	}
 }
