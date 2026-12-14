@@ -156,16 +156,12 @@ func (p *BridgingRequestedProcessorSkylineImpl) addBridgingRequestClaim(
 				totalTokensAmount,
 			)
 		case common.ChainTypeBitcoinStr:
-			// validation admits only BTC, the currency of the Bitcoin chain, so the amount is
-			// paid as currency (whole satoshis: 1 DFM of wrapped BTC is 100 sat)
-			return p.processReceiverEthOrSol(
+			return p.processReceiverBitcoin(
 				cardanoSrcConfig,
 				metadata.DestinationChainID,
 				receiver,
 				currencySrcID,
 				destChainInfo.CurrencyTokenID,
-				false,
-				destChain.Bitcoin.Tokens,
 				totalTokensAmount,
 			)
 		default:
@@ -286,6 +282,10 @@ func (p *BridgingRequestedProcessorSkylineImpl) validate(
 	}
 
 	if destChain.Bitcoin != nil {
+		// The receivers of a batch must fit one TRUC transaction: MaxNumberOfTransactions x
+		// MaxReceiversPerBridgingRequest x 43 vB (a P2TR/P2WSH output) within
+		// txbuilder.ReceiverOutputBudget, or the batcher alerts ErrTooManyOutputs. The batch size
+		// is set on Blade, so this is an operator rule (README, bridge-admin), not checked here.
 		receiverCtx.bitcoinRule, err = cUtils.NewBitcoinReceiverRule(destChain.Bitcoin, appConfig)
 		if err != nil {
 			return err
@@ -339,10 +339,6 @@ func (p *BridgingRequestedProcessorSkylineImpl) validateOperationAndReceiverLimi
 			metadata.OperationFee, cardanoSrcConfig.MinOperationFee, metadata)
 	}
 
-	// Bitcoin destination: the bridge puts at most MaxNumberOfTransactions requests of the chain in
-	// one batch, so MaxNumberOfTransactions x MaxReceiversPerBridgingRequest x 43 vB (a P2TR/P2WSH
-	// output) must fit txbuilder.ReceiverOutputBudget (~9,550 vB at 5 validators, less per extra
-	// input), or the batcher alerts ErrTooManyOutputs. An operator rule; see README (bridge-admin).
 	if len(metadata.Transactions) > appConfig.BridgingSettings.MaxReceiversPerBridgingRequest {
 		return fmt.Errorf("number of receivers in metadata greater than maximum allowed - no: %v, max: %v, metadata: %v",
 			len(metadata.Transactions), appConfig.BridgingSettings.MaxReceiversPerBridgingRequest, metadata)
@@ -881,5 +877,50 @@ func mapBCMetadataToCurrent(
 		Transactions:       txs,
 		BridgingFee:        metadataBC.BridgingFee,
 		OperationFee:       metadataBC.OperationFee,
+	}, nil
+}
+
+// processReceiverBitcoin shapes a receiver toward a Bitcoin chain. It is the single place for
+// Bitcoin-specific receiver shaping: today it pays the BTC currency only, as the Bitcoin batcher
+// requires: Amount in wei of whole satoshis, AmountWrapped 0. A future path for wrapped tokens on
+// Bitcoin (Runes), with its own checks, goes here. The destination is tracked only when the pair
+// says so (TrackDestinationToken, which ValidateDirectionConfig requires toward Bitcoin), the
+// source as on every other path.
+func (p *BridgingRequestedProcessorSkylineImpl) processReceiverBitcoin(
+	cardanoSrcConfig *cCore.CardanoChainConfig,
+	destinationChainID string,
+	receiver *sendtx.BridgingRequestMetadataTransaction,
+	currencySrcID, currencyDestID uint16,
+	totalTokensAmount *cCore.TotalTokensAmount,
+) (*cCore.BridgingRequestReceiver, error) {
+	tokenPair, err := cUtils.GetTokenPair(
+		cardanoSrcConfig.DestinationChains, cardanoSrcConfig.ChainID, destinationChainID, receiver.TokenID)
+	if err != nil {
+		return nil, err
+	}
+
+	// validation (BitcoinReceiverRule.ValidateTokenPair) admits only the currency; checked again so
+	// that nothing else can ever be shaped as a BTC payout
+	if tokenPair.DestinationTokenID != currencyDestID {
+		return nil, fmt.Errorf("bitcoin chain %s pays BTC only: destination token %d is not its currency %d",
+			destinationChainID, tokenPair.DestinationTokenID, currencyDestID)
+	}
+
+	amountWei := common.DfmToWei(new(big.Int).SetUint64(receiver.Amount)) // 1 DFM = 100 sat
+
+	if tokenPair.TrackDestinationToken {
+		totalTokensAmount.TrackDestTokenAmount(amountWei, big.NewInt(0))
+	}
+
+	if cardanoSrcConfig.AlwaysTrackCurrencyAndWrappedCurrency || tokenPair.TrackSourceToken {
+		totalTokensAmount.TrackSourceTokenAmount(
+			tokenPair.SourceTokenID, currencySrcID, amountWei, cardanoSrcConfig.Tokens)
+	}
+
+	return &cCore.BridgingRequestReceiver{
+		DestinationAddress: strings.Join(receiver.Address, ""),
+		Amount:             amountWei,
+		AmountWrapped:      big.NewInt(0),
+		TokenId:            tokenPair.DestinationTokenID,
 	}, nil
 }

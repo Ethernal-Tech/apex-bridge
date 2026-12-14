@@ -200,6 +200,41 @@ func TestEthBridgingRequestedProcessorSkyline_BitcoinDestination(t *testing.T) {
 
 	subSat := new(big.Int).Add(testutil.SatsWei(1_000_000), big.NewInt(5_000_000_000)) // + 0.5 sat
 
+	// AD-1272: processReceiverBitcoin is the only shaping of a receiver toward Bitcoin; it pays the
+	// currency only, even if validation were bypassed, and tracks the destination per pair
+	t.Run("processReceiverBitcoin refuses a non-currency destination token", func(t *testing.T) {
+		appConfig := getAppConfig([]string{addrs.Bridge})
+		proc := NewEthBridgingRequestedProcessorSkyline(nil, hclog.NewNullLogger(), nil)
+
+		_, err := proc.processReceiverBitcoin(appConfig.EthChains[common.ChainIDStrNexus], common.ChainIDStrBitcoin,
+			&core.BridgingRequestEthMetadataTransaction{Address: wpkh, Amount: testutil.SatsWei(10_000), TokenID: usdtID}, nexusCurrencyID, btcID, oCore.NewTotalTokensAmount())
+		require.ErrorContains(t, err, "pays BTC only")
+	})
+
+	t.Run("processReceiverBitcoin tracks the destination only per pair", func(t *testing.T) {
+		appConfig := getAppConfig([]string{addrs.Bridge})
+		proc := NewEthBridgingRequestedProcessorSkyline(nil, hclog.NewNullLogger(), nil)
+
+		pairs := appConfig.EthChains[common.ChainIDStrNexus].DestinationChains[common.ChainIDStrBitcoin]
+		pairs[0].TrackDestinationToken = false
+
+		totals := oCore.NewTotalTokensAmount()
+		recv, err := proc.processReceiverBitcoin(appConfig.EthChains[common.ChainIDStrNexus], common.ChainIDStrBitcoin,
+			&core.BridgingRequestEthMetadataTransaction{Address: wpkh, Amount: testutil.SatsWei(10_000), TokenID: nexusWBTCID}, nexusCurrencyID, btcID, totals)
+		require.NoError(t, err)
+		require.Equal(t, testutil.SatsWei(10_000), recv.Amount)
+		require.Zero(t, recv.AmountWrapped.Sign())
+		require.Zero(t, totals.TotalAmountCurrencyDst.Sign())
+		require.Equal(t, testutil.SatsWei(10_000), totals.TotalAmountWrappedSrc)
+
+		pairs[0].TrackDestinationToken = true
+		totals = oCore.NewTotalTokensAmount()
+		_, err = proc.processReceiverBitcoin(appConfig.EthChains[common.ChainIDStrNexus], common.ChainIDStrBitcoin,
+			&core.BridgingRequestEthMetadataTransaction{Address: wpkh, Amount: testutil.SatsWei(10_000), TokenID: nexusWBTCID}, nexusCurrencyID, btcID, totals)
+		require.NoError(t, err)
+		require.Equal(t, testutil.SatsWei(10_000), totals.TotalAmountCurrencyDst)
+	})
+
 	refusals := []struct {
 		name      string
 		bridging  []string

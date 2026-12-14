@@ -146,15 +146,12 @@ func (p *BridgingRequestedProcessorSkylineImpl) addBridgingRequestClaim(
 				totalTokensAmount,
 			)
 		case common.ChainTypeBitcoinStr:
-			// validation admits only BTC, the currency of the Bitcoin chain, in whole satoshis
-			return p.processReceiverEthOrSol(
+			return p.processReceiverBitcoin(
 				srcChain.Eth,
 				metadata.DestinationChainID,
 				receiver,
 				srcCurrencyID,
 				destChainInfo.CurrencyTokenID,
-				false,
-				destChain.Bitcoin.Tokens,
 				totalTokensAmount,
 			)
 		default:
@@ -269,6 +266,10 @@ func (p *BridgingRequestedProcessorSkylineImpl) validate(
 	}
 
 	if destChain.Bitcoin != nil {
+		// The receivers of a batch must fit one TRUC transaction: MaxNumberOfTransactions x
+		// MaxReceiversPerBridgingRequest x 43 vB (a P2TR/P2WSH output) within
+		// txbuilder.ReceiverOutputBudget, or the batcher alerts ErrTooManyOutputs. The batch size
+		// is set on Blade, so this is an operator rule (README, bridge-admin), not checked here.
 		receiverCtx.bitcoinRule, err = oUtils.NewBitcoinReceiverRule(destChain.Bitcoin, appConfig)
 		if err != nil {
 			return err
@@ -306,10 +307,6 @@ func (p *BridgingRequestedProcessorSkylineImpl) validateOperationAndReceiverLimi
 		return fmt.Errorf("operation fee in metadata is less than minimum: %v", metadata)
 	}
 
-	// Bitcoin destination: the bridge puts at most MaxNumberOfTransactions requests of the chain in
-	// one batch, so MaxNumberOfTransactions x MaxReceiversPerBridgingRequest x 43 vB (a P2TR/P2WSH
-	// output) must fit txbuilder.ReceiverOutputBudget (~9,550 vB at 5 validators, less per extra
-	// input), or the batcher alerts ErrTooManyOutputs. An operator rule; see README (bridge-admin).
 	if len(metadata.Transactions) > appConfig.BridgingSettings.MaxReceiversPerBridgingRequest {
 		return fmt.Errorf("number of receivers in metadata greater than maximum allowed - no: %v, max: %v, metadata: %v",
 			len(metadata.Transactions), appConfig.BridgingSettings.MaxReceiversPerBridgingRequest, metadata)
@@ -671,6 +668,51 @@ func (p *BridgingRequestedProcessorSkylineImpl) processReceiverEthOrSol(
 		DestinationAddress: receiver.Address,
 		Amount:             amount,
 		AmountWrapped:      amountWrapped,
+		TokenId:            tokenPair.DestinationTokenID,
+	}, nil
+}
+
+// processReceiverBitcoin shapes a receiver toward a Bitcoin chain. It is the single place for
+// Bitcoin-specific receiver shaping: today it pays the BTC currency only, as the Bitcoin batcher
+// requires: Amount in wei of whole satoshis, AmountWrapped 0. A future path for wrapped tokens on
+// Bitcoin (Runes), with its own checks, goes here. The destination is tracked only when the pair
+// says so (TrackDestinationToken, which ValidateDirectionConfig requires toward Bitcoin), the
+// source as on every other path.
+func (p *BridgingRequestedProcessorSkylineImpl) processReceiverBitcoin(
+	ethSrcConfig *oCore.EthChainConfig,
+	destinationChainID string,
+	receiver *core.BridgingRequestEthMetadataTransaction,
+	currencySrcID, currencyDestID uint16,
+	totalTokensAmount *oCore.TotalTokensAmount,
+) (*oCore.BridgingRequestReceiver, error) {
+	tokenPair, err := oUtils.GetTokenPair(
+		ethSrcConfig.DestinationChains, ethSrcConfig.ChainID, destinationChainID, receiver.TokenID)
+	if err != nil {
+		return nil, err
+	}
+
+	// validation (BitcoinReceiverRule.ValidateTokenPair) admits only the currency; checked again so
+	// that nothing else can ever be shaped as a BTC payout
+	if tokenPair.DestinationTokenID != currencyDestID {
+		return nil, fmt.Errorf("bitcoin chain %s pays BTC only: destination token %d is not its currency %d",
+			destinationChainID, tokenPair.DestinationTokenID, currencyDestID)
+	}
+
+	amountWei := receiver.Amount
+
+	if tokenPair.TrackDestinationToken {
+		totalTokensAmount.TrackDestTokenAmount(amountWei, big.NewInt(0))
+	}
+
+	if ethSrcConfig.AlwaysTrackCurrencyAndWrappedCurrency || tokenPair.TrackSourceToken {
+		totalTokensAmount.TrackSourceTokenAmount(
+			tokenPair.SourceTokenID, currencySrcID, amountWei, ethSrcConfig.Tokens)
+	}
+
+	return &oCore.BridgingRequestReceiver{
+		DestinationAddress: receiver.Address,
+		Amount:             amountWei,
+		AmountWrapped:      big.NewInt(0),
 		TokenId:            tokenPair.DestinationTokenID,
 	}, nil
 }

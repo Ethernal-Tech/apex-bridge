@@ -263,6 +263,41 @@ func TestBridgingRequestedProcessorSkyline_BitcoinDestination(t *testing.T) {
 		testutil.RequireBitcoinBatcherAccepts(t, claims.BridgingRequestClaims[0].Receivers, addrs, minFeeForBridging)
 	})
 
+	// AD-1272: processReceiverBitcoin is the only shaping of a receiver toward Bitcoin; it pays the
+	// currency only, even if validation were bypassed, and tracks the destination per pair
+	t.Run("processReceiverBitcoin refuses a non-currency destination token", func(t *testing.T) {
+		appConfig := getAppConfig([]string{addrs.Bridge})
+		proc := NewSkylineBridgingRequestedProcessor(nil, hclog.NewNullLogger(), chainInfos)
+
+		_, err := proc.processReceiverBitcoin(appConfig.CardanoChains[common.ChainIDStrPrime], common.ChainIDStrBitcoin,
+			&sendtx.BridgingRequestMetadataTransaction{Address: sendtx.AddrToMetaDataAddr(wpkh), Amount: 10_000, TokenID: usdtID}, primeCurrencyID, btcID, cCore.NewTotalTokensAmount())
+		require.ErrorContains(t, err, "pays BTC only")
+	})
+
+	t.Run("processReceiverBitcoin tracks the destination only per pair", func(t *testing.T) {
+		appConfig := getAppConfig([]string{addrs.Bridge})
+		proc := NewSkylineBridgingRequestedProcessor(nil, hclog.NewNullLogger(), chainInfos)
+
+		pairs := appConfig.CardanoChains[common.ChainIDStrPrime].DestinationChains[common.ChainIDStrBitcoin]
+		pairs[0].TrackDestinationToken = false
+
+		totals := cCore.NewTotalTokensAmount()
+		recv, err := proc.processReceiverBitcoin(appConfig.CardanoChains[common.ChainIDStrPrime], common.ChainIDStrBitcoin,
+			&sendtx.BridgingRequestMetadataTransaction{Address: sendtx.AddrToMetaDataAddr(wpkh), Amount: 10_000, TokenID: primeWBTCID}, primeCurrencyID, btcID, totals)
+		require.NoError(t, err)
+		require.Equal(t, common.DfmToWei(big.NewInt(10_000)), recv.Amount)
+		require.Zero(t, recv.AmountWrapped.Sign())
+		require.Zero(t, totals.TotalAmountCurrencyDst.Sign())
+		require.Equal(t, common.DfmToWei(big.NewInt(10_000)), totals.TotalAmountWrappedSrc)
+
+		pairs[0].TrackDestinationToken = true
+		totals = cCore.NewTotalTokensAmount()
+		_, err = proc.processReceiverBitcoin(appConfig.CardanoChains[common.ChainIDStrPrime], common.ChainIDStrBitcoin,
+			&sendtx.BridgingRequestMetadataTransaction{Address: sendtx.AddrToMetaDataAddr(wpkh), Amount: 10_000, TokenID: primeWBTCID}, primeCurrencyID, btcID, totals)
+		require.NoError(t, err)
+		require.Equal(t, common.DfmToWei(big.NewInt(10_000)), totals.TotalAmountCurrencyDst)
+	})
+
 	refusals := []struct {
 		name      string
 		bridging  []string

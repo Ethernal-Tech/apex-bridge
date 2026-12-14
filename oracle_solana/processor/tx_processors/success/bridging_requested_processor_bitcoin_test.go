@@ -207,6 +207,41 @@ func TestSolanaBridgingRequestedProcessor_BitcoinDestination(t *testing.T) {
 		testutil.RequireBitcoinBatcherAccepts(t, claims.BridgingRequestClaims[0].Receivers, addrs, btcMinFee)
 	})
 
+	// AD-1272: processReceiverBitcoin is the only shaping of a receiver toward Bitcoin; it pays the
+	// currency only, even if validation were bypassed, and tracks the destination per pair
+	t.Run("processReceiverBitcoin refuses a non-currency destination token", func(t *testing.T) {
+		appConfig := getAppConfig([]string{addrs.Bridge})
+		proc := NewSolanaBridgingRequestedProcessor(nil, hclog.NewNullLogger(), nil)
+
+		_, err := proc.processReceiverBitcoin(appConfig.SolanaChains[common.ChainIDStrSolana], common.ChainIDStrBitcoin,
+			&core.BridgingRequestSolMetadataTransaction{Address: wpkh, Amount: lamports(100_000), TokenID: usdtID}, solCurrencyID, btcID, oCore.NewTotalTokensAmount())
+		require.ErrorContains(t, err, "pays BTC only")
+	})
+
+	t.Run("processReceiverBitcoin tracks the destination only per pair", func(t *testing.T) {
+		appConfig := getAppConfig([]string{addrs.Bridge})
+		proc := NewSolanaBridgingRequestedProcessor(nil, hclog.NewNullLogger(), nil)
+
+		pairs := appConfig.SolanaChains[common.ChainIDStrSolana].DestinationChains[common.ChainIDStrBitcoin]
+		pairs[0].TrackDestinationToken = false
+
+		totals := oCore.NewTotalTokensAmount()
+		recv, err := proc.processReceiverBitcoin(appConfig.SolanaChains[common.ChainIDStrSolana], common.ChainIDStrBitcoin,
+			&core.BridgingRequestSolMetadataTransaction{Address: wpkh, Amount: lamports(100_000), TokenID: solWBTCID}, solCurrencyID, btcID, totals)
+		require.NoError(t, err)
+		require.Equal(t, lamports(100_000), recv.Amount)
+		require.Zero(t, recv.AmountWrapped.Sign())
+		require.Zero(t, totals.TotalAmountCurrencyDst.Sign())
+		require.Equal(t, lamports(100_000), totals.TotalAmountWrappedSrc)
+
+		pairs[0].TrackDestinationToken = true
+		totals = oCore.NewTotalTokensAmount()
+		_, err = proc.processReceiverBitcoin(appConfig.SolanaChains[common.ChainIDStrSolana], common.ChainIDStrBitcoin,
+			&core.BridgingRequestSolMetadataTransaction{Address: wpkh, Amount: lamports(100_000), TokenID: solWBTCID}, solCurrencyID, btcID, totals)
+		require.NoError(t, err)
+		require.Equal(t, lamports(100_000), totals.TotalAmountCurrencyDst)
+	})
+
 	refusals := []struct {
 		name      string
 		bridging  []string
