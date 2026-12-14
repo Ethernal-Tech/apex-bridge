@@ -759,6 +759,30 @@ func TestReceiverLegacyExpectedRow(t *testing.T) {
 			})
 	}
 
+	// AD-1276 (Codex round 2): a stored record that does not decode keeps the id of the metadata, so
+	// the batch tx itself (txid and the tag of its id) is still recognised
+	t.Run("AD-1276: an undecodable record still recognises its own batch tx", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		b := testutil.NewBatchWithCancel(t, testutil.DefaultBatchSpec(t, 4))
+
+		md, err := core.MarshalBtcMetadata(core.BatchExecutedBtcMetadata{
+			BridgingTxType: common.BridgingTxTypeBatchExecution, BatchNonceID: 4,
+		})
+		require.NoError(t, err)
+		require.NoError(t, f.db.AddExpectedTxs([]*core.BridgeExpectedBitcoinTx{{
+			ChainID: common.ChainIDStrBitcoin, Hash: core.Hash(b.TxHash()), Metadata: md, Record: []byte{9, 9, 9},
+		}}))
+
+		require.Len(t, f.feed(testutil.IndexerTx(b.Tx, b, settleHeight)), 1)
+
+		claims := f.tick()
+		require.Len(t, claims.BatchExecutedClaims, 1)
+		require.Empty(t, claims.BatchExecutionFailedClaims)
+		require.Empty(t, f.expectedLeft())
+		require.Positive(t, f.alerts[telemetry.BitcoinAlertBatchTxMismatch], "the record that does not decode")
+	})
 }
 
 // AD-1276 F5: a tagged spend is dropped only on a fresh answer of the bridge, and never when it

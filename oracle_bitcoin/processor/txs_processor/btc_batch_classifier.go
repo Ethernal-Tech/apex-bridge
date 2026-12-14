@@ -35,11 +35,17 @@ func (c *classifier) loadBatches() error {
 	for _, expected := range expectedTxs {
 		b, err := newInFlightBatch(expected)
 		if err != nil {
-			// the record of the bridge did not decode: only b itself can be recognised
+			// the record of the bridge did not decode: only b itself can be recognised, by its txid and
+			// the tag of its id (kept when the metadata parsed)
 			c.alert(true, telemetry.BitcoinAlertBatchTxMismatch, "the record of an expected batch does not decode",
 				"txHash", common.BitcoinTxHashBytesToString(expected.Hash[:]), "err", err)
 
-			b = &inFlightBatch{expected: expected}
+			fallback := &inFlightBatch{expected: expected}
+			if b != nil {
+				fallback.id = b.id
+			}
+
+			b = fallback
 		} else if b.batch == nil {
 			b = c.upgradeLegacy(b)
 		}

@@ -84,6 +84,8 @@ type inFlightBatch struct {
 	resolved bool
 }
 
+// newInFlightBatch decodes the metadata and the record of an expected tx. When the record does not
+// decode or is another batch, it returns the batch with its id and without the record, and the error.
 func newInFlightBatch(expected *core.BridgeExpectedBitcoinTx) (*inFlightBatch, error) {
 	metadata, err := core.UnmarshalBtcMetadata[core.BatchExecutedBtcMetadata](expected.Metadata)
 	if err != nil {
@@ -98,11 +100,11 @@ func newInFlightBatch(expected *core.BridgeExpectedBitcoinTx) (*inFlightBatch, e
 
 	batch, err := wallet.DecodeBatch(expected.Record)
 	if err != nil {
-		return nil, fmt.Errorf("record of expected tx %x: %w", expected.Hash, err)
+		return result, fmt.Errorf("record of expected tx %x: %w", expected.Hash, err)
 	}
 
 	if core.Hash(batch.TxHash()) != expected.Hash {
-		return nil, fmt.Errorf("record of expected tx %x is batch %s", expected.Hash, batch.TxHash())
+		return result, fmt.Errorf("record of expected tx %x is batch %s", expected.Hash, batch.TxHash())
 	}
 
 	result.batch = batch
