@@ -442,8 +442,8 @@ func (c *classifier) classify(tx *indexer.Tx) (*core.BitcoinTx, outcome, error) 
 
 	// settlement matching needs only the outpoints the tx spends, so it comes before the check that
 	// the tx is complete: a spend of F whose prevout the node did not report still settles the batch
-	if b := c.unsettledTouchedBy(tx); b != nil {
-		return c.settle(btcTx, tx, txHash, b)
+	if result, out, err, matched := c.matchInFlight(btcTx, tx, txHash); matched {
+		return result, out, err
 	}
 
 	// a tx that cannot be read completely cannot be told from a spend of bridge funds

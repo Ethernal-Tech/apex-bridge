@@ -1152,3 +1152,103 @@ func TestReceiverConsolidationSettlement(t *testing.T) {
 	})
 }
 
+// AD-1276 (Codex P1): this oracle missed the settlement of batch N, so its expected row stays, while
+// the bridge moved on to N+1. N+1 spends a bridging input that N's record held but the version that
+// executed N did not: it settles N+1, and the stale row of N does not swallow it.
+func TestReceiverStaleExpectedBatch(t *testing.T) {
+	t.Parallel()
+
+	shared := wire.OutPoint{Hash: chainhash.Hash{0xb9}, Index: 2}
+
+	specN := testutil.DefaultBatchSpec(t, 4)
+	specN.BridgingInputs = append(specN.BridgingInputs, shared)
+	specN.BridgeChange += testutil.BatchBridgingInputValue
+
+	specNext := testutil.DefaultBatchSpec(t, 5)
+	specNext.BridgingInputs = []wire.OutPoint{shared}
+
+	setup := func(t *testing.T, nextExpected bool) (*receiverFixture, *wallet.Batch) {
+		t.Helper()
+
+		f := newReceiverFixture(t)
+		f.expectRecord(testutil.NewBatchWithCancel(t, specN))
+
+		next := testutil.NewBatchWithCancel(t, specNext)
+		f.bridgeHasLast(next, core.BatchStatusInProgress)
+
+		if nextExpected {
+			f.expectRecord(next)
+		}
+
+		return f, next
+	}
+
+	for name, nextExpected := range map[string]bool{
+		"N+1 not fetched yet": false, "N+1 expected here too": true,
+	} {
+		t.Run(name+": N+1 confirmed gives one BEC for N+1, no input conflict", func(t *testing.T) {
+			t.Parallel()
+
+			f, next := setup(t, nextExpected)
+
+			require.Len(t, f.feed(testutil.IndexerTx(next.Tx, next, settleHeight)), 1)
+
+			claims := f.tick()
+			require.Empty(t, claims.BatchExecutionFailedClaims)
+			require.Len(t, claims.BatchExecutedClaims, 1)
+
+			nextTxID := next.TxHash()
+			require.Equal(t, nextTxID[:], claims.BatchExecutedClaims[0].ObservedTransactionHash)
+			require.Zero(t, f.alerts[telemetry.BitcoinAlertBatchInputConflict])
+		})
+	}
+
+	t.Run("a foreign spend of F of N+1 and the shared input: one BEFC for N+1", func(t *testing.T) {
+		t.Parallel()
+
+		f, next := setup(t, false)
+
+		require.Len(t, f.feed(spendOf(next, settleHeight, []wire.OutPoint{shared, specNext.FeeInput},
+			testutil.Receiver(t, 40, 900_000))), 1)
+
+		claims := f.tick()
+		require.Empty(t, claims.BatchExecutedClaims)
+		require.Len(t, claims.BatchExecutionFailedClaims, 1)
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertBatchConflictingSpend])
+		require.Zero(t, f.alerts[telemetry.BitcoinAlertBatchInputConflict])
+	})
+
+	t.Run("a foreign spend of the shared input only: an input conflict with N+1, no claim", func(t *testing.T) {
+		t.Parallel()
+
+		f, next := setup(t, false)
+
+		require.Len(t, f.feed(spendOf(next, settleHeight, []wire.OutPoint{shared}, testutil.Receiver(t, 40, 900_000))), 1)
+		requireNoBatchClaims(t, f.tick())
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertBatchInputConflict])
+	})
+
+	t.Run("N still in progress on the bridge: the conflict with N is reported", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		b := testutil.NewBatchWithCancel(t, specN)
+		f.expectRecord(b)
+		f.bridgeHasLast(b, core.BatchStatusInProgress)
+
+		require.Len(t, f.feed(spendOf(b, settleHeight, []wire.OutPoint{shared}, testutil.Receiver(t, 40, 900_000))), 1)
+		requireNoBatchClaims(t, f.tick())
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertBatchInputConflict])
+		require.Len(t, f.expectedLeft(), 1)
+	})
+
+	t.Run("the bridge cannot be asked: the conflict is deferred, not handled", func(t *testing.T) {
+		t.Parallel()
+
+		f, next := setup(t, false)
+		f.resolver.err = errors.New("bridge down")
+
+		require.Empty(t, f.feed(testutil.IndexerTx(next.Tx, next, settleHeight)))
+		require.Zero(t, f.alerts[telemetry.BitcoinAlertBatchInputConflict])
+	})
+}

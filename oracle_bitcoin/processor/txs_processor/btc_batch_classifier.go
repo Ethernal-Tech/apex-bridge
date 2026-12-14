@@ -115,21 +115,100 @@ func (c *classifier) upgradeLegacy(b *inFlightBatch) *inFlightBatch {
 	return upgraded
 }
 
-// unsettledTouchedBy returns the in-flight batch tx is or spends an input of, skipping a batch that
+// unsettledTouching returns the in-flight batches tx is or spends an input of, skipping a batch that
 // another tx settled already: a later batch may spend a bridging UTXO that the record of an earlier
 // batch held but the version that executed it did not spend.
-func (c *classifier) unsettledTouchedBy(tx *indexer.Tx) *inFlightBatch {
+func (c *classifier) unsettledTouching(tx *indexer.Tx) []*inFlightBatch {
+	var result []*inFlightBatch
+
 	for _, b := range c.inFlight {
 		if settler, settled := c.settled[b.expected.Hash]; settled && settler != tx.TxID {
 			continue
 		}
 
 		if b.touchedBy(tx) {
-			return b
+			result = append(result, b)
 		}
 	}
 
-	return nil
+	return result
+}
+
+// matchInFlight classifies tx against the unsettled in-flight batches it touches; matched is false
+// when it settles none of them and conflicts with none the bridge still has in progress. A settlement
+// of any of them wins. A conflict that settles nothing (it spends inputs of b but not F, or pays only
+// some receivers) counts only for a batch the bridge has not moved past: when this oracle missed the
+// settlement of batch N, its expected row stays, and batch N+1 may spend a bridging input that N's
+// record held but the version that executed N did not. Such a tx is matched like any other spend
+// instead, the bridge's last batch first, so the stale row never swallows the current settlement.
+func (c *classifier) matchInFlight(
+	btcTx *core.BitcoinTx, tx *indexer.Tx, txHash string,
+) (*core.BitcoinTx, outcome, error, bool) {
+	var conflicts []*inFlightBatch
+
+	kinds := map[*inFlightBatch]settlement{}
+
+	for _, b := range c.unsettledTouching(tx) {
+		if b.batch == nil {
+			// a row without its record is matched by txid and tag only
+			result, out, err := c.settle(btcTx, tx, txHash, b)
+
+			return result, out, err, true
+		}
+
+		kind, err := c.kindOf(tx, b)
+		if err != nil {
+			c.r.logger.Warn("Failed to tell the required fee input of a batch, deferring the tx",
+				"txHash", txHash, "batchId", b.id, "err", err)
+
+			return btcTx, outcomeDeferred, nil, true
+		}
+
+		switch kind {
+		case settledExecuted, settledCancelled, settledForeign:
+			result, out, err := c.claimSettlement(btcTx, tx, txHash, b, kind)
+
+			return result, out, err, true
+		default:
+			conflicts = append(conflicts, b)
+			kinds[b] = kind
+		}
+	}
+
+	if len(conflicts) == 0 {
+		return btcTx, outcomeIgnored, nil, false
+	}
+
+	last, err := c.last()
+	if err != nil {
+		c.r.logger.Warn("Failed to look up the bridge's last batch, deferring a tx that conflicts with a batch",
+			"txHash", txHash, "err", err)
+
+		return btcTx, outcomeDeferred, nil, true
+	}
+
+	for _, b := range conflicts {
+		if !movedPast(last, b) {
+			result, out, err := c.claimSettlement(btcTx, tx, txHash, b, kinds[b]) // an alert, no claim
+
+			return result, out, err, true
+		}
+
+		c.r.logger.Info("A tx conflicts with an expected batch the bridge has settled already, matching it "+
+			"like any other spend", "txHash", txHash, "batchId", b.id)
+	}
+
+	return btcTx, outcomeIgnored, nil, false
+}
+
+// movedPast reports whether the bridge no longer has b in progress: its last batch is a later one, or
+// b itself with a final status. Without an answer about the last batch, b counts as in progress.
+func movedPast(last *lastBatch, b *inFlightBatch) bool {
+	if last == nil || last.b == nil {
+		return false
+	}
+
+	return last.b.id > b.id || (last.b.id == b.id && last.lookup.Status != core.BatchStatusInProgress)
 }
 
 // last asks the bridge for its last batch once per classifier call.
