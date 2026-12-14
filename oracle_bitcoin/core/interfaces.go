@@ -11,11 +11,21 @@ type BitcoinChainObserver interface {
 	Start() error
 	Dispose() error
 	GetConfig() *oCore.BitcoinChainConfig
+	// SetFatalErrorHook sets the function called once when the chain's indexer stops with a fatal
+	// error (a deep reorg or an inconsistency between the node and the stored state). Call it
+	// before Start.
+	SetFatalErrorHook(hook func(chainID string, err error))
 }
 
 type Oracle interface {
 	Start() error
 	Dispose() error
+	// ErrorCh delivers the fatal error that stopped the oracle: an indexer of one of its chains
+	// stopped with a fatal error, and the oracle stopped processing txs and submitting blocks. The
+	// wiring of the validator components must consume it and fail the validator process: the oracle
+	// does not recover by itself, an operator has to step in. The channel is buffered and never
+	// closed; only the first fatal error is delivered.
+	ErrorCh() <-chan error
 }
 
 type BitcoinTxsDB interface {

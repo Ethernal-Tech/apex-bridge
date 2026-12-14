@@ -21,6 +21,16 @@ const syncerStartRetryDelay = 5 * time.Second
 // nodeSource is the node the indexer follows. *provider.BitcoindClient implements it.
 type nodeSource = indexer.ChainSource
 
+// blockSyncer is the part of *indexer.BlockSyncer the observer drives; tests replace it.
+type blockSyncer interface {
+	Sync() error
+	Close() error
+	ErrorCh() <-chan error
+	AlertCh() <-chan error
+}
+
+var _ blockSyncer = (*indexer.BlockSyncer)(nil)
+
 // BitcoinChainObserverImpl runs the bitcoin-infrastructure indexer on the bridging and fee
 // addresses of a chain and hands every confirmed tx to the txs receiver. A watchdog restarts the
 // indexer when it stops making progress. The indexer database is owned by the caller (the batcher
@@ -35,12 +45,13 @@ type BitcoinChainObserverImpl struct {
 	logger              hclog.Logger
 
 	blockHook func(chainID string, confirmedHeight int64)
+	fatalHook func(chainID string, err error)
 
 	outboxMu sync.Mutex
 
 	mu       sync.Mutex
 	source   nodeSource
-	syncer   *indexer.BlockSyncer
+	syncer   blockSyncer
 	disposed bool
 	closedCh chan struct{}
 	// lastHeight is the latest confirmed height the watchdog saw.
@@ -168,7 +179,7 @@ func (bo *BitcoinChainObserverImpl) indexerConfig() indexer.BlockIndexerConfig {
 	}
 }
 
-func (bo *BitcoinChainObserverImpl) newSyncer() (*indexer.BlockSyncer, error) {
+func (bo *BitcoinChainObserverImpl) newSyncer() (blockSyncer, error) {
 	blockIndexer, err := indexer.NewBlockIndexer(
 		bo.indexerConfig(), bo.indexerDB, bo.confirmedBlockHandler, bo.indexerLogger.Named("block_indexer"))
 	if err != nil {
@@ -183,21 +194,21 @@ func (bo *BitcoinChainObserverImpl) newSyncer() (*indexer.BlockSyncer, error) {
 		source, blockIndexer, indexer.BlockSyncerConfig{}, nil, bo.indexerLogger.Named("block_syncer")), nil
 }
 
-func (bo *BitcoinChainObserverImpl) setSyncer(syncer *indexer.BlockSyncer) {
+func (bo *BitcoinChainObserverImpl) setSyncer(syncer blockSyncer) {
 	bo.mu.Lock()
 	defer bo.mu.Unlock()
 
 	bo.syncer = syncer
 }
 
-func (bo *BitcoinChainObserverImpl) currentSyncer() *indexer.BlockSyncer {
+func (bo *BitcoinChainObserverImpl) currentSyncer() blockSyncer {
 	bo.mu.Lock()
 	defer bo.mu.Unlock()
 
 	return bo.syncer
 }
 
-func (bo *BitcoinChainObserverImpl) startSyncer(syncer *indexer.BlockSyncer) {
+func (bo *BitcoinChainObserverImpl) startSyncer(syncer blockSyncer) {
 	_ = common.RetryForever(bo.ctx, syncerStartRetryDelay, func(context.Context) error {
 		select {
 		case <-bo.closedCh:
@@ -235,9 +246,21 @@ func (bo *BitcoinChainObserverImpl) SetBlockHook(hook func(chainID string, confi
 	bo.blockHook = hook
 }
 
+// SetFatalErrorHook sets the function called once when the indexer stops with a fatal error. The
+// owner of the observer uses it to stop everything that relies on the indexer. Call it before Start.
+func (bo *BitcoinChainObserverImpl) SetFatalErrorHook(hook func(chainID string, err error)) {
+	bo.fatalHook = hook
+}
+
 func (bo *BitcoinChainObserverImpl) processOutbox() error {
 	bo.outboxMu.Lock()
 	defer bo.outboxMu.Unlock()
+
+	// the owner stopped (shutdown or a fatal indexer error): nothing more is handed over. The txs
+	// stay in the outbox and are offered again after a restart.
+	if bo.ctx.Err() != nil {
+		return nil
+	}
 
 	txs, err := bo.indexerDB.GetUnprocessedConfirmedTxs(0)
 	if err != nil {
@@ -283,8 +306,8 @@ func (bo *BitcoinChainObserverImpl) processOutbox() error {
 	return nil
 }
 
-// watch forwards the alerts of the syncer, stops on its fatal error and restarts it when it
-// stalls.
+// watch forwards the alerts of the syncer, stops on its fatal error (and reports it to the fatal
+// error hook) and restarts it when it stalls.
 func (bo *BitcoinChainObserverImpl) watch() {
 	interval := bo.config.RestartSyncerPullCheck
 	if interval <= 0 {
@@ -304,6 +327,10 @@ func (bo *BitcoinChainObserverImpl) watch() {
 			// stored state. Restarting it would only fail again, an operator has to step in.
 			bo.logger.Error("CRITICAL ALERT: the bitcoin indexer stopped with a fatal error",
 				"alert", "critical", "chainID", bo.config.ChainID, "err", err)
+
+			if bo.fatalHook != nil {
+				bo.fatalHook(bo.config.ChainID, err)
+			}
 
 			return
 		case err := <-syncer.AlertCh():

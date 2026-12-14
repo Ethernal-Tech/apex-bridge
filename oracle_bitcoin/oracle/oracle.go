@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/eth"
@@ -23,7 +24,12 @@ import (
 )
 
 type OracleImpl struct {
+	// ctx is derived from the context passed to NewBitcoinOracle; every component of the oracle runs
+	// on it, and cancel stops them all (on a fatal indexer error or on Dispose).
 	ctx                      context.Context
+	cancel                   context.CancelFunc
+	errorCh                  chan error
+	fatalOnce                sync.Once
 	appConfig                *oCore.AppConfig
 	bitcoinTxsProcessor      oCore.TxsProcessor
 	expectedTxsFetcher       oCore.ExpectedTxsFetcher
@@ -36,7 +42,8 @@ var _ core.Oracle = (*OracleImpl)(nil)
 
 // NewBitcoinOracle builds the oracle of the Bitcoin chains of the app config. indexerDbs holds the
 // open indexer database of every chain; the caller owns them (the batcher reads the same ones) and
-// closes them after Dispose.
+// closes them after Dispose. The oracle stops itself on a fatal indexer error and reports it on
+// ErrorCh.
 func NewBitcoinOracle(
 	ctx context.Context,
 	boltDB *bbolt.DB,
@@ -55,6 +62,17 @@ func NewBitcoinOracle(
 			return nil, err
 		}
 	}
+
+	// every component runs on the oracle's own context, so a fatal indexer error stops them all
+	ctx, cancel := context.WithCancel(ctx)
+
+	built := false
+
+	defer func() {
+		if !built {
+			cancel()
+		}
+	}()
 
 	db := &databaseaccess.BBoltDatabase{}
 	db.Init(boltDB, appConfig, typeRegister)
@@ -166,8 +184,12 @@ func NewBitcoinOracle(
 		bitcoinChainObservers = append(bitcoinChainObservers, bitcoinChainObserver)
 	}
 
+	built = true
+
 	return &OracleImpl{
 		ctx:                      ctx,
+		cancel:                   cancel,
+		errorCh:                  make(chan error, 1),
 		appConfig:                appConfig,
 		bitcoinChainObservers:    bitcoinChainObservers,
 		confirmedBlockSubmitters: confirmedBlockSubmitters,
@@ -200,6 +222,8 @@ func (o *OracleImpl) Start() error {
 	}
 
 	for _, bitcoinChainObserver := range o.bitcoinChainObservers {
+		bitcoinChainObserver.SetFatalErrorHook(o.stopOnFatalError)
+
 		if err := bitcoinChainObserver.Start(); err != nil {
 			return fmt.Errorf("failed to start bitcoin chain observer for %s: %w",
 				bitcoinChainObserver.GetConfig().ChainID, err)
@@ -211,7 +235,31 @@ func (o *OracleImpl) Start() error {
 	return nil
 }
 
+// ErrorCh implements core.Oracle.
+func (o *OracleImpl) ErrorCh() <-chan error {
+	return o.errorCh
+}
+
+// stopOnFatalError stops the whole oracle when the indexer of a chain stopped with a fatal error:
+// the confirmed view the oracle works from may be wrong, so it must not process txs nor submit
+// blocks any more. The error goes to ErrorCh for the owner of the oracle.
+func (o *OracleImpl) stopOnFatalError(chainID string, err error) {
+	o.logger.Error("CRITICAL ALERT: stopping the bitcoin oracle after a fatal indexer error",
+		"alert", "critical", "chainID", chainID, "err", err)
+
+	o.cancel()
+
+	// the first fatal error is enough to stop the validator; the buffer of one never blocks the send
+	o.fatalOnce.Do(func() {
+		o.errorCh <- fmt.Errorf("bitcoin indexer of chain %s stopped with a fatal error: %w", chainID, err)
+	})
+}
+
 func (o *OracleImpl) Dispose() error {
+	// stop the processor, the expected txs fetcher and the block submitters; a no-op after a fatal
+	// stop
+	o.cancel()
+
 	errs := make([]error, 0)
 
 	for _, bitcoinChainObserver := range o.bitcoinChainObservers {
