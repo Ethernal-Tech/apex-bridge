@@ -2,7 +2,11 @@ package chain
 
 import (
 	"bytes"
+	"context"
+	"fmt"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
 	"github.com/Ethernal-Tech/apex-bridge/common"
@@ -70,4 +74,128 @@ func TestObserverStartDoesNotLogCredentials(t *testing.T) {
 		require.Contains(t, buf.String(), "Starting bitcoin chain observer")
 		require.NotContains(t, buf.String(), "SECRET", "json=%v", json)
 	}
+}
+
+// fakeSyncer stands in for the indexer's block syncer: the test sends its fatal error.
+type fakeSyncer struct {
+	errCh   chan error
+	alertCh chan error
+}
+
+func newFakeSyncer() *fakeSyncer {
+	return &fakeSyncer{errCh: make(chan error, 1), alertCh: make(chan error, 1)}
+}
+
+func (s *fakeSyncer) Sync() error           { return nil }
+func (s *fakeSyncer) Close() error          { return nil }
+func (s *fakeSyncer) ErrorCh() <-chan error { return s.errCh }
+func (s *fakeSyncer) AlertCh() <-chan error { return s.alertCh }
+
+func newTestObserver(
+	t *testing.T, ctx context.Context, receiver core.BitcoinTxsReceiver, indexerDB indexer.Database,
+) *BitcoinChainObserverImpl {
+	t.Helper()
+
+	addrs := testutil.NewTestAddresses(t)
+	cfg := testutil.NewTestAppConfig(t, addrs).BitcoinChains[common.ChainIDStrBitcoin]
+	// the watchdog must not fire in a test: it would ask the node for its tip
+	cfg.RestartSyncerPullCheck = time.Hour
+
+	observer, err := NewBitcoinChainObserver(
+		ctx, cfg, []string{addrs.Bridge}, receiver, indexerDB, hclog.NewNullLogger(), hclog.NewNullLogger())
+	require.NoError(t, err)
+
+	return observer
+}
+
+// AD-1307: a fatal error of the syncer (a deep reorg, an inconsistency between the node and the
+// stored state) reaches the fatal error hook, so the owner of the observer can stop.
+func TestWatchReportsTheFatalSyncerError(t *testing.T) {
+	t.Parallel()
+
+	observer := newTestObserver(t, t.Context(), &core.BitcoinTxsReceiverMock{}, nil)
+
+	type fatal struct {
+		chainID string
+		err     error
+	}
+
+	reported := make(chan fatal, 2)
+
+	observer.SetFatalErrorHook(func(chainID string, err error) { reported <- fatal{chainID, err} })
+
+	syncer := newFakeSyncer()
+	observer.setSyncer(syncer)
+
+	watchDone := make(chan struct{})
+
+	go func() {
+		defer close(watchDone)
+
+		observer.watch()
+	}()
+
+	fatalErr := fmt.Errorf("%w: deep reorg", indexer.ErrBlockIndexerFatal)
+	syncer.errCh <- fatalErr
+
+	select {
+	case got := <-reported:
+		require.Equal(t, common.ChainIDStrBitcoin, got.chainID)
+		require.ErrorIs(t, got.err, indexer.ErrBlockIndexerFatal)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the fatal syncer error did not reach the hook")
+	}
+
+	select {
+	case <-watchDone:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "watch did not return after the fatal syncer error")
+	}
+
+	require.Empty(t, reported, "the hook is called once")
+	require.NoError(t, observer.Dispose())
+	require.NoError(t, observer.Dispose())
+}
+
+// outboxDB is an indexer database whose outbox always holds one tx.
+type outboxDB struct {
+	indexer.Database
+}
+
+func (outboxDB) GetUnprocessedConfirmedTxs(int) ([]*indexer.Tx, error) {
+	return []*indexer.Tx{testutil.NewTestTx(1, 10, nil, nil)}, nil
+}
+
+func (outboxDB) GetLatestConfirmedPoint() (*indexer.BlockPoint, error) {
+	return &indexer.BlockPoint{Height: 10}, nil
+}
+
+func (outboxDB) MarkConfirmedTxsProcessed([]*indexer.Tx) error { return nil }
+
+// AD-1307: once the owner's context is cancelled (the oracle stopped after a fatal indexer error),
+// the observer hands no more txs to the receiver, also when another chain's syncer goes on.
+func TestProcessOutboxStopsWhenTheContextIsCancelled(t *testing.T) {
+	t.Parallel()
+
+	var calls atomic.Int32
+
+	receiver := &core.BitcoinTxsReceiverMock{
+		NewUnprocessedTxsFn: func(_ string, txs []*indexer.Tx) ([]*indexer.Tx, error) {
+			calls.Add(1)
+
+			return txs, nil
+		},
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	observer := newTestObserver(t, ctx, receiver, outboxDB{})
+
+	require.NoError(t, observer.processOutbox())
+	require.Equal(t, int32(1), calls.Load())
+
+	cancel()
+
+	require.NoError(t, observer.processOutbox())
+	require.NoError(t, observer.confirmedBlockHandler(&indexer.Block{Height: 11}, nil))
+	require.Equal(t, int32(1), calls.Load(), "no tx is handed over after the stop")
 }
