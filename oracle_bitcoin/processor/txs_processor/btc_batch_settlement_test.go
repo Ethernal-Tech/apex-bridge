@@ -145,10 +145,14 @@ func TestSettlementOf(t *testing.T) {
 		require.Equal(t, tc.want, settlementOf(tc.tx, b, 4, f), tc.name)
 	}
 
-	// F unknown: only a version that spends a fee input settles (executed); nothing fails the batch
-	require.Equal(t, settledExecuted, settlementOf(testutil.IndexerTx(v.Tx, v, settleHeight), b, 4, nil))
+	// AD-1276 (Codex round 3): F unknown: only b and cancel_b by txid settle; a version or cancel that
+	// spends a fee input of b is deferred until F is known; nothing else fails the batch
+	require.Equal(t, settledExecuted, settlementOf(testutil.IndexerTx(b.Tx, b, settleHeight), b, 4, nil))
 	require.Equal(t, settledCancelled, settlementOf(testutil.IndexerTx(b.Cancel, b, settleHeight), b, 4, nil))
-	require.Equal(t, inputConflict, settlementOf(testutil.IndexerTx(v.Cancel, v, settleHeight), b, 4, nil))
+	require.Equal(t, unknownRequired, settlementOf(testutil.IndexerTx(v.Tx, v, settleHeight), b, 4, nil))
+	require.Equal(t, unknownRequired, settlementOf(testutil.IndexerTx(v.Cancel, v, settleHeight), b, 4, nil))
+	require.Equal(t, inputConflict, settlementOf(spendOf(b, settleHeight, spec.BridgingInputs,
+		append(recordReceivers(spec), skyb)...), b, 4, nil), "a version that spends no fee input cannot spend F")
 	require.Equal(t, inputConflict, settlementOf(spendOf(b, settleHeight, []wire.OutPoint{*f}, feeChange), b, 4, nil))
 }
 
@@ -1320,5 +1324,97 @@ func TestReceiverStaleExpectedBatch(t *testing.T) {
 
 		require.Empty(t, f.feed(testutil.IndexerTx(next.Tx, next, settleHeight)))
 		require.Zero(t, f.alerts[telemetry.BitcoinAlertBatchInputConflict])
+	})
+}
+
+// AD-1276 (Codex round 3): with F unknown, a version that spends only a top-up fee input may still be
+// followed by a version that spends F and pays the same receivers: it is deferred, never a BEC.
+func TestReceiverUnknownFVersionDeferred(t *testing.T) {
+	t.Parallel()
+
+	topUp := wire.OutPoint{Hash: chainhash.Hash{0xfa}, Index: 0}
+	spec := testutil.DefaultBatchSpec(t, 4)
+	spec.ExtraFeeInputs = []wire.OutPoint{topUp}
+	skyb := wire.NewTxOut(0, txbuilder.BatchTagScript(4))
+
+	// creators of the fee inputs not in the indexer store: F unknown
+	topUpOnly := func(b *wallet.Batch) *indexer.Tx {
+		return spendOf(b, settleHeight, append([]wire.OutPoint{topUp}, spec.BridgingInputs...),
+			append(recordReceivers(spec), skyb)...)
+	}
+
+	t.Run("an exact-payout SKYB spending only a top-up: deferred, no BEC; b by txid: BEC", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		b := testutil.NewBatchWithCancel(t, spec)
+		f.expectRecord(b)
+
+		tx := topUpOnly(b)
+		require.Empty(t, f.feed(tx))
+		require.Nil(t, f.processed(tx))
+		requireNoBatchClaims(t, f.tick())
+		require.Len(t, f.expectedLeft(), 1)
+
+		bTx := testutil.IndexerTx(b.Tx, b, settleHeight+1)
+		require.Len(t, f.feed(bTx), 1)
+
+		claims := f.tick()
+		require.Len(t, claims.BatchExecutedClaims, 1)
+		require.Empty(t, claims.BatchExecutionFailedClaims)
+
+		bTxID := b.TxHash()
+		require.Equal(t, bTxID[:], claims.BatchExecutedClaims[0].ObservedTransactionHash)
+	})
+
+	t.Run("cancel_b by txid: BEFC", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		b := testutil.NewBatchWithCancel(t, spec)
+		f.expectRecord(b)
+
+		require.Len(t, f.feed(testutil.IndexerTx(b.Cancel, b, settleHeight)), 1)
+
+		claims := f.tick()
+		require.Len(t, claims.BatchExecutionFailedClaims, 1)
+		require.Empty(t, claims.BatchExecutedClaims)
+	})
+
+	t.Run("the same as the bridge's last batch: deferred", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		b := testutil.NewBatchWithCancel(t, spec)
+		f.bridgeHasLast(b, core.BatchStatusInProgress)
+
+		tx := topUpOnly(b)
+		require.Empty(t, f.feed(tx))
+		require.Nil(t, f.processed(tx))
+		requireNoBatchClaims(t, f.tick())
+	})
+
+	t.Run("once F is known: the top-up-only version is an input conflict, the F version executes", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		b := testutil.NewBatchWithCancel(t, spec)
+		f.expectRecord(b)
+
+		tx := topUpOnly(b)
+		require.Empty(t, f.feed(tx))
+
+		// the indexer store now has the creators: F is the fee change of the settlement of batch 3
+		f.lookup[spec.FeeInput.Hash] = &indexer.Tx{TxID: spec.FeeInput.Hash, Height: 50,
+			Outputs: []indexer.TxOutput{{PkScript: txbuilder.CancelTagScript(3)}}}
+		f.lookup[topUp.Hash] = &indexer.Tx{TxID: topUp.Hash, Height: 10}
+
+		require.Len(t, f.feed(tx), 1)
+		requireNoBatchClaims(t, f.tick())
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertBatchInputConflict])
+
+		v := version(t, spec)
+		require.Len(t, f.feed(testutil.IndexerTx(v.Tx, v, settleHeight+1)), 1)
+		require.Len(t, f.tick().BatchExecutedClaims, 1)
 	})
 }

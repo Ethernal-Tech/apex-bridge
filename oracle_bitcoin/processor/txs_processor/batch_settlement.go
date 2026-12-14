@@ -52,6 +52,10 @@ const (
 	// inputConflict: the tx spends inputs of b but not F. A version of b that does not spend those
 	// inputs may still confirm, so this proves nothing: critical alert only.
 	inputConflict
+	// unknownRequired: a version or a cancel of b (by its tag) that spends a fee input of b while F is
+	// unknown. Whether it spends F cannot be told: it settles nothing yet and is deferred, to be
+	// classified again once F is known.
+	unknownRequired
 )
 
 func (s settlement) String() string {
@@ -68,6 +72,8 @@ func (s settlement) String() string {
 		return "foreign spend of the required fee input that pays a receiver of the batch"
 	case inputConflict:
 		return "spend of other inputs of the batch"
+	case unknownRequired:
+		return "version or cancel of the batch while its required fee input is unknown"
 	default:
 		return fmt.Sprintf("settlement(%d)", int(s))
 	}
@@ -127,10 +133,13 @@ func (b *inFlightBatch) touchedBy(tx *indexer.Tx) bool {
 //     the oldest of all fee UTXOs, so it is the oldest of the record's fee inputs too.
 //
 // It returns nil when F cannot be told (a tx is not in the indexer store, or no input matches, or
-// two match). A nil F is safe: only liveness is lost. Without F no spend proves that every version
-// of b is dead, so settlementOf fails nothing on it (inputConflict, an alert): only b, cancel_b by
-// txid, or a version that spends a fee input of b settles it. The batch stays IN_PROGRESS, which
-// never pays anyone twice.
+// two match). A nil F is safe: only liveness is lost. With F unknown only b and cancel_b, matched by
+// their exact txids, settle the batch. A version or a cancel of b that spends a fee input of b is
+// deferred (unknownRequired) and classified again once F is known: the fee inputs besides F (top-ups)
+// may differ between versions, so a version that spends only a top-up does not exclude one that
+// spends F and pays the same receivers again. Meanwhile it holds the confirmed blocks of the chain
+// (block_waits_for_tx). Any other spend fails nothing (inputConflict, an alert). The batch stays
+// IN_PROGRESS, which never pays anyone twice.
 func requiredFeeInput(b *wallet.Batch, id uint64, lookup core.TxLookup) (*wire.OutPoint, error) {
 	var fees []wire.OutPoint
 
@@ -226,9 +235,9 @@ func olderOutPoint(ha int64, a wire.OutPoint, hb int64, b wire.OutPoint) bool {
 // consolidation record has no receivers: a SKYB version of it pays none and executes it, an untagged
 // spend of f is settledForeign (nobody can be paid twice, and no version can confirm any more).
 //
-// When f is unknown, a version that spends a fee input of b is still taken as executed (a BEC for a
-// confirmed payout of the same receivers cannot pay anyone twice), but nothing else fails the batch:
-// without f, no spend proves that every version is dead.
+// When f is unknown, only b and cancel_b by their exact txids settle the batch. A version or a cancel
+// of b that spends a fee input of b is unknownRequired (deferred until f is known); any other spend is
+// inputConflict: without f, no spend proves that every version is dead or that no other one confirms.
 func settlementOf(tx *indexer.Tx, batch *wallet.Batch, id uint64, f *wire.OutPoint) settlement {
 	switch {
 	case tx.TxID == core.Hash(batch.TxHash()):
@@ -251,8 +260,8 @@ func settlementOf(tx *indexer.Tx, batch *wallet.Batch, id uint64, f *wire.OutPoi
 	isCancel := tags.onlyCancel(id) && len(payouts) == 0
 
 	switch {
-	case f == nil && isVersion && spendsAnyInput(tx, feeInputs(batch)):
-		return settledExecuted
+	case f == nil && (isVersion || isCancel) && spendsAnyInput(tx, feeInputs(batch)):
+		return unknownRequired
 	case f == nil || !spendsOutPoint(tx, *f):
 		return inputConflict
 	case isVersion:

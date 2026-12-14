@@ -196,6 +196,10 @@ func (c *classifier) matchInFlight(
 
 	for _, b := range conflicts {
 		if !movedPast(last, b) {
+			if kinds[b] == unknownRequired {
+				return c.deferUnknownRequired(btcTx, txHash, b), outcomeDeferred, nil, true
+			}
+
 			result, out, err := c.claimSettlement(btcTx, tx, txHash, b, kinds[b]) // an alert, no claim
 
 			return result, out, err, true
@@ -206,6 +210,15 @@ func (c *classifier) matchInFlight(
 	}
 
 	return btcTx, outcomeIgnored, nil, false
+}
+
+// deferUnknownRequired keeps a version or cancel of b in the outbox while F of b is unknown.
+func (c *classifier) deferUnknownRequired(btcTx *core.BitcoinTx, txHash string, b *inFlightBatch) *core.BitcoinTx {
+	c.r.logger.Warn("A version or cancel of a batch whose required fee input is unknown, deferring it: only "+
+		"the batch and its cancel by txid settle it until the input is known",
+		"txHash", txHash, "batchId", b.id)
+
+	return btcTx
 }
 
 // movedPast reports whether the bridge no longer has b in progress: its last batch is a later one, or
@@ -460,6 +473,18 @@ func (c *classifier) settleLast(
 	kind, err := c.kindOf(tx, b)
 	if err != nil {
 		return btcTx, outcomeDeferred, nil //nolint:nilerr // the indexer store is asked again with the tx
+	}
+
+	if kind == unknownRequired {
+		if last.lookup.Status == core.BatchStatusInProgress {
+			return c.deferUnknownRequired(btcTx, txHash, b), outcomeDeferred, nil
+		}
+
+		// the bridge settled the batch already: nothing is claimed for a version or cancel of it
+		c.r.logger.Info("A version or cancel of the last batch, which the bridge has settled, nothing to claim",
+			"txHash", txHash, "batchId", b.id, "status", last.lookup.Status)
+
+		return btcTx, outcomeIgnored, nil
 	}
 
 	settlesIt := kind == settledExecuted || kind == settledCancelled || kind == settledForeign
