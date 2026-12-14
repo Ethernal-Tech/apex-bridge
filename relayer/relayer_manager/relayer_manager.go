@@ -22,11 +22,22 @@ import (
 
 const telemetryCloseTimeout = 5 * time.Second
 
+// telemetryService is the part of telemetry.Telemetry the manager uses.
+type telemetryService interface {
+	Start() error
+	Close(ctx context.Context) error
+	IsEnabled() bool
+}
+
+var _ telemetryService = (*telemetry.Telemetry)(nil)
+
 type RelayerManagerImpl struct {
 	config          *core.RelayerManagerConfiguration
 	cardanoRelayers []core.Relayer
 	operations      map[string]core.ChainOperations
-	telemetry       *telemetry.Telemetry
+	// dbs are the relayer databases, closed when Start fails
+	dbs             []core.Database
+	telemetry       telemetryService
 	telemetryWorker *TelemetryWorker
 	cancelCtx       context.CancelFunc
 	logger          hclog.Logger
@@ -63,9 +74,12 @@ func NewRelayerManager(
 		return nil, fmt.Errorf("error while RetryForever of GetAllRegisteredChains. err: %w", err)
 	}
 
-	var operations map[string]core.ChainOperations
+	var (
+		operations map[string]core.ChainOperations
+		dbs        []core.Database
+	)
 
-	relayers, operations, config.Chains, err = getRelayersAndConfigurations(
+	relayers, operations, dbs, config.Chains, err = getRelayersAndConfigurations(
 		bridgeSmartContract, allRegisteredChains, config, logger)
 	if err != nil {
 		return nil, err
@@ -84,6 +98,7 @@ func NewRelayerManager(
 		config:          config,
 		cardanoRelayers: relayers,
 		operations:      operations,
+		dbs:             dbs,
 		telemetry:       telemetry.NewTelemetry(config.Telemetry, logger.Named("telemetry")),
 		telemetryWorker: NewTelemetryWorker(
 			operations, config.Telemetry.PullTime, logger.Named("telemetry_worker")),
@@ -95,15 +110,24 @@ func (rm *RelayerManagerImpl) Start() error {
 	ctx, cancelCtx := context.WithCancel(context.Background())
 	rm.cancelCtx = cancelCtx
 
+	// telemetry starts before any relayer: the caller does not call Stop after a failed Start, so
+	// a failure here must leave nothing running and release the chain operations (the Bitcoin
+	// submission store) and the relayer databases
+	if rm.telemetry.IsEnabled() {
+		if err := rm.telemetry.Start(); err != nil {
+			cancelCtx()
+			rm.closeTelemetry()
+			closeChainResources(rm.operations, rm.dbs, rm.logger)
+
+			return fmt.Errorf("failed to start telemetry. err: %w", err)
+		}
+	}
+
 	for _, r := range rm.cardanoRelayers {
 		go r.Start(ctx)
 	}
 
 	if rm.telemetry.IsEnabled() {
-		if err := rm.telemetry.Start(); err != nil {
-			return fmt.Errorf("failed to start telemetry. err: %w", err)
-		}
-
 		go rm.telemetryWorker.Start(ctx)
 	}
 
@@ -114,17 +138,22 @@ func (rm *RelayerManagerImpl) Stop() error {
 	rm.cancelCtx()
 
 	closeOperations(rm.operations, rm.logger)
-
-	if rm.telemetry.IsEnabled() {
-		ctx, cancelCtx := context.WithTimeout(context.Background(), telemetryCloseTimeout)
-		defer cancelCtx()
-
-		if err := rm.telemetry.Close(ctx); err != nil {
-			rm.logger.Error("failed to close telemetry", "err", err)
-		}
-	}
+	rm.closeTelemetry()
 
 	return nil
+}
+
+func (rm *RelayerManagerImpl) closeTelemetry() {
+	if !rm.telemetry.IsEnabled() {
+		return
+	}
+
+	ctx, cancelCtx := context.WithTimeout(context.Background(), telemetryCloseTimeout)
+	defer cancelCtx()
+
+	if err := rm.telemetry.Close(ctx); err != nil {
+		rm.logger.Error("failed to close telemetry", "err", err)
+	}
 }
 
 func LoadConfig(path string) (*core.RelayerManagerConfiguration, error) {
@@ -149,13 +178,14 @@ func getRelayersAndConfigurations(
 	allRegisteredChains []eth.Chain,
 	config *core.RelayerManagerConfiguration,
 	logger hclog.Logger,
-) ([]core.Relayer, map[string]core.ChainOperations, map[string]core.ChainConfig, error) {
+) ([]core.Relayer, map[string]core.ChainOperations, []core.Database, map[string]core.ChainConfig, error) {
 	logger.Debug("done GetAllRegisteredChains", "allRegisteredChains", allRegisteredChains)
 
 	relayers := make([]core.Relayer, 0, len(allRegisteredChains))
 	allOperations := make(map[string]core.ChainOperations, len(allRegisteredChains))
 	newChainsConfigs := make(map[string]core.ChainConfig, len(allRegisteredChains))
-	// the relayer databases opened so far, closed with the operations when a later chain fails
+	// the relayer databases opened so far, closed with the operations when a later chain fails or
+	// Start fails
 	dbs := make([]core.Database, 0, len(allRegisteredChains))
 
 	for _, chainData := range allRegisteredChains {
@@ -175,7 +205,7 @@ func getRelayersAndConfigurations(
 		if err != nil {
 			closeChainResources(allOperations, dbs, logger)
 
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 
 		allOperations[chainID] = operations
@@ -185,7 +215,7 @@ func getRelayersAndConfigurations(
 		if err != nil {
 			closeChainResources(allOperations, dbs, logger)
 
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 
 		dbs = append(dbs, db)
@@ -203,7 +233,7 @@ func getRelayersAndConfigurations(
 		))
 	}
 
-	return relayers, allOperations, newChainsConfigs, nil
+	return relayers, allOperations, dbs, newChainsConfigs, nil
 }
 
 // closeChainResources releases what getRelayersAndConfigurations created before it failed: the
