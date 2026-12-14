@@ -82,8 +82,29 @@ func (df *BitcoinBridgeDataFetcherImpl) FetchExpectedTx(chainID string) (*core.B
 // feat/btc-integration).
 func (df *BitcoinBridgeDataFetcherImpl) LookupBatch(chainID string, batchID uint64) (*core.BatchLookup, error) {
 	last, lastID, err := df.lastBatch(chainID)
-	if err != nil || last == nil || batchID > lastID {
-		return &core.BatchLookup{}, err // no batch at all yet, or not reached
+	if err != nil {
+		return &core.BatchLookup{}, err
+	}
+
+	return df.lookupBatch(chainID, batchID, last, lastID)
+}
+
+// LookupLastBatch is LookupBatch of the last batch of the bridge, fetched once.
+func (df *BitcoinBridgeDataFetcherImpl) LookupLastBatch(chainID string) (*core.BatchLookup, error) {
+	last, lastID, err := df.lastBatch(chainID)
+	if err != nil || last == nil {
+		return &core.BatchLookup{}, err
+	}
+
+	return df.lookupBatch(chainID, lastID, last, lastID)
+}
+
+// lookupBatch tells what the bridge knows about batchID, given its last batch (nil when it has none).
+func (df *BitcoinBridgeDataFetcherImpl) lookupBatch(
+	chainID string, batchID uint64, last *core.BridgeExpectedBitcoinTx, lastID uint64,
+) (*core.BatchLookup, error) {
+	if last == nil || batchID > lastID {
+		return &core.BatchLookup{}, nil // no batch at all yet, or not reached
 	}
 
 	status, _, err := df.bridgeSC.GetBatchStatusAndTransactions(df.ctx, chainID, batchID)
@@ -98,16 +119,6 @@ func (df *BitcoinBridgeDataFetcherImpl) LookupBatch(chainID string, batchID uint
 	}
 
 	return lookup, nil
-}
-
-// LookupLastBatch is LookupBatch of the last batch of the bridge.
-func (df *BitcoinBridgeDataFetcherImpl) LookupLastBatch(chainID string) (*core.BatchLookup, error) {
-	last, lastID, err := df.lastBatch(chainID)
-	if err != nil || last == nil {
-		return &core.BatchLookup{}, err
-	}
-
-	return df.LookupBatch(chainID, lastID)
 }
 
 // lastBatch returns the expected tx of the last batch of the bridge and its id; nil when the bridge

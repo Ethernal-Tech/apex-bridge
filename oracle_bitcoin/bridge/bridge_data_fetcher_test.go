@@ -279,4 +279,23 @@ func TestLookupBatch(t *testing.T) {
 		_, err = newFetcher(t.Context(), sc).LookupBatch(common.ChainIDStrBitcoin, 7)
 		require.Error(t, err)
 	})
+	// AD-1276: LookupLastBatch reads the last batch from the bridge once, not once more for its status
+	t.Run("last batch fetched once", func(t *testing.T) {
+		t.Parallel()
+
+		sc := newSC(lastRecord)
+		status(sc, lastID, core.BatchStatusInProgress)
+
+		got, err := newFetcher(t.Context(), sc).LookupLastBatch(common.ChainIDStrBitcoin)
+		require.NoError(t, err)
+		require.Equal(t, &core.BatchLookup{
+			Reached: true, Status: core.BatchStatusInProgress, Expected: lastExpected,
+		}, got)
+		sc.AssertNumberOfCalls(t, "GetRawTransactionFromLastBatch", 1)
+
+		sc = newSC([]byte{})
+		got, err = newFetcher(t.Context(), sc).LookupLastBatch(common.ChainIDStrBitcoin)
+		require.NoError(t, err)
+		require.Equal(t, &core.BatchLookup{}, got)
+	})
 }
