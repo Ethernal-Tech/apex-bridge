@@ -2,6 +2,8 @@ package processor
 
 import (
 	"bytes"
+	"cmp"
+	"errors"
 	"fmt"
 	"maps"
 
@@ -9,28 +11,43 @@ import (
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/txbuilder"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/wallet"
+	"github.com/btcsuite/btcd/wire/v2"
 )
 
-// Batch failure on Bitcoin (ADR-6): a Bitcoin transaction never expires, so a batch fails only when
-// a tx that conflicts with it (spends one of its inputs) is confirmed, and that tx is a cancel. The
-// oracle never derives a failure from a height or from time: until a settlement is confirmed the
-// batch stays IN_PROGRESS on the bridge, however long that takes.
+// Batch settlement on Bitcoin (ADR-6). A Bitcoin transaction never expires, so a batch never fails
+// because a height was reached or time passed. It settles only on a confirmed tx (the indexer hands
+// a tx over at depth >= ConfirmationBlockCount) that is b, or that spends the REQUIRED FEE INPUT F
+// of b: the fee input every version of b and every cancel of it spends, so at most one of them
+// can ever confirm (the batcher builds them so, see requiredFeeInput). Once F is spent, no version
+// and no cancel of b can confirm any more. Until then the batch stays IN_PROGRESS on the bridge.
+//
+// SAFETY INVARIANT: every tx the receiver sees is confirmed at depth >= ConfirmationBlockCount (the
+// block indexer stores and hands over a block only at that depth), and a reorg deeper than that is
+// fatal to the indexer (DeepReorgFatal, set by the observer). A settlement claim is final only
+// under both.
 
 // settlement is how a confirmed tx relates to a batch the bridge has in flight.
 type settlement int
 
 const (
-	// notSettlement: the tx spends no input of the batch and is not the batch.
+	// notSettlement: the tx is not b and spends no input of b.
 	notSettlement settlement = iota
-	// settledExecuted: the tx is b, or another version of b that pays the same receivers. Its
-	// confirmation executes the batch: BatchExecutedClaim.
+	// settledExecuted: b, or a version of b (SKYB of its id, the same receivers) that spends F.
+	// BatchExecutedClaim.
 	settledExecuted
-	// settledCancelled: the tx is cancel_b, or a cancel of another version of b, and spends an input
-	// of b. b can never confirm any more: BatchExecutionFailedClaim.
+	// settledCancelled: cancel_b, or a cancel of a version (SKYC of its id, no receivers) that
+	// spends F. BatchExecutionFailedClaim.
 	settledCancelled
-	// conflictingSpend: the tx spends an input of b and is none of the above. It needs a quorum of the
-	// validators' keys: critical alert, and the chain is halted.
-	conflictingSpend
+	// settledForeign: a tx that spends F and is neither a version nor a cancel of b. It needs a
+	// quorum of the fee keys. b can never confirm any more, so it failed: BatchExecutionFailedClaim
+	// and a critical alert.
+	settledForeign
+	// foreignOverlap: as settledForeign, but the tx pays one of b's receivers. A failure claim would
+	// queue that payout again and pay it twice: critical alert, no claim, the batch stays in flight.
+	foreignOverlap
+	// inputConflict: the tx spends inputs of b but not F. A version of b that does not spend those
+	// inputs may still confirm, so this proves nothing: critical alert only.
+	inputConflict
 )
 
 func (s settlement) String() string {
@@ -41,8 +58,12 @@ func (s settlement) String() string {
 		return "executed"
 	case settledCancelled:
 		return "cancelled"
-	case conflictingSpend:
-		return "conflicting"
+	case settledForeign:
+		return "foreign spend of the required fee input"
+	case foreignOverlap:
+		return "foreign spend of the required fee input that pays a receiver of the batch"
+	case inputConflict:
+		return "spend of other inputs of the batch"
 	default:
 		return fmt.Sprintf("settlement(%d)", int(s))
 	}
@@ -54,6 +75,9 @@ type inFlightBatch struct {
 	expected *core.BridgeExpectedBitcoinTx
 	batch    *wallet.Batch
 	id       uint64
+	// required is F, nil when it cannot be told (see requiredFeeInput); resolved tells it was looked for.
+	required *wire.OutPoint
+	resolved bool
 }
 
 func newInFlightBatch(expected *core.BridgeExpectedBitcoinTx) (*inFlightBatch, error) {
@@ -84,119 +108,203 @@ func newInFlightBatch(expected *core.BridgeExpectedBitcoinTx) (*inFlightBatch, e
 
 // touchedBy reports whether tx is b or spends an input of b.
 func (b *inFlightBatch) touchedBy(tx *indexer.Tx) bool {
-	return tx.TxID == b.expected.Hash || (b.batch != nil && spendsInputOf(tx, b.batch))
+	return tx.TxID == b.expected.Hash || (b.batch != nil && spendsAnyInput(tx, b.batch.Tx.TxIn))
 }
 
-// settlementOf classifies tx against the batch. Without the record only b itself is recognised.
-func (b *inFlightBatch) settlementOf(tx *indexer.Tx) settlement {
-	if b.batch == nil {
-		// without the record the tag is all there is to check besides the txid
-		if id, cancel, ok := readTags(tx).single(); tx.TxID == b.expected.Hash && ok && !cancel && id == b.id {
-			return settledExecuted
-		}
-
-		return notSettlement
-	}
-
-	return settlementOf(tx, b.batch, b.id)
-}
-
-// settlementOf classifies a confirmed tx against batch id with the record batch. The rule for what
-// settles a batch is the one of the Bitcoin batcher (isSettlementOf, which finds the spender of the
-// fee input of the previous batch), so both sides agree on which tx settled it:
-//   - b itself, or cancel_b of the record;
-//   - a version of b: it carries the SKYB tag of the id and pays the same receivers as the record
-//     (the same scripts and amounts, in any order; bridge change, fee change, the anchor and the tags
-//     are not receivers);
-//   - a cancel version: it carries the SKYC tag of the id and pays no receiver.
+// requiredFeeInput tells which fee input of the record is F, the way the batcher chooses it
+// (requiredFeeInput on the Bitcoin batcher):
+//   - a record with one fee input: that one, as every version spends F;
+//   - batch N > 1: the fee change of the tx that settled batch N-1 (a version or a cancel of it). It is
+//     the only fee output of that tx, so F is the fee input whose tx carries the SKYB or SKYC tag of
+//     N-1;
+//   - batch 1: the oldest confirmed non-coinbase fee UTXO, by (height, txid as displayed, vout). F is
+//     the oldest of all fee UTXOs, so it is the oldest of the record's fee inputs too.
 //
-// The oracle adds what the batcher gets from how it found the tx: the tx must spend an input of b
-// (every version and every cancel spends the required fee input of the batch, so they all conflict
-// with b). A tx that spends an input of b and is none of the above is a conflicting spend.
-func settlementOf(tx *indexer.Tx, batch *wallet.Batch, id uint64) settlement {
-	if tx.TxID == core.Hash(batch.TxHash()) {
-		return settledExecuted
+// It returns nil when F cannot be told (a tx is not in the indexer store, or no input matches).
+func requiredFeeInput(b *wallet.Batch, id uint64, lookup core.TxLookup) (*wire.OutPoint, error) {
+	var fees []wire.OutPoint
+
+	for i, in := range b.Tx.TxIn {
+		if b.Groups[i] == wallet.GroupFee {
+			fees = append(fees, in.PreviousOutPoint)
+		}
 	}
 
-	if !spendsInputOf(tx, batch) {
+	if len(fees) == 1 {
+		return &fees[0], nil
+	}
+
+	if lookup == nil || len(fees) == 0 {
+		return nil, nil
+	}
+
+	creators := make([]*indexer.Tx, len(fees))
+
+	for i, op := range fees {
+		tx, err := lookup.GetTx(op.Hash)
+		if errors.Is(err, indexer.ErrNotFound) {
+			return nil, nil
+		}
+
+		if err != nil {
+			return nil, fmt.Errorf("look up the tx of fee input %s: %w", op, err)
+		}
+
+		creators[i] = tx
+	}
+
+	var found *wire.OutPoint
+
+	if id > 1 {
+		for i, tx := range creators {
+			tags := readTags(tx)
+			if tags.has(id-1) && !tx.Coinbase {
+				if found != nil {
+					return nil, nil // two candidates: not the batcher's choice
+				}
+
+				found = &fees[i]
+			}
+		}
+
+		return found, nil
+	}
+
+	var oldest int = -1
+
+	for i, tx := range creators {
+		if tx.Coinbase {
+			continue
+		}
+
+		if oldest < 0 || olderOutPoint(tx.Height, fees[i], creators[oldest].Height, fees[oldest]) {
+			oldest = i
+		}
+	}
+
+	if oldest < 0 {
+		return nil, nil
+	}
+
+	return &fees[oldest], nil
+}
+
+// olderOutPoint orders like the batcher's oldestFirst: height, then the txid as displayed (the
+// bytes of the hash reversed), then the index.
+func olderOutPoint(ha int64, a wire.OutPoint, hb int64, b wire.OutPoint) bool {
+	if c := cmp.Compare(ha, hb); c != 0 {
+		return c < 0
+	}
+
+	for i := len(a.Hash) - 1; i >= 0; i-- {
+		if c := cmp.Compare(a.Hash[i], b.Hash[i]); c != 0 {
+			return c < 0
+		}
+	}
+
+	return a.Index < b.Index
+}
+
+// settlementOf classifies a confirmed tx against batch id with the record batch and its required
+// fee input f (nil when unknown). The version and cancel rules are the batcher's isSettlementOf: a
+// version carries the SKYB tag of the id and pays the same receivers as the record (the same
+// scripts and amounts, in any order; bridge change, fee change, the anchor and the tags are not
+// receivers), a cancel carries the SKYC tag and pays no receiver. A tx is a settlement only when it is
+// b or cancel_b by txid, or spends f, which is how the batcher finds the settling tx.
+//
+// When f is unknown, a version that spends a fee input of b is still taken as executed (a BEC for a
+// confirmed payout of the same receivers cannot pay anyone twice), but nothing else fails the batch:
+// without f, no spend proves that every version is dead.
+func settlementOf(tx *indexer.Tx, batch *wallet.Batch, id uint64, f *wire.OutPoint) settlement {
+	switch {
+	case tx.TxID == core.Hash(batch.TxHash()):
+		return settledExecuted
+	case batch.Cancel != nil && tx.TxID == core.Hash(batch.Cancel.TxHash()):
+		return settledCancelled
+	case !spendsAnyInput(tx, batch.Tx.TxIn):
 		return notSettlement
 	}
 
-	if batch.Cancel != nil && tx.TxID == core.Hash(batch.Cancel.TxHash()) {
-		return settledCancelled
-	}
-
-	var batchTagged, cancelTagged bool
-
-	for _, out := range tx.Outputs {
-		if tag, ok := txbuilder.ParseBatchTag(out.PkScript); ok && tag == id {
-			batchTagged = true
-		}
-
-		if tag, ok := txbuilder.ParseCancelTag(out.PkScript); ok && tag == id {
-			cancelTagged = true
-		}
-	}
-
+	tags := readTags(tx)
 	bridge, fee := batch.Bridge.PkScript(), batch.Fee.PkScript()
-
-	got := make([]payout, 0, len(tx.Outputs))
-	for _, out := range tx.Outputs {
-		got = append(got, payout{out.PkScript, out.Value})
-	}
+	payouts := payoutsOf(tx.Outputs, bridge, fee)
+	recorded := payoutsOf(wireOutputs(batch.Tx.TxOut), bridge, fee)
+	isVersion := tags.onlyBatch(id) && maps.Equal(receiverSet(payouts), receiverSet(recorded))
+	isCancel := tags.onlyCancel(id) && len(payouts) == 0
 
 	switch {
-	case batchTagged:
-		recorded := make([]payout, 0, len(batch.Tx.TxOut))
-		for _, out := range batch.Tx.TxOut {
-			recorded = append(recorded, payout{out.PkScript, out.Value})
-		}
+	case f == nil && isVersion && spendsAnyInput(tx, feeInputs(batch)):
+		return settledExecuted
+	case f == nil || !spendsOutPoint(tx, *f):
+		return inputConflict
+	case isVersion:
+		return settledExecuted
+	case isCancel:
+		return settledCancelled
+	case paysAny(payouts, recorded):
+		return foreignOverlap
+	default:
+		return settledForeign
+	}
+}
 
-		if maps.Equal(receiverSet(payoutsOf(got, bridge, fee)), receiverSet(payoutsOf(recorded, bridge, fee))) {
-			return settledExecuted
-		}
-	case cancelTagged:
-		if len(payoutsOf(got, bridge, fee)) == 0 {
-			return settledCancelled
+func feeInputs(b *wallet.Batch) []*wire.TxIn {
+	var result []*wire.TxIn
+
+	for i, in := range b.Tx.TxIn {
+		if b.Groups[i] == wallet.GroupFee {
+			result = append(result, in)
 		}
 	}
 
-	return conflictingSpend
+	return result
 }
 
-// spendsInputOf reports whether tx spends an outpoint b spends.
-func spendsInputOf(tx *indexer.Tx, b *wallet.Batch) bool {
+func spendsOutPoint(tx *indexer.Tx, op wire.OutPoint) bool {
 	for _, in := range tx.Inputs {
-		for _, bin := range b.Tx.TxIn {
-			if core.Hash(bin.PreviousOutPoint.Hash) == in.TxID && bin.PreviousOutPoint.Index == in.Vout {
-				return true
-			}
+		if core.Hash(op.Hash) == in.TxID && op.Index == in.Vout {
+			return true
 		}
 	}
 
 	return false
 }
 
-type payout struct {
-	script []byte
-	value  int64
+// spendsAnyInput reports whether tx spends an outpoint of ins.
+func spendsAnyInput(tx *indexer.Tx, ins []*wire.TxIn) bool {
+	for _, in := range ins {
+		if spendsOutPoint(tx, in.PreviousOutPoint) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func wireOutputs(outs []*wire.TxOut) []indexer.TxOutput {
+	result := make([]indexer.TxOutput, len(outs))
+	for i, out := range outs {
+		result[i] = indexer.TxOutput{Value: out.Value, PkScript: out.PkScript}
+	}
+
+	return result
 }
 
 // payoutsOf are the outputs that are neither change to the bridge, change to the fee address, the
 // anchor nor a tag: the receivers.
-func payoutsOf(outs []payout, bridge, fee []byte) []payout {
-	var result []payout
+func payoutsOf(outs []indexer.TxOutput, bridge, fee []byte) []indexer.TxOutput {
+	var result []indexer.TxOutput
 
 	for _, o := range outs {
-		if bytes.Equal(o.script, bridge) || bytes.Equal(o.script, fee) || txbuilder.IsAnchorScript(o.script) {
+		if bytes.Equal(o.PkScript, bridge) || bytes.Equal(o.PkScript, fee) || txbuilder.IsAnchorScript(o.PkScript) {
 			continue
 		}
 
-		if _, ok := txbuilder.ParseBatchTag(o.script); ok {
+		if _, ok := txbuilder.ParseBatchTag(o.PkScript); ok {
 			continue
 		}
 
-		if _, ok := txbuilder.ParseCancelTag(o.script); ok {
+		if _, ok := txbuilder.ParseCancelTag(o.PkScript); ok {
 			continue
 		}
 
@@ -206,13 +314,26 @@ func payoutsOf(outs []payout, bridge, fee []byte) []payout {
 	return result
 }
 
-func receiverSet(payouts []payout) map[string]int {
+func receiverSet(payouts []indexer.TxOutput) map[string]int {
 	set := make(map[string]int, len(payouts))
 	for _, p := range payouts {
-		set[fmt.Sprintf("%x/%d", p.script, p.value)]++
+		set[fmt.Sprintf("%x/%d", p.PkScript, p.Value)]++
 	}
 
 	return set
+}
+
+// paysAny reports whether a payout goes to the script of a recorded receiver.
+func paysAny(payouts, recorded []indexer.TxOutput) bool {
+	for _, p := range payouts {
+		for _, r := range recorded {
+			if bytes.Equal(p.PkScript, r.PkScript) {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 // txTags are the batch ids of the SKYB and the SKYC tag outputs of a tx.
@@ -249,6 +370,43 @@ func (t txTags) single() (id uint64, cancel bool, ok bool) {
 	}
 }
 
+func (t txTags) onlyBatch(id uint64) bool {
+	got, cancel, ok := t.single()
+
+	return ok && !cancel && got == id
+}
+
+func (t txTags) onlyCancel(id uint64) bool {
+	got, cancel, ok := t.single()
+
+	return ok && cancel && got == id
+}
+
+// has reports whether a tag of either kind carries id.
+func (t txTags) has(id uint64) bool {
+	for _, list := range [][]uint64{t.batch, t.cancel} {
+		for _, got := range list {
+			if got == id {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 func (t txTags) any() bool {
 	return len(t.batch)+len(t.cancel) > 0
+}
+
+// first is the id of the first tag, for logs.
+func (t txTags) first() uint64 {
+	switch {
+	case len(t.batch) > 0:
+		return t.batch[0]
+	case len(t.cancel) > 0:
+		return t.cancel[0]
+	default:
+		return 0
+	}
 }

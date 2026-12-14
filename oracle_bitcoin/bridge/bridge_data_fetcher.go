@@ -81,27 +81,9 @@ func (df *BitcoinBridgeDataFetcherImpl) FetchExpectedTx(chainID string) (*core.B
 // FAILED) and when a chain is registered (contracts of apex-bridge-smartcontracts,
 // feat/btc-integration).
 func (df *BitcoinBridgeDataFetcherImpl) LookupBatch(chainID string, batchID uint64) (*core.BatchLookup, error) {
-	lastRaw, err := df.bridgeSC.GetRawTransactionFromLastBatch(df.ctx, chainID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get the last batch: %w", err)
-	}
-
-	if len(lastRaw) == 0 {
-		return &core.BatchLookup{}, nil // no batch at all yet
-	}
-
-	last, err := ExpectedTxFromBatchRecord(chainID, lastRaw)
-	if err != nil {
-		return nil, err
-	}
-
-	lastMetadata, err := core.UnmarshalBtcMetadata[core.BatchExecutedBtcMetadata](last.Metadata)
-	if err != nil {
-		return nil, err
-	}
-
-	if batchID > lastMetadata.BatchNonceID {
-		return &core.BatchLookup{}, nil
+	last, lastID, err := df.lastBatch(chainID)
+	if err != nil || last == nil || batchID > lastID {
+		return &core.BatchLookup{}, err // no batch at all yet, or not reached
 	}
 
 	status, _, err := df.bridgeSC.GetBatchStatusAndTransactions(df.ctx, chainID, batchID)
@@ -111,11 +93,46 @@ func (df *BitcoinBridgeDataFetcherImpl) LookupBatch(chainID string, batchID uint
 
 	lookup := &core.BatchLookup{Reached: true, Status: status}
 
-	if batchID == lastMetadata.BatchNonceID {
+	if batchID == lastID {
 		lookup.Expected = last
 	}
 
 	return lookup, nil
+}
+
+// LookupLastBatch is LookupBatch of the last batch of the bridge.
+func (df *BitcoinBridgeDataFetcherImpl) LookupLastBatch(chainID string) (*core.BatchLookup, error) {
+	last, lastID, err := df.lastBatch(chainID)
+	if err != nil || last == nil {
+		return &core.BatchLookup{}, err
+	}
+
+	return df.LookupBatch(chainID, lastID)
+}
+
+// lastBatch returns the expected tx of the last batch of the bridge and its id; nil when the bridge
+// has no batch for the chain.
+func (df *BitcoinBridgeDataFetcherImpl) lastBatch(chainID string) (*core.BridgeExpectedBitcoinTx, uint64, error) {
+	lastRaw, err := df.bridgeSC.GetRawTransactionFromLastBatch(df.ctx, chainID)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to get the last batch: %w", err)
+	}
+
+	if len(lastRaw) == 0 {
+		return nil, 0, nil
+	}
+
+	last, err := ExpectedTxFromBatchRecord(chainID, lastRaw)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	metadata, err := core.UnmarshalBtcMetadata[core.BatchExecutedBtcMetadata](last.Metadata)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	return last, metadata.BatchNonceID, nil
 }
 
 // ExpectedTxFromBatchRecord builds the expected tx of a compact batch record: its Hash is the txid of

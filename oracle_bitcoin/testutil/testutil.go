@@ -272,7 +272,9 @@ func NewBatchRecord(tb testing.TB, batchID uint64, utxoSeed byte) []byte {
 type BatchSpec struct {
 	BatchID        uint64
 	BridgingInputs []wire.OutPoint
+	// FeeInput is the required fee input F; ExtraFeeInputs are top-ups the batch also spends.
 	FeeInput       wire.OutPoint
+	ExtraFeeInputs []wire.OutPoint
 	Receivers      []*wire.TxOut
 	// BridgeChange is the change back to the bridge address; the fee of b is what is left.
 	BridgeChange int64
@@ -331,20 +333,23 @@ func NewBatchWithCancel(tb testing.TB, spec BatchSpec) *wallet.Batch {
 		batch.Groups = append(batch.Groups, wallet.GroupBridging)
 	}
 
-	feeIn := wire.NewTxIn(&spec.FeeInput, nil, nil)
-	feeIn.Sequence = txbuilder.BatchSequence
+	for _, op := range append([]wire.OutPoint{spec.FeeInput}, spec.ExtraFeeInputs...) {
+		feeIn := wire.NewTxIn(&op, nil, nil)
+		feeIn.Sequence = txbuilder.BatchSequence
 
-	msg.AddTxIn(feeIn)
+		msg.AddTxIn(feeIn)
 
-	batch.Amounts = append(batch.Amounts, BatchFeeInputValue)
-	batch.Groups = append(batch.Groups, wallet.GroupFee)
+		batch.Amounts = append(batch.Amounts, BatchFeeInputValue)
+		batch.Groups = append(batch.Groups, wallet.GroupFee)
+	}
 
 	for _, out := range spec.Receivers {
 		msg.AddTxOut(wire.NewTxOut(out.Value, out.PkScript))
 	}
 
 	msg.AddTxOut(wire.NewTxOut(spec.BridgeChange, bridge.PkScript()))
-	msg.AddTxOut(wire.NewTxOut(BatchFeeInputValue-txbuilder.AnchorValue-1_000, fee.PkScript()))
+	feeIn := BatchFeeInputValue * int64(1+len(spec.ExtraFeeInputs))
+	msg.AddTxOut(wire.NewTxOut(feeIn-txbuilder.AnchorValue-1_000, fee.PkScript()))
 	msg.AddTxOut(wire.NewTxOut(txbuilder.AnchorValue, txbuilder.AnchorScript()))
 	msg.AddTxOut(wire.NewTxOut(0, txbuilder.BatchTagScript(spec.BatchID)))
 

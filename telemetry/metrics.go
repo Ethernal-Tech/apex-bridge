@@ -101,11 +101,16 @@ const (
 	BitcoinAlertBatchAlreadyExecuted = "batch_already_executed"
 	// BitcoinAlertBatchAlreadyFailed counts the cancel of the last batch seen after the batch failed.
 	BitcoinAlertBatchAlreadyFailed = "batch_already_failed"
-	// BitcoinAlertConflictingBatchSpend counts confirmed txs that spend an input of an in-flight batch
-	// and are neither the batch, a version of it nor its cancel; each halts the chain's batches.
-	BitcoinAlertConflictingBatchSpend = "conflicting_batch_spend"
-	// BitcoinAlertSettlementWithheld counts settlements of a batch not claimed because the chain is halted.
-	BitcoinAlertSettlementWithheld = "batch_settlement_withheld"
+	// BitcoinAlertBatchConflictingSpend counts confirmed txs that spend the required fee input of an
+	// in-flight batch and are neither a version nor a cancel of it; the batch is claimed as failed.
+	BitcoinAlertBatchConflictingSpend = "batch_conflicting_spend"
+	// BitcoinAlertBatchConflictPaysReceiver counts such txs that also pay a receiver of the batch; no claim.
+	BitcoinAlertBatchConflictPaysReceiver = "batch_conflict_pays_receiver"
+	// BitcoinAlertBatchInputConflict counts confirmed txs that spend inputs of an in-flight batch other
+	// than its required fee input and are not a version of it; no claim.
+	BitcoinAlertBatchInputConflict = "batch_input_conflict"
+	// BitcoinAlertUnconfirmedTx counts txs above the latest confirmed height handed to the oracle.
+	BitcoinAlertUnconfirmedTx = "unconfirmed_tx"
 	// BitcoinAlertBatchTagMismatch counts SKYB/SKYC tagged spends whose batch id is not an in-flight batch
 	// they settle.
 	BitcoinAlertBatchTagMismatch = "batch_tag_mismatch"

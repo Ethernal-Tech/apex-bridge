@@ -51,11 +51,15 @@ func (c *txProcessorsCollection) getSuccess(tx *core.BitcoinTx, appConfig *oCore
 		}
 
 		txProcessor, relevant = c.successTxProcessors[string(metadata.BridgingTxType)]
-		if !relevant && (metadata.BridgingTxType == common.BridgingTxTypeBatchExecution ||
-			metadata.BridgingTxType == core.BtcTxTypeBatchExecutionFailed) {
+
+		isSettlement := metadata.BridgingTxType == common.BridgingTxTypeBatchExecution ||
+			metadata.BridgingTxType == core.BtcTxTypeBatchExecutionFailed
+		if !relevant && isSettlement {
 			// a batch settlement is never a refund request
 			return nil, fmt.Errorf("no processor for a batch settlement of type %s", metadata.BridgingTxType)
-		} else if !relevant {
+		}
+
+		if !relevant {
 			txProcessor, relevant = c.successTxProcessors[string(common.TxTypeRefundRequest)]
 			if !relevant {
 				return nil, fmt.Errorf("irrelevant tx. Tx type: %s", metadata.BridgingTxType)

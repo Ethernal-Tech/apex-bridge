@@ -16,6 +16,7 @@ import (
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/testutil"
 	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	cDatabaseaccess "github.com/Ethernal-Tech/apex-bridge/oracle_common/database_access"
+	"github.com/Ethernal-Tech/apex-bridge/telemetry"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/sendtx"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/txbuilder"
@@ -27,8 +28,13 @@ import (
 
 type fakeBatchLookup struct {
 	lookups map[uint64]*core.BatchLookup
-	err     error
-	calls   int
+	// last is the id of the bridge's last batch, 0 for none
+	last uint64
+	err  error
+	// batchErr fails LookupBatch only (LookupLastBatch still answers)
+	batchErr  error
+	calls     int
+	lastCalls int
 }
 
 func (f *fakeBatchLookup) LookupBatch(_ string, batchID uint64) (*core.BatchLookup, error) {
@@ -38,11 +44,29 @@ func (f *fakeBatchLookup) LookupBatch(_ string, batchID uint64) (*core.BatchLook
 		return nil, f.err
 	}
 
+	if f.batchErr != nil {
+		return nil, f.batchErr
+	}
+
 	if lookup, ok := f.lookups[batchID]; ok {
 		return lookup, nil
 	}
 
 	return &core.BatchLookup{}, nil // not reached yet
+}
+
+func (f *fakeBatchLookup) LookupLastBatch(string) (*core.BatchLookup, error) {
+	f.lastCalls++
+
+	if f.err != nil {
+		return nil, f.err
+	}
+
+	if lookup, ok := f.lookups[f.last]; ok && f.last != 0 {
+		return lookup, nil
+	}
+
+	return &core.BatchLookup{}, nil
 }
 
 type fakeLookup map[indexer.Hash]*indexer.Tx
@@ -71,6 +95,7 @@ type receiverFixture struct {
 	resolver *fakeBatchLookup
 	lookup   fakeLookup
 	logs     *bytes.Buffer
+	alerts   map[string]int
 	state    *BtcStateProcessor
 	procs    *txProcessorsCollection
 	updater  common.BridgingRequestStateUpdater
@@ -114,14 +139,19 @@ func newReceiverFixture(t *testing.T) *receiverFixture {
 	resolver := &fakeBatchLookup{lookups: map[uint64]*core.BatchLookup{}}
 	lookup := fakeLookup{}
 
-	return &receiverFixture{
+	f := &receiverFixture{
 		t: t, addrs: addrs, cfg: cfg, db: db, resolver: resolver, lookup: lookup, logs: logs,
-		user: user, userPk: userPk, latest: 100,
+		user: user, userPk: userPk, latest: 1_000, alerts: map[string]int{},
 		receiver: NewBtcTxsReceiver(cfg, db, processors, updater, resolver, lookup, logger),
 		state:    NewBtcStateProcessor(t.Context(), cfg, db, processors, logger),
 		procs:    processors, updater: updater, logger: logger,
 	}
+	f.receiver.alertHook = f.onAlert
+
+	return f
 }
+
+func (f *receiverFixture) onAlert(kind string) { f.alerts[kind]++ }
 
 func (f *receiverFixture) feed(txs ...*indexer.Tx) []*indexer.Tx {
 	f.t.Helper()
@@ -208,6 +238,7 @@ func (f *receiverFixture) bridgeHasLast(batch *wallet.Batch, status uint8) {
 	require.NoError(f.t, err)
 
 	f.resolver.lookups[md.BatchNonceID] = &core.BatchLookup{Reached: true, Status: status, Expected: expected}
+	f.resolver.last = md.BatchNonceID
 }
 
 // olderBatch is what the bridge says about a batch older than its last one.
@@ -402,7 +433,7 @@ func TestReceiverNonRefundableDeposit(t *testing.T) {
 	got := f.unprocessed()
 	require.Len(t, got, 1)
 	require.Equal(t, common.BridgingTxTypeBridgingRequest, mustType(t, got[0].Metadata))
-	require.Contains(t, f.logs.String(), "non_refundable_deposit")
+	require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertNonRefundableDeposit])
 }
 
 // AD-1271: txs that pay the bridge in unusual shapes never credit more than one bridge output.
@@ -501,8 +532,7 @@ func TestReceiverDepositShapes(t *testing.T) {
 
 		require.Len(t, f.feed(tx), 1)
 		require.Empty(t, f.unprocessed())
-		require.Contains(t, f.logs.String(), "CRITICAL ALERT")
-		require.Contains(t, f.logs.String(), "unknown_bridge_spend")
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertUnknownBridgeSpend])
 	})
 }
 
@@ -579,7 +609,7 @@ func TestReceiverBridgeSpendByOutpoint(t *testing.T) {
 
 	require.Len(t, f.feed(tx), 1)
 	require.Empty(t, f.unprocessed())
-	require.Contains(t, f.logs.String(), "unknown_bridge_spend")
+	require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertUnknownBridgeSpend])
 }
 
 func TestReceiverBatchExecuted(t *testing.T) {
@@ -598,7 +628,8 @@ func TestReceiverBatchExecuted(t *testing.T) {
 		require.Len(t, got, 1)
 		require.Equal(t, core.Hash(tx.TxID), got[0].InnerActionHash)
 		require.Equal(t, common.BridgingTxTypeBatchExecution, mustType(t, got[0].Metadata))
-		require.Zero(t, f.resolver.calls)
+		// the row has no record: the bridge is asked once for it (it has none), the txid still matches
+		require.Equal(t, 1, f.resolver.calls)
 	})
 
 	// AD-1271: the batch id exists with another txid. Hard stop that needs an operator.
@@ -612,9 +643,7 @@ func TestReceiverBatchExecuted(t *testing.T) {
 		require.Len(t, f.feed(tx), 1)
 		require.Empty(t, f.unprocessed())
 		require.NotNil(t, f.processed(tx))
-		require.Contains(t, f.logs.String(), "operator action required; the oracle does not stop")
-		require.Contains(t, f.logs.String(), "operator")
-		require.Contains(t, f.logs.String(), "batch_txid_mismatch")
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertBatchTxMismatch])
 	})
 
 	// AD-1276: the bridge's last batch has this id, and the tx spends none of its inputs
@@ -628,7 +657,7 @@ func TestReceiverBatchExecuted(t *testing.T) {
 		require.Len(t, f.feed(tx), 1)
 		require.Empty(t, f.unprocessed())
 		require.NotNil(t, f.processed(tx))
-		require.Contains(t, f.logs.String(), "batch_tag_mismatch")
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertBatchTagMismatch])
 	})
 }
 
@@ -690,8 +719,8 @@ func TestReceiverHistoricalBatches(t *testing.T) {
 		require.Len(t, f.feed(tx), 1)
 		require.Empty(t, f.unprocessed())
 		require.NotNil(t, f.processed(tx))
-		require.NotContains(t, f.logs.String(), "historical_batch_unverified")
-		require.Contains(t, f.logs.String(), "already executed")
+		require.Zero(t, f.alerts[telemetry.BitcoinAlertHistoricalBatch])
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertBatchAlreadyExecuted])
 	})
 
 	t.Run("a finalised older batch is the unverified case", func(t *testing.T) {
@@ -702,7 +731,7 @@ func TestReceiverHistoricalBatches(t *testing.T) {
 		tx := f.taggedSpend(48, 90, 3)
 
 		require.Len(t, f.feed(tx), 1)
-		require.Contains(t, f.logs.String(), "historical_batch_unverified")
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertHistoricalBatch])
 	})
 
 	t.Run("a finalised batch is processed without a claim", func(t *testing.T) {
@@ -731,7 +760,7 @@ func TestReceiverHistoricalBatches(t *testing.T) {
 		require.Len(t, f.feed(tx), 1)
 		require.Empty(t, f.unprocessed())
 		require.NotNil(t, f.processed(tx))
-		require.Contains(t, f.logs.String(), "deferral_expired")
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertDeferralExpired])
 	})
 
 	t.Run("a bridge that cannot be reached defers", func(t *testing.T) {
@@ -756,8 +785,7 @@ func TestReceiverUnknownSpend(t *testing.T) {
 	require.Len(t, f.feed(tx), 1)
 	require.Empty(t, f.unprocessed())
 	require.NotNil(t, f.processed(tx))
-	require.Contains(t, f.logs.String(), "CRITICAL ALERT")
-	require.Contains(t, f.logs.String(), "unknown_bridge_spend")
+	require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertUnknownBridgeSpend])
 }
 
 // AD-1271: a tx that cannot be read completely is a critical alert and stored invalid, not deferred.
@@ -777,7 +805,7 @@ func TestReceiverUnclassifiable(t *testing.T) {
 		processed := f.processed(tx)
 		require.NotNil(t, processed)
 		require.True(t, processed.IsInvalid)
-		require.Contains(t, f.logs.String(), "unclassifiable_tx")
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertUnclassifiableTx])
 	})
 
 	t.Run("no inputs does not panic", func(t *testing.T) {

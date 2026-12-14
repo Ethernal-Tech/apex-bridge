@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
@@ -8,6 +9,7 @@ import (
 	successtxprocessors "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/processor/tx_processors/success"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/testutil"
 	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
+	"github.com/Ethernal-Tech/apex-bridge/telemetry"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/txbuilder"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/wallet"
@@ -40,16 +42,8 @@ func (f *receiverFixture) tick() *oCore.BridgeClaims {
 // restart builds a new receiver and state processor over the same database, as a restart does.
 func (f *receiverFixture) restart() {
 	f.receiver = NewBtcTxsReceiver(f.cfg, f.db, f.procs, f.updater, f.resolver, f.lookup, f.logger)
+	f.receiver.alertHook = f.onAlert
 	f.state = NewBtcStateProcessor(f.t.Context(), f.cfg, f.db, f.procs, f.logger)
-}
-
-func (f *receiverFixture) halt() *core.BatchSettlementHalt {
-	f.t.Helper()
-
-	halt, err := f.db.GetBatchSettlementHalt(common.ChainIDStrBitcoin)
-	require.NoError(f.t, err)
-
-	return halt
 }
 
 func (f *receiverFixture) expectedLeft() []*core.BridgeExpectedBitcoinTx {
@@ -91,12 +85,18 @@ func requireNoBatchClaims(t *testing.T, claims *oCore.BridgeClaims) {
 	require.Empty(t, claims.BatchExecutionFailedClaims)
 }
 
+// recordReceivers are the receiver outputs of the batch record, for a tx that pays them all.
+func recordReceivers(spec testutil.BatchSpec) []*wire.TxOut {
+	return spec.Receivers
+}
+
 func TestSettlementOf(t *testing.T) {
 	t.Parallel()
 
 	spec := testutil.DefaultBatchSpec(t, 4)
 	b := testutil.NewBatchWithCancel(t, spec)
 	v := version(t, spec)
+	f := &spec.FeeInput
 
 	otherInputs := spec
 	otherInputs.BridgingInputs = []wire.OutPoint{{Hash: chainhash.Hash{0xb2}, Index: 3}}
@@ -109,6 +109,7 @@ func TestSettlementOf(t *testing.T) {
 
 	feeChange := wire.NewTxOut(150_000, b.Fee.PkScript())
 	user := testutil.Receiver(t, 40, 100_000)
+	skyb, skyc := wire.NewTxOut(0, txbuilder.BatchTagScript(4)), wire.NewTxOut(0, txbuilder.CancelTagScript(4))
 
 	tests := []struct {
 		name string
@@ -120,35 +121,120 @@ func TestSettlementOf(t *testing.T) {
 		{"another version", testutil.IndexerTx(v.Tx, v, settleHeight), settledExecuted},
 		{"a version with other bridging inputs", testutil.IndexerTx(vOtherInputs.Tx, b, settleHeight), settledExecuted},
 		{"the cancel of another version", testutil.IndexerTx(v.Cancel, v, settleHeight), settledCancelled},
-		{"a version with fewer receivers", testutil.IndexerTx(vFewer.Tx, b, settleHeight), conflictingSpend},
+		{"a SKYB spend of F with fewer receivers pays a receiver", testutil.IndexerTx(vFewer.Tx, b, settleHeight), foreignOverlap},
+		{"a SKYC spend of F that pays a user", spendOf(b, settleHeight, []wire.OutPoint{*f}, user, skyc), settledForeign},
+		{"an untagged spend of F", spendOf(b, settleHeight, []wire.OutPoint{*f}, feeChange), settledForeign},
 		{
-			"a cancel-tagged tx that pays a receiver",
-			spendOf(b, settleHeight, []wire.OutPoint{spec.FeeInput}, user,
-				wire.NewTxOut(0, txbuilder.CancelTagScript(4))), conflictingSpend,
+			"a cancel of another batch id spending F",
+			spendOf(b, settleHeight, []wire.OutPoint{*f}, feeChange,
+				wire.NewTxOut(0, txbuilder.CancelTagScript(5))), settledForeign,
 		},
-		{
-			"an untagged spend of the fee input",
-			spendOf(b, settleHeight, []wire.OutPoint{spec.FeeInput}, feeChange), conflictingSpend,
-		},
-		{
-			"an untagged spend of a bridging input",
-			spendOf(b, settleHeight, spec.BridgingInputs, user), conflictingSpend,
-		},
-		{
-			"a cancel of another batch id",
-			spendOf(b, settleHeight, []wire.OutPoint{spec.FeeInput}, feeChange,
-				wire.NewTxOut(0, txbuilder.CancelTagScript(5))), conflictingSpend,
-		},
+		// AD-1276 security: a version or a cancel that does not spend F is no settlement
+		{"a SKYC with no receivers spending only bridging inputs", spendOf(b, settleHeight, spec.BridgingInputs,
+			wire.NewTxOut(900_000, b.Bridge.PkScript()), skyc), inputConflict},
+		{"a SKYB with the same receivers spending only bridging inputs", spendOf(b, settleHeight, spec.BridgingInputs,
+			append(recordReceivers(spec), skyb)...), inputConflict},
+		{"an untagged spend of a bridging input", spendOf(b, settleHeight, spec.BridgingInputs, user), inputConflict},
 		{
 			"a tx that spends no input of b",
-			spendOf(b, settleHeight, []wire.OutPoint{{Hash: chainhash.Hash{0x77}}}, feeChange,
-				wire.NewTxOut(0, txbuilder.CancelTagScript(4))), notSettlement,
+			spendOf(b, settleHeight, []wire.OutPoint{{Hash: chainhash.Hash{0x77}}}, feeChange, skyc), notSettlement,
 		},
 	}
 
 	for _, tc := range tests {
-		require.Equal(t, tc.want, settlementOf(tc.tx, b, 4), tc.name)
+		require.Equal(t, tc.want, settlementOf(tc.tx, b, 4, f), tc.name)
 	}
+
+	// F unknown: only a version that spends a fee input settles (executed); nothing fails the batch
+	require.Equal(t, settledExecuted, settlementOf(testutil.IndexerTx(v.Tx, v, settleHeight), b, 4, nil))
+	require.Equal(t, settledCancelled, settlementOf(testutil.IndexerTx(b.Cancel, b, settleHeight), b, 4, nil))
+	require.Equal(t, inputConflict, settlementOf(testutil.IndexerTx(v.Cancel, v, settleHeight), b, 4, nil))
+	require.Equal(t, inputConflict, settlementOf(spendOf(b, settleHeight, []wire.OutPoint{*f}, feeChange), b, 4, nil))
+}
+
+// AD-1276: F is told from the chain the way the batcher chooses it.
+func TestRequiredFeeInput(t *testing.T) {
+	t.Parallel()
+
+	topUp := wire.OutPoint{Hash: chainhash.Hash{0xfa}, Index: 0}
+
+	twoFees := func(id uint64) (*wallet.Batch, testutil.BatchSpec) {
+		spec := testutil.DefaultBatchSpec(t, id)
+		spec.ExtraFeeInputs = []wire.OutPoint{topUp}
+
+		return testutil.NewBatchWithCancel(t, spec), spec
+	}
+
+	tagged := func(txid chainhash.Hash, height int64, tag []byte) *indexer.Tx {
+		return &indexer.Tx{TxID: txid, Height: height, Outputs: []indexer.TxOutput{{PkScript: tag}}}
+	}
+
+	t.Run("one fee input", func(t *testing.T) {
+		t.Parallel()
+
+		spec := testutil.DefaultBatchSpec(t, 4)
+
+		f, err := requiredFeeInput(testutil.NewBatchWithCancel(t, spec), 4, nil)
+		require.NoError(t, err)
+		require.Equal(t, spec.FeeInput, *f)
+	})
+
+	t.Run("batch N > 1: the fee change of the settlement of N-1", func(t *testing.T) {
+		t.Parallel()
+
+		b, spec := twoFees(4)
+		lookup := fakeLookup{
+			spec.FeeInput.Hash: tagged(spec.FeeInput.Hash, 50, txbuilder.CancelTagScript(3)),
+			topUp.Hash:         tagged(topUp.Hash, 10, nil),
+		}
+
+		f, err := requiredFeeInput(b, 4, lookup)
+		require.NoError(t, err)
+		require.Equal(t, spec.FeeInput, *f)
+
+		// the tag of another id is no settlement of N-1: F cannot be told
+		lookup[spec.FeeInput.Hash] = tagged(spec.FeeInput.Hash, 50, txbuilder.BatchTagScript(2))
+
+		f, err = requiredFeeInput(b, 4, lookup)
+		require.NoError(t, err)
+		require.Nil(t, f)
+	})
+
+	t.Run("batch 1: the oldest non-coinbase fee input", func(t *testing.T) {
+		t.Parallel()
+
+		b, spec := twoFees(1)
+		lookup := fakeLookup{
+			spec.FeeInput.Hash: tagged(spec.FeeInput.Hash, 20, nil),
+			topUp.Hash:         tagged(topUp.Hash, 30, nil),
+		}
+
+		f, err := requiredFeeInput(b, 1, lookup)
+		require.NoError(t, err)
+		require.Equal(t, spec.FeeInput, *f)
+
+		// an older coinbase coin is never the required input
+		coinbase := tagged(topUp.Hash, 5, nil)
+		coinbase.Coinbase = true
+		lookup[topUp.Hash] = coinbase
+
+		f, err = requiredFeeInput(b, 1, lookup)
+		require.NoError(t, err)
+		require.Equal(t, spec.FeeInput, *f)
+	})
+
+	t.Run("a fee input not in the indexer store", func(t *testing.T) {
+		t.Parallel()
+
+		b, _ := twoFees(4)
+
+		f, err := requiredFeeInput(b, 4, fakeLookup{})
+		require.NoError(t, err)
+		require.Nil(t, f)
+
+		_, err = requiredFeeInput(b, 4, fakeLookup{brokenTxID: nil})
+		require.NoError(t, err)
+	})
 }
 
 func TestReceiverBatchCancelled(t *testing.T) {
@@ -180,9 +266,12 @@ func TestReceiverBatchCancelled(t *testing.T) {
 		require.Equal(t, uint64(4), claims.BatchExecutionFailedClaims[0].BatchNonceId)
 		require.Empty(t, f.expectedLeft()) // the cancel settled the expected tx
 
-		// the indexer offers the cancel again (a reindex): nothing new
+		// the indexer offers the cancel again (a reindex): nothing new, not even a lookup or an alert
+		calls := f.resolver.calls
 		require.Len(t, f.feed(cancel), 1)
 		requireNoBatchClaims(t, f.tick())
+		require.Equal(t, calls, f.resolver.calls)
+		require.Empty(t, f.alerts)
 
 		// restart while the bridge still has the batch in progress (the BEFC quorum is not reached)
 		f.restart()
@@ -194,7 +283,8 @@ func TestReceiverBatchCancelled(t *testing.T) {
 		f.bridgeHasLast(b, core.BatchStatusFailed)
 		require.Len(t, f.feed(cancel), 1)
 		requireNoBatchClaims(t, f.tick())
-		require.Nil(t, f.halt())
+		require.Empty(t, f.expectedLeft())
+		require.Zero(t, f.alerts[telemetry.BitcoinAlertBatchConflictingSpend])
 	})
 
 	t.Run("the cancel of another version: BEFC", func(t *testing.T) {
@@ -271,7 +361,7 @@ func TestReceiverBatchExecutedVersions(t *testing.T) {
 		vTxID := v.TxHash()
 		require.Equal(t, vTxID[:], claims.BatchExecutedClaims[0].ObservedTransactionHash)
 		require.Empty(t, f.expectedLeft())
-		require.Nil(t, f.halt())
+		require.Empty(t, f.alerts)
 	})
 
 	// both b and cancel_b reached the oracle (a wrong view of the chain): b came first and stands
@@ -281,13 +371,14 @@ func TestReceiverBatchExecutedVersions(t *testing.T) {
 		f := newReceiverFixture(t)
 		b := testutil.NewBatchWithCancel(t, testutil.DefaultBatchSpec(t, 4))
 		f.expectRecord(b)
+		f.bridgeHasLast(b, core.BatchStatusInProgress)
 
 		require.Len(t, f.feed(testutil.IndexerTx(b.Tx, b, settleHeight), testutil.IndexerTx(b.Cancel, b, settleHeight)), 2)
 
 		claims := f.tick()
 		require.Len(t, claims.BatchExecutedClaims, 1)
 		require.Empty(t, claims.BatchExecutionFailedClaims)
-		require.Contains(t, f.logs.String(), "batch_double_settlement")
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertDoubleSettlement])
 	})
 
 	t.Run("b claimed, its cancel seen later: no BEFC", func(t *testing.T) {
@@ -304,7 +395,7 @@ func TestReceiverBatchExecutedVersions(t *testing.T) {
 		f.bridgeHasLast(b, core.BatchStatusInProgress)
 		require.Len(t, f.feed(testutil.IndexerTx(b.Cancel, b, settleHeight+1)), 1)
 		requireNoBatchClaims(t, f.tick())
-		require.Contains(t, f.logs.String(), "batch_double_settlement")
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertDoubleSettlement])
 	})
 
 	// the bridge failed the batch, then a version of it confirmed: the payout must not be repeated
@@ -317,7 +408,7 @@ func TestReceiverBatchExecutedVersions(t *testing.T) {
 
 		require.Len(t, f.feed(testutil.IndexerTx(b.Tx, b, settleHeight)), 1)
 		requireNoBatchClaims(t, f.tick())
-		require.Contains(t, f.logs.String(), "batch_double_settlement")
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertDoubleSettlement])
 	})
 
 	// a version may spend other bridging inputs than the record; the next batch may then spend a
@@ -336,11 +427,11 @@ func TestReceiverBatchExecutedVersions(t *testing.T) {
 		nextSpec := testutil.DefaultBatchSpec(t, 5)
 		nextSpec.BridgingInputs = spec.BridgingInputs
 		next := testutil.NewBatchWithCancel(t, nextSpec)
+		f.bridgeHasLast(next, core.BatchStatusInProgress)
 
-		f.feed(testutil.IndexerTx(v.Tx, v, settleHeight), testutil.IndexerTx(next.Tx, next, settleHeight+1))
-
-		require.Nil(t, f.halt())
-		require.Len(t, f.tick().BatchExecutedClaims, 1)
+		require.Len(t, f.feed(testutil.IndexerTx(v.Tx, v, settleHeight), testutil.IndexerTx(next.Tx, next, settleHeight+1)), 2)
+		require.Len(t, f.tick().BatchExecutedClaims, 2)
+		require.Empty(t, f.alerts)
 	})
 }
 
@@ -350,6 +441,7 @@ func TestReceiverNoTimeBasedFailure(t *testing.T) {
 	f := newReceiverFixture(t)
 	b := testutil.NewBatchWithCancel(t, testutil.DefaultBatchSpec(t, 4))
 	expected := f.expectRecord(b)
+	f.bridgeHasLast(b, core.BatchStatusInProgress)
 
 	// a bridging request the batch pays out, waiting in pending
 	deposit := &core.BitcoinTx{
@@ -379,59 +471,279 @@ func TestReceiverNoTimeBasedFailure(t *testing.T) {
 	pending, err := f.db.GetPendingTx(oCore.DBTxID{ChainID: common.ChainIDStrBitcoin, DBKey: deposit.TxID[:]})
 	require.NoError(t, err)
 	require.Zero(t, pending.(*core.BitcoinTx).BatchTryCount)
-	require.Contains(t, f.logs.String(), "was not settled on chain") // only a warning
+	require.Contains(t, f.logs.String(), "was not settled on chain") // the monitor only warns
+	require.Empty(t, f.alerts)
 }
 
-func TestReceiverConflictingSpendHalts(t *testing.T) {
+// AD-1276, no halt: a foreign spend of F proves the batch failed; a spend of other inputs proves nothing.
+func TestReceiverConflictingSpends(t *testing.T) {
 	t.Parallel()
 
 	spec := testutil.DefaultBatchSpec(t, 4)
 
-	cases := map[string]func(t *testing.T, b *wallet.Batch) *indexer.Tx{
-		"an untagged spend of the fee input": func(t *testing.T, b *wallet.Batch) *indexer.Tx {
-			t.Helper()
+	t.Run("F spent by a foreign tx: one BEFC and a critical alert, also after re-feed and restart", func(t *testing.T) {
+		t.Parallel()
 
-			return spendOf(b, settleHeight, []wire.OutPoint{spec.FeeInput}, testutil.Receiver(t, 40, 150_000))
+		f := newReceiverFixture(t)
+		b := testutil.NewBatchWithCancel(t, spec)
+		expected := f.expectRecord(b)
+		foreign := spendOf(b, settleHeight, []wire.OutPoint{spec.FeeInput}, testutil.Receiver(t, 40, 150_000))
+
+		require.Len(t, f.feed(foreign), 1)
+
+		claims := f.tick()
+		require.Empty(t, claims.BatchExecutedClaims)
+		require.Len(t, claims.BatchExecutionFailedClaims, 1)
+		require.Equal(t, expected.Hash[:], claims.BatchExecutionFailedClaims[0].ObservedTransactionHash)
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertBatchConflictingSpend])
+		require.Empty(t, f.expectedLeft())
+
+		require.Len(t, f.feed(foreign), 1)
+		requireNoBatchClaims(t, f.tick())
+
+		f.restart()
+		f.bridgeHasLast(b, core.BatchStatusInProgress)
+		require.Len(t, f.feed(foreign), 1)
+		requireNoBatchClaims(t, f.tick())
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertBatchConflictingSpend])
+	})
+
+	t.Run("F spent by a foreign tx that pays a receiver of the batch: alert, no claim", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		b := testutil.NewBatchWithCancel(t, spec)
+		f.expectRecord(b)
+
+		require.Len(t, f.feed(spendOf(b, settleHeight, []wire.OutPoint{spec.FeeInput}, spec.Receivers[0])), 1)
+		requireNoBatchClaims(t, f.tick())
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertBatchConflictPaysReceiver])
+		require.Len(t, f.expectedLeft(), 1)
+	})
+
+	nonF := map[string]func(b *wallet.Batch) *indexer.Tx{
+		"an untagged spend of a bridging input": func(b *wallet.Batch) *indexer.Tx {
+			return spendOf(b, settleHeight, spec.BridgingInputs, testutil.Receiver(t, 40, 900_000))
 		},
-		"a batch-tagged spend that pays other receivers": func(t *testing.T, b *wallet.Batch) *indexer.Tx {
-			t.Helper()
-
-			return spendOf(b, settleHeight, append([]wire.OutPoint{spec.FeeInput}, spec.BridgingInputs...),
-				testutil.Receiver(t, 40, 900_000), wire.NewTxOut(0, txbuilder.BatchTagScript(4)))
+		"a SKYC with no receivers spending only bridging inputs": func(b *wallet.Batch) *indexer.Tx {
+			return spendOf(b, settleHeight, spec.BridgingInputs, wire.NewTxOut(900_000, b.Bridge.PkScript()),
+				wire.NewTxOut(0, txbuilder.CancelTagScript(4)))
+		},
+		"a SKYB with the same receivers spending only bridging inputs": func(b *wallet.Batch) *indexer.Tx {
+			return spendOf(b, settleHeight, spec.BridgingInputs,
+				append(recordReceivers(spec), wire.NewTxOut(0, txbuilder.BatchTagScript(4)))...)
 		},
 	}
 
-	for name, conflicting := range cases {
-		t.Run(name, func(t *testing.T) {
+	for name, conflicting := range nonF {
+		t.Run(name+": alert, no claim, the batch stays pending; a version later still executes it", func(t *testing.T) {
 			t.Parallel()
 
 			f := newReceiverFixture(t)
 			b := testutil.NewBatchWithCancel(t, spec)
-			expected := f.expectRecord(b)
-			tx := conflicting(t, b)
+			f.expectRecord(b)
 
-			require.Len(t, f.feed(tx), 1)
-			require.Empty(t, f.unprocessed())
+			require.Len(t, f.feed(conflicting(b)), 1)
 			requireNoBatchClaims(t, f.tick())
-			require.Contains(t, f.logs.String(), "CRITICAL ALERT")
-			require.Contains(t, f.logs.String(), "conflicting_batch_spend")
+			require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertBatchInputConflict])
+			require.Len(t, f.expectedLeft(), 1)
 
-			halt := f.halt()
-			require.NotNil(t, halt)
-			require.Equal(t, uint64(4), halt.BatchID)
-			require.Equal(t, expected.Hash, halt.BatchHash)
-			require.Equal(t, core.Hash(tx.TxID), halt.SpenderTxID)
+			// a version that spends other bridging inputs and F confirms later
+			vSpec := spec
+			vSpec.BridgingInputs = []wire.OutPoint{{Hash: chainhash.Hash{0xb2}, Index: 3}}
+			v := testutil.NewBatchWithCancel(t, vSpec)
 
-			// the halt withholds every later settlement of the chain, also after a restart
-			f.restart()
+			require.Len(t, f.feed(testutil.IndexerTx(v.Tx, v, settleHeight+1)), 1)
 
-			v := version(t, spec)
-			require.Len(t, f.feed(testutil.IndexerTx(v.Cancel, v, settleHeight+1)), 1)
-			requireNoBatchClaims(t, f.tick())
-			require.Contains(t, f.logs.String(), "batch_settlement_withheld")
-			require.Len(t, f.expectedLeft(), 1) // the batch stays in flight
+			claims := f.tick()
+			require.Len(t, claims.BatchExecutedClaims, 1)
+			require.Empty(t, claims.BatchExecutionFailedClaims)
+			require.Empty(t, f.expectedLeft())
 		})
 	}
+
+	t.Run("a spend of a top-up fee input that is not F: alert, no claim", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		topUp := wire.OutPoint{Hash: chainhash.Hash{0xfa}, Index: 0}
+		twoFees := testutil.DefaultBatchSpec(t, 4)
+		twoFees.ExtraFeeInputs = []wire.OutPoint{topUp}
+		b := testutil.NewBatchWithCancel(t, twoFees)
+		f.expectRecord(b)
+		f.lookup[twoFees.FeeInput.Hash] = &indexer.Tx{TxID: twoFees.FeeInput.Hash, Height: 50,
+			Outputs: []indexer.TxOutput{{PkScript: txbuilder.BatchTagScript(3)}}}
+		f.lookup[topUp.Hash] = &indexer.Tx{TxID: topUp.Hash, Height: 10}
+
+		require.Len(t, f.feed(spendOf(b, settleHeight, []wire.OutPoint{topUp}, testutil.Receiver(t, 40, 150_000))), 1)
+		requireNoBatchClaims(t, f.tick())
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertBatchInputConflict])
+
+		// F itself, spent by a foreign tx: failed
+		require.Len(t, f.feed(spendOf(b, settleHeight+1, []wire.OutPoint{twoFees.FeeInput},
+			testutil.Receiver(t, 41, 150_000))), 1)
+		require.Len(t, f.tick().BatchExecutionFailedClaims, 1)
+	})
+
+	// AD-1276 security low 4: no batch in flight here, the bridge's last batch is asked
+	t.Run("an untagged spend of F of the bridge's last batch, not fetched yet: BEFC", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		b := testutil.NewBatchWithCancel(t, spec)
+		f.bridgeHasLast(b, core.BatchStatusInProgress)
+
+		require.Len(t, f.feed(spendOf(b, settleHeight, []wire.OutPoint{spec.FeeInput},
+			wire.NewTxOut(150_000, b.Fee.PkScript()))), 1)
+		require.Len(t, f.tick().BatchExecutionFailedClaims, 1)
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertBatchConflictingSpend])
+		require.Zero(t, f.alerts[telemetry.BitcoinAlertUnknownBridgeSpend])
+	})
+}
+
+// AD-1276: a row stored without its record is upgraded from the bridge, and deduplicated by hash.
+func TestReceiverLegacyExpectedRow(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a record-less row gets its record; its cancel gives one BEFC", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		b := testutil.NewBatchWithCancel(t, testutil.DefaultBatchSpec(t, 4))
+		f.expectBatch(b.TxHash(), 4) // a row as stored before the record was kept
+		f.bridgeHasLast(b, core.BatchStatusInProgress)
+
+		cancel := testutil.IndexerTx(b.Cancel, b, settleHeight)
+		require.Len(t, f.feed(cancel), 1)
+
+		left := f.expectedLeft()
+		require.Len(t, left, 1)
+		require.NotEmpty(t, left[0].Record)
+		require.Equal(t, uint64(b.Cancel.LockTime), left[0].TTL)
+
+		claims := f.tick()
+		require.Len(t, claims.BatchExecutionFailedClaims, 1)
+		require.Empty(t, f.expectedLeft())
+
+		// the fetcher offers the bridge's expected tx again (another key): it is not expected again
+		upgraded, err := f.receiver.batchLookup.LookupLastBatch(common.ChainIDStrBitcoin)
+		require.NoError(t, err)
+		require.NoError(t, f.db.AddExpectedTxs([]*core.BridgeExpectedBitcoinTx{upgraded.Expected}))
+		require.Empty(t, f.expectedLeft())
+
+		require.Len(t, f.feed(cancel), 1)
+		requireNoBatchClaims(t, f.tick())
+	})
+
+	// the upgrade lookup fails while the bridge still answers for its last batch: the cancel of the
+	// row must wait, not be dropped as a tag mismatch (its BEFC would be lost)
+	t.Run("a cancel of a record-less row waits while the record cannot be read", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		b := testutil.NewBatchWithCancel(t, testutil.DefaultBatchSpec(t, 4))
+		f.expectBatch(b.TxHash(), 4)
+		f.resolver.batchErr = errNotReachable
+
+		cancel := testutil.IndexerTx(b.Cancel, b, settleHeight)
+		require.Empty(t, f.feed(cancel))
+		require.Nil(t, f.processed(cancel))
+		require.Zero(t, f.alerts[telemetry.BitcoinAlertBatchTagMismatch])
+
+		f.resolver.batchErr = nil
+		f.bridgeHasLast(b, core.BatchStatusInProgress)
+		require.Len(t, f.feed(cancel), 1)
+		require.Len(t, f.tick().BatchExecutionFailedClaims, 1)
+	})
+
+	// a record-less row claimed under its old key: the bridge's expected tx (a new key) is not
+	// expected again
+	t.Run("a batch claimed under the old key is not expected again under the new one", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		b := testutil.NewBatchWithCancel(t, testutil.DefaultBatchSpec(t, 4))
+		f.expectBatch(b.TxHash(), 4)
+		f.resolver.err = errNotReachable
+
+		require.Len(t, f.feed(testutil.IndexerTx(b.Tx, b, settleHeight)), 1)
+		require.Len(t, f.tick().BatchExecutedClaims, 1)
+		require.Empty(t, f.expectedLeft())
+
+		expected := f.expectRecord(b) // the fetcher offers the bridge's expected tx
+		require.NotEmpty(t, expected.Record)
+		require.Empty(t, f.expectedLeft())
+	})
+
+	t.Run("a tagged spend of a record-less row waits for the record", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		b := testutil.NewBatchWithCancel(t, testutil.DefaultBatchSpec(t, 4))
+		f.expectBatch(b.TxHash(), 4)
+		f.resolver.err = errNotReachable
+
+		cancel := testutil.IndexerTx(b.Cancel, b, settleHeight)
+		require.Empty(t, f.feed(cancel)) // deferred, not ignored
+		require.Nil(t, f.processed(cancel))
+
+		f.resolver.err = nil
+		f.bridgeHasLast(b, core.BatchStatusInProgress)
+		require.Len(t, f.feed(cancel), 1)
+		require.Len(t, f.tick().BatchExecutionFailedClaims, 1)
+	})
+}
+
+// AD-1276 F5: a tagged spend is dropped only on a fresh answer of the bridge, and never when it
+// settles the bridge's last batch.
+func TestReceiverDeferredTaggedSpend(t *testing.T) {
+	t.Parallel()
+
+	spec := testutil.DefaultBatchSpec(t, 4)
+
+	t.Run("an unreached id that spends F of the bridge's last batch is settled, not dropped", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		b := testutil.NewBatchWithCancel(t, spec)
+		f.bridgeHasLast(b, core.BatchStatusInProgress)
+
+		tx := spendOf(b, settleHeight, []wire.OutPoint{spec.FeeInput}, wire.NewTxOut(150_000, b.Fee.PkScript()),
+			wire.NewTxOut(0, txbuilder.CancelTagScript(77)))
+
+		f.latest = settleHeight + 100 // far past the deferral bound
+		require.Len(t, f.feed(tx), 1)
+		require.Len(t, f.tick().BatchExecutionFailedClaims, 1)
+		require.Zero(t, f.alerts[telemetry.BitcoinAlertDeferralExpired])
+	})
+
+	t.Run("without a bridge to ask, a tagged spend is never dropped", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		f.receiver.batchLookup = nil
+		b := testutil.NewBatchWithCancel(t, spec)
+		tx := spendOf(b, settleHeight, []wire.OutPoint{{Hash: chainhash.Hash{0x55}}},
+			wire.NewTxOut(150_000, b.Fee.PkScript()), wire.NewTxOut(0, txbuilder.CancelTagScript(77)))
+
+		f.latest = settleHeight + 100
+		require.Empty(t, f.feed(tx))
+		require.Zero(t, f.alerts[telemetry.BitcoinAlertDeferralExpired])
+	})
+}
+
+// AD-1276 F6: a tx above the latest confirmed height is never classified.
+func TestReceiverUnconfirmedTx(t *testing.T) {
+	t.Parallel()
+
+	f := newReceiverFixture(t)
+	b := testutil.NewBatchWithCancel(t, testutil.DefaultBatchSpec(t, 4))
+	f.expectRecord(b)
+
+	f.latest = settleHeight - 1
+	require.Empty(t, f.feed(testutil.IndexerTx(b.Cancel, b, settleHeight)))
+	require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertUnconfirmedTx])
+	requireNoBatchClaims(t, f.tick())
 }
 
 func TestReceiverBatchTagMismatch(t *testing.T) {
@@ -452,9 +764,8 @@ func TestReceiverBatchTagMismatch(t *testing.T) {
 
 		require.Len(t, f.feed(tx), 1)
 		requireNoBatchClaims(t, f.tick())
-		require.Contains(t, f.logs.String(), "batch_tag_mismatch")
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertBatchTagMismatch])
 		require.Len(t, f.expectedLeft(), 1)
-		require.Nil(t, f.halt())
 	})
 
 	t.Run("a cancel tag of the bridge's last batch that spends none of its inputs", func(t *testing.T) {
@@ -468,7 +779,7 @@ func TestReceiverBatchTagMismatch(t *testing.T) {
 
 		require.Len(t, f.feed(tx), 1)
 		requireNoBatchClaims(t, f.tick())
-		require.Contains(t, f.logs.String(), "batch_tag_mismatch")
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertBatchTagMismatch])
 		require.Empty(t, f.expectedLeft())
 	})
 
@@ -483,7 +794,7 @@ func TestReceiverBatchTagMismatch(t *testing.T) {
 
 		require.Len(t, f.feed(tx), 1)
 		requireNoBatchClaims(t, f.tick())
-		require.Contains(t, f.logs.String(), "batch_double_settlement")
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertDoubleSettlement])
 	})
 
 	t.Run("a cancel tag of a batch id the bridge never reached", func(t *testing.T) {
@@ -499,7 +810,7 @@ func TestReceiverBatchTagMismatch(t *testing.T) {
 		f.latest = settleHeight + 6
 		require.Len(t, f.feed(tx), 1)
 		requireNoBatchClaims(t, f.tick())
-		require.Contains(t, f.logs.String(), "deferral_expired")
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertDeferralExpired])
 	})
 
 	t.Run("two tags", func(t *testing.T) {
@@ -512,7 +823,7 @@ func TestReceiverBatchTagMismatch(t *testing.T) {
 
 		require.Len(t, f.feed(tx), 1)
 		requireNoBatchClaims(t, f.tick())
-		require.Contains(t, f.logs.String(), "batch_tag_mismatch")
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertBatchTagMismatch])
 		require.Zero(t, f.resolver.calls)
 	})
 }
@@ -539,4 +850,52 @@ func TestBatchSettlementNeverRefunded(t *testing.T) {
 		_, err = onlyRefund.getSuccess(tx, f.cfg)
 		require.ErrorContains(t, err, "no processor for a batch settlement", txType)
 	}
+}
+
+var errNotReachable = errors.New("bridge not reachable")
+
+// AD-1276: a spend that only conflicts with a batch this oracle settled already is an input conflict,
+// not a second settlement.
+func TestReceiverConflictAfterSettlement(t *testing.T) {
+	t.Parallel()
+
+	f := newReceiverFixture(t)
+	spec := testutil.DefaultBatchSpec(t, 4)
+	b := testutil.NewBatchWithCancel(t, spec)
+	f.expectRecord(b)
+	f.bridgeHasLast(b, core.BatchStatusInProgress)
+
+	vSpec := spec
+	vSpec.BridgingInputs = []wire.OutPoint{{Hash: chainhash.Hash{0xb2}, Index: 3}}
+	v := testutil.NewBatchWithCancel(t, vSpec)
+
+	require.Len(t, f.feed(testutil.IndexerTx(v.Tx, v, settleHeight)), 1)
+	require.Len(t, f.tick().BatchExecutedClaims, 1)
+
+	// the bridging input of the record that the version did not spend is spent by someone else
+	require.Len(t, f.feed(spendOf(b, settleHeight+1, spec.BridgingInputs, testutil.Receiver(t, 40, 900_000))), 1)
+	requireNoBatchClaims(t, f.tick())
+	require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertBatchInputConflict])
+	require.Zero(t, f.alerts[telemetry.BitcoinAlertDoubleSettlement])
+}
+
+// AD-1276 F10: a kind that cannot settle is an error and an alert, never silently ignored.
+func TestClaimSettlementUnreachableKind(t *testing.T) {
+	t.Parallel()
+
+	f := newReceiverFixture(t)
+	b := testutil.NewBatchWithCancel(t, testutil.DefaultBatchSpec(t, 4))
+	expected := f.expectRecord(b)
+
+	cl, err := f.receiver.newClassifier(common.ChainIDStrBitcoin, f.latest)
+	require.NoError(t, err)
+
+	inFlight, err := newInFlightBatch(expected)
+	require.NoError(t, err)
+
+	tx := testutil.IndexerTx(b.Tx, b, settleHeight)
+
+	_, _, err = cl.claimSettlement(&core.BitcoinTx{TxID: tx.TxID}, tx, "tx", inFlight, notSettlement)
+	require.ErrorIs(t, err, errUnreachableSettlement)
+	require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertUnclassifiableTx])
 }

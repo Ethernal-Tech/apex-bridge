@@ -51,6 +51,14 @@ func (m *BitcoinBridgeDataFetcherMock) FetchExpectedTx(chainID string) (*BridgeE
 	return tx, args.Error(1)
 }
 
+func (m *BitcoinBridgeDataFetcherMock) LookupLastBatch(chainID string) (*BatchLookup, error) {
+	args := m.Called(chainID)
+
+	lookup, _ := args.Get(0).(*BatchLookup)
+
+	return lookup, args.Error(1)
+}
+
 func (m *BitcoinBridgeDataFetcherMock) LookupBatch(chainID string, batchID uint64) (*BatchLookup, error) {
 	args := m.Called(chainID, batchID)
 

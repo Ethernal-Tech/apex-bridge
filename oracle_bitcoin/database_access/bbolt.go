@@ -1,6 +1,7 @@
 package databaseaccess
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 
@@ -31,57 +32,57 @@ func (bd *BBoltDatabase) Init(db *bbolt.DB, appConfig *cCore.AppConfig, typeRegi
 	}
 }
 
-// batchSettlementHaltsBucket holds the BatchSettlementHalt of each chain, keyed by chain id. It is
-// Bitcoin-only and is created on the first halt.
-var batchSettlementHaltsBucket = []byte("BitcoinBatchSettlementHalts")
+// AddExpectedTxs stores the expected txs whose chain and hash are not stored yet, expected or
+// processed. The key of an expected tx holds its TTL; a row stored before the TTL was set has
+// another key for the same batch, so the key alone would let a batch in twice (and a batch already
+// claimed be expected again).
+func (bd *BBoltDatabase) AddExpectedTxs(expectedTxs []*core.BridgeExpectedBitcoinTx) error {
+	return bd.AddExpectedTxsUnless(expectedTxs, func(tx *bbolt.Tx, expected *core.BridgeExpectedBitcoinTx) (bool, error) {
+		for _, name := range []string{cDatabaseaccess.ExpectedTxsBucket, cDatabaseaccess.ProcessedExpectedTxsBucket} {
+			bucket := tx.Bucket(cDatabaseaccess.ChainBucket(name, expected.ChainID))
+			if bucket == nil {
+				continue
+			}
 
-// SetBatchSettlementHalt stores the halt of a chain unless the chain is halted already: the first
-// conflicting spend is the one an operator must investigate.
-func (bd *BBoltDatabase) SetBatchSettlementHalt(halt *core.BatchSettlementHalt) (stored bool, err error) {
-	if !bd.SupportedChains[halt.ChainID] {
-		return false, fmt.Errorf("unsupported chain: %s", halt.ChainID)
+			cursor := bucket.Cursor()
+
+			for k, _ := cursor.First(); k != nil; k, _ = cursor.Next() {
+				if bytes.HasSuffix(k, expected.Hash[:]) {
+					return true, nil
+				}
+			}
+		}
+
+		return false, nil
+	})
+}
+
+// ReplaceExpectedTx replaces the expected tx old with replacement, of the same chain and hash, in
+// one transaction. It does nothing when old is no longer expected (it was claimed meanwhile).
+func (bd *BBoltDatabase) ReplaceExpectedTx(old, replacement *core.BridgeExpectedBitcoinTx) error {
+	if old.ChainID != replacement.ChainID || old.Hash != replacement.Hash {
+		return fmt.Errorf("replacement of expected tx %x is another tx %x", old.Hash, replacement.Hash)
 	}
 
-	data, err := json.Marshal(halt)
+	if !bd.SupportedChains[old.ChainID] {
+		return fmt.Errorf("unsupported chain: %s", old.ChainID)
+	}
+
+	data, err := json.Marshal(replacement)
 	if err != nil {
-		return false, fmt.Errorf("could not marshal batch settlement halt: %w", err)
+		return fmt.Errorf("could not marshal expected tx: %w", err)
 	}
 
-	err = bd.DB.Update(func(tx *bbolt.Tx) error {
-		bucket, err := tx.CreateBucketIfNotExists(batchSettlementHaltsBucket)
-		if err != nil {
+	return bd.DB.Update(func(tx *bbolt.Tx) error {
+		bucket := tx.Bucket(cDatabaseaccess.ChainBucket(cDatabaseaccess.ExpectedTxsBucket, old.ChainID))
+		if bucket.Get(old.DBKey()) == nil {
+			return nil
+		}
+
+		if err := bucket.Delete(old.DBKey()); err != nil {
 			return err
 		}
 
-		if bucket.Get([]byte(halt.ChainID)) != nil {
-			return nil
-		}
-
-		stored = true
-
-		return bucket.Put([]byte(halt.ChainID), data)
+		return bucket.Put(replacement.DBKey(), data)
 	})
-
-	return stored, err
-}
-
-// GetBatchSettlementHalt returns the halt of a chain, nil when the chain is not halted.
-func (bd *BBoltDatabase) GetBatchSettlementHalt(chainID string) (*core.BatchSettlementHalt, error) {
-	var halt *core.BatchSettlementHalt
-
-	err := bd.DB.View(func(tx *bbolt.Tx) error {
-		bucket := tx.Bucket(batchSettlementHaltsBucket)
-		if bucket == nil {
-			return nil
-		}
-
-		data := bucket.Get([]byte(chainID))
-		if data == nil {
-			return nil
-		}
-
-		return json.Unmarshal(data, &halt)
-	})
-
-	return halt, err
 }

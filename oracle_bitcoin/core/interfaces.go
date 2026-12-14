@@ -38,30 +38,7 @@ type BitcoinTxsDB interface {
 type BitcoinTxsProcessorDB interface {
 	BitcoinTxsDB
 	BridgeExpectedBitcoinTxsDB
-	BatchSettlementHaltDB
 	oCore.BlockSubmitterDB
-}
-
-// BatchSettlementHalt records that a confirmed tx spent an input of an in-flight batch and is
-// neither the batch, another version of it nor its cancel. Such a spend needs a quorum of the
-// validators' keys. While a chain has a halt, the oracle submits no BatchExecutedClaim and no
-// BatchExecutionFailedClaim for any batch of the chain: the batch stays IN_PROGRESS on the bridge,
-// so the bridge creates no new batch for the chain and its batcher has nothing to build or sign.
-// Only an operator lifts it.
-type BatchSettlementHalt struct {
-	ChainID   string `json:"chain_id"`
-	BatchID   uint64 `json:"batch_id"`
-	BatchHash Hash   `json:"batch_hash"`
-	// SpenderTxID is the conflicting tx and Height the height of its block.
-	SpenderTxID Hash  `json:"spender_tx_id"`
-	Height      int64 `json:"height"`
-}
-
-// BatchSettlementHaltDB keeps the halt of each chain. SetBatchSettlementHalt keeps the first halt
-// of a chain and reports whether it stored this one.
-type BatchSettlementHaltDB interface {
-	SetBatchSettlementHalt(halt *BatchSettlementHalt) (bool, error)
-	GetBatchSettlementHalt(chainID string) (*BatchSettlementHalt, error)
 }
 
 type Database interface {
@@ -99,9 +76,12 @@ type BatchLookup struct {
 	Expected *BridgeExpectedBitcoinTx
 }
 
-// BitcoinBatchLookup asks the bridge about a batch by id.
+// BitcoinBatchLookup asks the bridge about a batch by id, or about its last batch.
 type BitcoinBatchLookup interface {
 	LookupBatch(chainID string, batchID uint64) (*BatchLookup, error)
+	// LookupLastBatch is LookupBatch of the last batch of the bridge; Reached is false when the
+	// bridge has no batch for the chain yet.
+	LookupLastBatch(chainID string) (*BatchLookup, error)
 }
 
 // TxLookup reads a stored tx of the indexer by txid (indexer.StorageHandler implements it).
@@ -118,7 +98,13 @@ type BitcoinBridgeDataFetcher interface {
 type BridgeExpectedBitcoinTxsDB interface {
 	GetExpectedTxs(chainID string, priority uint8, threshold int) ([]*BridgeExpectedBitcoinTx, error)
 	GetAllExpectedTxs(chainID string, threshold int) ([]*BridgeExpectedBitcoinTx, error)
+	// AddExpectedTxs stores the expected txs whose chain and hash are not stored yet, expected or
+	// processed: the DB key holds the TTL too, which an older row may lack.
 	AddExpectedTxs(expectedTxs []*BridgeExpectedBitcoinTx) error
+	// ReplaceExpectedTx replaces a stored expected tx with one of the same chain and hash (a row
+	// stored without its record is upgraded with the record of the bridge). It does nothing when
+	// old is no longer expected.
+	ReplaceExpectedTx(old, replacement *BridgeExpectedBitcoinTx) error
 }
 
 type BitcoinTxSuccessProcessor interface {
