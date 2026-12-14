@@ -28,25 +28,37 @@ type BtcStateProcessor struct {
 	appConfig    *oracleCore.AppConfig
 	db           core.BitcoinTxsProcessorDB
 	txProcessors *txProcessorsCollection
-	logger       hclog.Logger
+	// txViews is the indexer view of every chain: a tx is claimed only while it is confirmed there
+	txViews map[string]ConfirmedTxView
+	logger  hclog.Logger
 
 	state *perTickState
 }
 
+// NewBtcStateProcessor builds the state processor. txViews must hold the indexer view of every
+// Bitcoin chain of the app config: a tx is claimed only while its chain's indexer confirms it.
 func NewBtcStateProcessor(
 	ctx context.Context,
 	appConfig *oracleCore.AppConfig,
 	db core.BitcoinTxsProcessorDB,
 	txProcessors *txProcessorsCollection,
+	txViews map[string]ConfirmedTxView,
 	logger hclog.Logger,
-) *BtcStateProcessor {
+) (*BtcStateProcessor, error) {
+	for chainID := range appConfig.BitcoinChains {
+		if txViews[chainID] == nil {
+			return nil, fmt.Errorf("no indexer view for bitcoin chain `%s`", chainID)
+		}
+	}
+
 	return &BtcStateProcessor{
 		ctx:          ctx,
 		appConfig:    appConfig,
 		db:           db,
 		txProcessors: txProcessors,
+		txViews:      txViews,
 		logger:       logger,
-	}
+	}, nil
 }
 
 func (s *BtcStateProcessor) GetChainType() string {
@@ -408,6 +420,16 @@ func (s *BtcStateProcessor) checkUnprocessedTxs(
 	for _, unprocessedTx := range relevantUnprocessedTxs {
 		s.logger.Debug("Checking if tx is relevant", "tx", unprocessedTx)
 
+		switch s.checkConfirmed(unprocessedTx) {
+		case txConfirmed:
+		case txReplaced:
+			onInvalidTx(unprocessedTx)
+
+			continue
+		case txUndecided:
+			continue
+		}
+
 		txProcessor, err := s.txProcessors.getSuccess(unprocessedTx, s.appConfig)
 		if err != nil {
 			s.logger.Error("Failed to get tx processor for unprocessed tx", "tx", unprocessedTx, "err", err)
@@ -473,6 +495,38 @@ func (s *BtcStateProcessor) checkUnprocessedTxs(
 		"processedInvalidTxs", processedInvalidTxs,
 		"pendingTxs", pendingTxs,
 		"processedExpectedTxs", processedExpectedTxs)
+}
+
+// checkConfirmed tells whether a stored tx may be claimed: it must still be confirmed in the current
+// view of its chain's indexer. The oracle database outlives the indexer database: after a deep reorg
+// an operator re-indexes, and the txs stored from the replaced blocks are still unprocessed. Such a
+// tx (a deposit double-spent by the reorg) must not be claimed, as no BTC is behind it.
+func (s *BtcStateProcessor) checkConfirmed(tx *core.BitcoinTx) txConfirmation {
+	txID := common.BitcoinTxHashBytesToString(tx.TxID[:])
+
+	view := s.txViews[tx.OriginChainID]
+	if view == nil {
+		s.logger.Error("No indexer view of the chain, the tx is not claimed", "chainID", tx.OriginChainID, "txID", txID)
+
+		return txUndecided
+	}
+
+	result, reason, err := checkTxConfirmed(view, tx)
+
+	switch {
+	case err != nil:
+		s.logger.Error("Failed to check that the tx is still confirmed, it is not claimed now",
+			"chainID", tx.OriginChainID, "txID", txID, "err", err)
+	case result == txReplaced:
+		s.logger.Error("CRITICAL ALERT: a stored tx is no longer confirmed on the chain the indexer follows "+
+			"(a deep reorg replaced its block); it is not claimed and is marked invalid",
+			"alert", "critical", "chainID", tx.OriginChainID, "txID", txID, "height", tx.Height)
+	case result == txUndecided:
+		s.logger.Warn("The indexer cannot confirm the tx yet, it is not claimed now",
+			"chainID", tx.OriginChainID, "txID", txID, "height", tx.Height, "reason", reason)
+	}
+
+	return result
 }
 
 func (s *BtcStateProcessor) UpdateBridgingRequestStates(

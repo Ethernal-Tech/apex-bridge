@@ -41,9 +41,6 @@ func TestBtcStateProcessor(t *testing.T) {
 		successtxprocessors.NewBitcoinBridgingRequestedProcessor(
 			successtxprocessors.NewRefundDisabledProcessor(), logger, nil),
 	})
-	state := NewBtcStateProcessor(t.Context(), cfg, db, processors, logger)
-
-	require.Equal(t, common.ChainTypeBitcoinStr, state.GetChainType())
 
 	user, _ := testutil.P2WPKH(t, 7)
 	bridging := func(receiver string, amount int64) []byte {
@@ -81,6 +78,13 @@ func TestBtcStateProcessor(t *testing.T) {
 		ChainID: common.ChainIDStrBitcoin, Hash: batch.TxID, Metadata: batchMetadata,
 	}}))
 	require.NoError(t, db.AddTxs(nil, []*core.BitcoinTx{deposit, invalid, fund, batch}))
+
+	// the indexer still confirms every tx (AD-1307)
+	state, err := NewBtcStateProcessor(t.Context(), cfg, db, processors,
+		map[string]ConfirmedTxView{common.ChainIDStrBitcoin: confirmingView(deposit, invalid, fund, batch)}, logger)
+	require.NoError(t, err)
+
+	require.Equal(t, common.ChainTypeBitcoinStr, state.GetChainType())
 
 	claims := &oCore.BridgeClaims{}
 

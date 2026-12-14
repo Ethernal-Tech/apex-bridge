@@ -105,13 +105,23 @@ func NewBitcoinOracle(
 
 	txProcessors := btctxprocessor.NewTxProcessorsCollection(successProcessors)
 
-	bitcoinStateProcessor := btctxprocessor.NewBtcStateProcessor(
+	// the indexer view of every chain: a stored tx is claimed only while it is confirmed there
+	txViews := make(map[string]btctxprocessor.ConfirmedTxView, len(indexerDbs))
+	for chainID, indexerDB := range indexerDbs {
+		txViews[chainID] = indexerDB
+	}
+
+	bitcoinStateProcessor, err := btctxprocessor.NewBtcStateProcessor(
 		ctx,
 		appConfig,
 		db,
 		txProcessors,
+		txViews,
 		logger.Named("bitcoin_state_processor"),
 	)
+	if err != nil {
+		return nil, err
+	}
 
 	bitcoinTxsProcessor := txsprocessor.NewTxsProcessorImpl(
 		ctx,
