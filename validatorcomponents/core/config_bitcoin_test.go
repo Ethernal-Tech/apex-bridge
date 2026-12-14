@@ -129,6 +129,7 @@ func TestValidateBitcoinPairsTracked(t *testing.T) {
 			"must track the destination token")
 	})
 
+	// AD-1272 review round 2: the error must not depend on map iteration order
 	t.Run("the same pair is reported every time", func(t *testing.T) {
 		t.Parallel()
 
