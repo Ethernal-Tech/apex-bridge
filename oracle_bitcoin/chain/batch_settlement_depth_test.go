@@ -277,7 +277,10 @@ func TestDepthCancelConfirmedAtDepthN(t *testing.T) {
 	require.Empty(t, c.bec)
 }
 
-func TestDepthCancelSeenButBatchWins(t *testing.T) {
+// The indexer trims cancel_b, held in its unconfirmed queue at depth N-1, when the reorg replaces
+// it; the oracle never sees the cancel. The case where the oracle sees both is in the receiver tests
+// (TestReceiverBatchExecutedVersions, "b and its cancel both seen").
+func TestDepthReorgTrimsUnconfirmedCancelBatchExecutes(t *testing.T) {
 	t.Parallel()
 
 	c := newSettlementChain(t)
