@@ -3,6 +3,7 @@ package processor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_cardano/core"
+	successtxprocessors "github.com/Ethernal-Tech/apex-bridge/oracle_cardano/processor/tx_processors/success"
 	cCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	"github.com/Ethernal-Tech/apex-bridge/telemetry"
 	"github.com/Ethernal-Tech/cardano-infrastructure/indexer"
@@ -474,6 +476,10 @@ func (sp *CardanoStateProcessor) checkUnprocessedTxs(
 		}
 
 		err = txProcessor.ValidateAndAddClaim(bridgeClaims, unprocessedTx, sp.appConfig)
+		if err != nil && txProcessor.GetType() == common.BridgingTxTypeBatchExecution {
+			err = sp.addExpectedBatchExecutedClaim(bridgeClaims, unprocessedTx, err)
+		}
+
 		if err != nil {
 			sp.logger.Error("Failed to ValidateAndAddClaim", "tx", unprocessedTx, "err", err)
 
@@ -529,6 +535,28 @@ func (sp *CardanoStateProcessor) checkUnprocessedTxs(
 		"processedExpectedTxs", processedExpectedTxs)
 }
 
+// addExpectedBatchExecutedClaim handles a batch executed tx that failed validation. When its hash is the
+// hash of the expected batch, the batch executed and the claim is added anyway, otherwise the error stays.
+func (sp *CardanoStateProcessor) addExpectedBatchExecutedClaim(
+	bridgeClaims *cCore.BridgeClaims, tx *core.CardanoTx, validationErr error,
+) error {
+	expectedTx, exists := sp.state.expectedTxsMap[string(tx.ToCardanoTxKey())]
+	if !exists {
+		return validationErr
+	}
+
+	metadata, err := successtxprocessors.AddExpectedBatchExecutedClaim(bridgeClaims, expectedTx, sp.appConfig)
+	if err != nil {
+		return errors.Join(validationErr, err)
+	}
+
+	sp.logger.Warn("Expected batch tx failed validation, added BatchExecutedClaim by its hash",
+		"txHash", tx.Hash, "chain", tx.OriginChainID, "BatchNonceId", metadata.BatchNonceID,
+		"validationErr", validationErr)
+
+	return nil
+}
+
 func (sp *CardanoStateProcessor) checkExpectedTxs(
 	bridgeClaims *cCore.BridgeClaims,
 	maxClaimsToGroup int,
@@ -580,15 +608,48 @@ func (sp *CardanoStateProcessor) checkExpectedTxs(
 	}
 
 	for _, expiredTx := range relevantExpiredTxs {
-		processedTx, _ := sp.db.GetProcessedTx(
+		processedTx, err := sp.db.GetProcessedTx(
 			cCore.DBTxID{
 				ChainID: expiredTx.ChainID,
 				DBKey:   expiredTx.Hash[:],
 			},
 		)
+		if err != nil {
+			// without knowing whether the batch tx was seen, a failed claim could pay its transactions out
+			// again, so the expired tx stays expected and is checked again on the next tick
+			sp.logger.Error("Failed to get processed tx for expired tx", "expiredTx", expiredTx, "err", err)
+
+			continue
+		}
+
 		if processedTx != nil && !processedTx.IsInvalid {
 			// already sent the success claim
 			processedRelevantExpiredTxs = append(processedRelevantExpiredTxs, expiredTx)
+
+			continue
+		}
+
+		if processedTx != nil {
+			// a tx with the batch hash is on chain, so the batch executed even though it was rejected,
+			// and a failed claim would pay its transactions out again
+			metadata, err := successtxprocessors.AddExpectedBatchExecutedClaim(bridgeClaims, expiredTx, sp.appConfig)
+			if err != nil {
+				sp.logger.Error("Expired batch tx was observed on chain but rejected and its claim can not be built, "+
+					"the batch stays in progress until it is resolved manually", "expiredTx", expiredTx, "err", err)
+
+				onInvalidTx(expiredTx)
+
+				continue
+			}
+
+			sp.logger.Warn("Expired batch tx was observed on chain but rejected, added BatchExecutedClaim by its hash",
+				"txHash", expiredTx.Hash, "chain", expiredTx.ChainID, "BatchNonceId", metadata.BatchNonceID)
+
+			processedRelevantExpiredTxs = append(processedRelevantExpiredTxs, expiredTx)
+
+			if !bridgeClaims.CanAddMore(maxClaimsToGroup) {
+				break
+			}
 
 			continue
 		}
