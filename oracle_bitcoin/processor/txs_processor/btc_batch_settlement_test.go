@@ -713,6 +713,52 @@ func TestReceiverLegacyExpectedRow(t *testing.T) {
 		require.Len(t, f.feed(cancel), 1)
 		require.Len(t, f.tick().BatchExecutionFailedClaims, 1)
 	})
+
+	// AD-1276 (Codex round 2): the bridge's view lags behind the row (Reached=false, no error). A
+	// confirmed cancel or version of it waits for the bridge; it is never dropped as a tag mismatch
+	for name, settling := range map[string]func(b *wallet.Batch, spec testutil.BatchSpec) *indexer.Tx{
+		"a cancel": func(b *wallet.Batch, _ testutil.BatchSpec) *indexer.Tx {
+			return testutil.IndexerTx(b.Cancel, b, settleHeight)
+		},
+		"another version": func(_ *wallet.Batch, spec testutil.BatchSpec) *indexer.Tx {
+			v := version(t, spec)
+
+			return testutil.IndexerTx(v.Tx, v, settleHeight)
+		},
+	} {
+		t.Run("AD-1276: "+name+" of a record-less row the bridge has not reached waits, then settles once",
+			func(t *testing.T) {
+				t.Parallel()
+
+				f := newReceiverFixture(t)
+				spec := testutil.DefaultBatchSpec(t, 4)
+				b := testutil.NewBatchWithCancel(t, spec)
+				f.expectBatch(b.TxHash(), 4) // no answer set: the bridge has not reached batch 4
+
+				tx := settling(b, spec)
+				require.Empty(t, f.feed(tx))
+				require.Empty(t, f.feed(tx))
+				require.Nil(t, f.processed(tx))
+				require.Zero(t, f.alerts[telemetry.BitcoinAlertBatchTagMismatch])
+				requireNoBatchClaims(t, f.tick())
+
+				f.bridgeHasLast(b, core.BatchStatusInProgress)
+				require.Len(t, f.feed(tx), 1)
+
+				claims := f.tick()
+				if name == "a cancel" {
+					require.Len(t, claims.BatchExecutionFailedClaims, 1)
+					require.Empty(t, claims.BatchExecutedClaims)
+				} else {
+					require.Len(t, claims.BatchExecutedClaims, 1)
+					require.Empty(t, claims.BatchExecutionFailedClaims)
+				}
+
+				require.Len(t, f.feed(tx), 1)
+				requireNoBatchClaims(t, f.tick())
+			})
+	}
+
 }
 
 // AD-1276 F5: a tagged spend is dropped only on a fresh answer of the bridge, and never when it

@@ -76,7 +76,8 @@ func (c *classifier) loadBatches() error {
 
 // upgradeLegacy replaces a row stored without its record by the bridge's expected tx of the same
 // hash (same batch, a new key with the TTL). A row the bridge no longer has as its last batch is
-// settled on the bridge already and stays as it is; one that cannot be looked up yet is legacy.
+// settled on the bridge already and stays as it is; one that cannot be looked up yet, or whose id
+// the bridge's view has not reached yet (it lags), is legacy: a tagged spend of it waits.
 func (c *classifier) upgradeLegacy(b *inFlightBatch) *inFlightBatch {
 	if c.r.batchLookup == nil {
 		c.legacy[b.id] = true
@@ -86,7 +87,7 @@ func (c *classifier) upgradeLegacy(b *inFlightBatch) *inFlightBatch {
 
 	lookup, err := c.r.batchLookup.LookupBatch(c.chainID, b.id)
 	if err != nil || lookup.Expected == nil || lookup.Expected.Hash != b.expected.Hash {
-		c.legacy[b.id] = err != nil
+		c.legacy[b.id] = err != nil || !lookup.Reached
 
 		if err != nil {
 			c.r.logger.Warn("Failed to look up the record of an expected batch stored without it",
