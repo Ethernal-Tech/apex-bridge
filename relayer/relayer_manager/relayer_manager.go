@@ -113,14 +113,7 @@ func (rm *RelayerManagerImpl) Start() error {
 func (rm *RelayerManagerImpl) Stop() error {
 	rm.cancelCtx()
 
-	// chain operations that hold resources (the Bitcoin submission store) release them
-	for chainID, ops := range rm.operations {
-		if closer, ok := ops.(io.Closer); ok {
-			if err := closer.Close(); err != nil {
-				rm.logger.Error("failed to close chain operations", "chain", chainID, "err", err)
-			}
-		}
-	}
+	closeOperations(rm.operations, rm.logger)
 
 	if rm.telemetry.IsEnabled() {
 		ctx, cancelCtx := context.WithTimeout(context.Background(), telemetryCloseTimeout)
@@ -162,6 +155,8 @@ func getRelayersAndConfigurations(
 	relayers := make([]core.Relayer, 0, len(allRegisteredChains))
 	allOperations := make(map[string]core.ChainOperations, len(allRegisteredChains))
 	newChainsConfigs := make(map[string]core.ChainConfig, len(allRegisteredChains))
+	// the relayer databases opened so far, closed with the operations when a later chain fails
+	dbs := make([]core.Database, 0, len(allRegisteredChains))
 
 	for _, chainData := range allRegisteredChains {
 		chainID := config.ChainIDConverter.ToChainIDStr(chainData.Id)
@@ -178,6 +173,8 @@ func getRelayersAndConfigurations(
 
 		operations, err := relayer.GetChainSpecificOperations(chainConfig, chainData, config.RunMode, logger)
 		if err != nil {
+			closeChainResources(allOperations, dbs, logger)
+
 			return nil, nil, nil, err
 		}
 
@@ -186,8 +183,12 @@ func getRelayersAndConfigurations(
 		db, err := databaseaccess.NewDatabase(
 			filepath.Join(chainConfig.DbsPath, chainConfig.ChainID+".db"))
 		if err != nil {
+			closeChainResources(allOperations, dbs, logger)
+
 			return nil, nil, nil, err
 		}
+
+		dbs = append(dbs, db)
 
 		relayers = append(relayers, relayer.NewRelayer(
 			&core.RelayerConfiguration{
@@ -203,4 +204,29 @@ func getRelayersAndConfigurations(
 	}
 
 	return relayers, allOperations, newChainsConfigs, nil
+}
+
+// closeChainResources releases what getRelayersAndConfigurations created before it failed: the
+// chain operations and the relayer databases. Without it the bbolt files stay locked and an
+// in-process retry cannot open them.
+func closeChainResources(operations map[string]core.ChainOperations, dbs []core.Database, logger hclog.Logger) {
+	closeOperations(operations, logger)
+
+	for _, db := range dbs {
+		if err := db.Close(); err != nil {
+			logger.Error("failed to close relayer database", "err", err)
+		}
+	}
+}
+
+// closeOperations closes the chain operations that hold resources (io.Closer, the Bitcoin
+// submission store).
+func closeOperations(operations map[string]core.ChainOperations, logger hclog.Logger) {
+	for chainID, ops := range operations {
+		if closer, ok := ops.(io.Closer); ok {
+			if err := closer.Close(); err != nil {
+				logger.Error("failed to close chain operations", "chain", chainID, "err", err)
+			}
+		}
+	}
 }

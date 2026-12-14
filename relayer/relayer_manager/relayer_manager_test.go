@@ -3,10 +3,13 @@ package relayermanager
 import (
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
 	cardanotx "github.com/Ethernal-Tech/apex-bridge/cardano"
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/eth"
@@ -19,6 +22,7 @@ import (
 	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/bbolt"
 )
 
 func TestRelayerManagerConfig(t *testing.T) {
@@ -170,6 +174,110 @@ func Test_getRelayersAndConfigurations(t *testing.T) {
 	nexusReporter, isReporter := operations[common.ChainIDStrNexus].(core.BalanceReporter)
 	require.True(t, isReporter)
 	require.True(t, ethcommon.IsHexAddress(nexusReporter.GetRelayerAddress()))
+}
+
+// AD-1274: when a chain fails to initialize, the operations and relayer databases of the chains
+// before it are closed, so an in-process retry can open the Bitcoin submission store (and the
+// relayer database) again instead of finding the bbolt files locked.
+func Test_getRelayersAndConfigurations_ClosesResourcesOnFailure(t *testing.T) {
+	t.Parallel()
+
+	bitcoinChain := eth.Chain{Id: common.ChainIDIntBitcoin}
+	failingChain := eth.Chain{Id: common.ChainIDIntPrime}
+
+	for name, tc := range map[string]struct {
+		chains []eth.Chain
+		// prepare breaks something after the Bitcoin operations are created
+		prepare      func(t *testing.T, config *core.RelayerManagerConfiguration, dbsPath string)
+		relayerDBUse bool // the Bitcoin chain's relayer database was opened and must be reopenable
+		errSub       string
+	}{
+		"a later chain fails": {
+			chains: []eth.Chain{bitcoinChain, failingChain},
+			prepare: func(_ *testing.T, config *core.RelayerManagerConfiguration, dbsPath string) {
+				config.Chains[common.ChainIDStrPrime] = core.ChainConfig{ChainType: "unknown", DbsPath: dbsPath}
+			},
+			relayerDBUse: true,
+			errSub:       "unknown chain type",
+		},
+		"the relayer database of the Bitcoin chain fails": {
+			chains: []eth.Chain{bitcoinChain},
+			prepare: func(t *testing.T, _ *core.RelayerManagerConfiguration, dbsPath string) {
+				t.Helper()
+
+				// a directory where the relayer database file should be: bbolt cannot open it
+				require.NoError(t, os.MkdirAll(filepath.Join(dbsPath, common.ChainIDStrBitcoin+".db"), 0o750))
+			},
+			errSub: "could not open db",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			dbsPath := filepath.Join(dir, "dbs")
+			config := &core.RelayerManagerConfiguration{
+				Chains: map[string]core.ChainConfig{
+					common.ChainIDStrBitcoin: bitcoinRelayerChainConfig(t, dir, dbsPath),
+				},
+				ChainIDConverter: common.NewTestChainIDConverter(),
+			}
+			config.ChainIDConverter.StrToInt[common.ChainIDStrBitcoin] = common.ChainIDIntBitcoin
+			config.ChainIDConverter.IntToStr[common.ChainIDIntBitcoin] = common.ChainIDStrBitcoin
+
+			tc.prepare(t, config, dbsPath)
+
+			_, _, _, err := getRelayersAndConfigurations(
+				&eth.BridgeSmartContractMock{}, tc.chains, config, hclog.NewNullLogger())
+			require.ErrorContains(t, err, tc.errSub)
+
+			// the store of the Bitcoin operations is free again (it opens with a 1 s lock timeout)
+			store, err := relayer.NewBitcoinSubmissionStore(
+				filepath.Join(dbsPath, common.ChainIDStrBitcoin+"_bitcoin_relayer.db"), common.ChainIDStrBitcoin)
+			require.NoError(t, err, "the Bitcoin submission store is still locked")
+			require.NoError(t, store.Close())
+
+			if tc.relayerDBUse {
+				db, err := bbolt.Open(filepath.Join(dbsPath, common.ChainIDStrBitcoin+".db"), 0o600,
+					&bbolt.Options{Timeout: time.Second})
+				require.NoError(t, err, "the relayer database is still locked")
+				require.NoError(t, db.Close())
+			}
+		})
+	}
+}
+
+// bitcoinRelayerChainConfig is a Bitcoin relayer chain config with a stored relayer key. The node is
+// not contacted while the operations are created.
+func bitcoinRelayerChainConfig(t *testing.T, dir, dbsPath string) core.ChainConfig {
+	t.Helper()
+
+	dataDir := filepath.Join(dir, "stp")
+
+	mngr, err := secretsHelper.CreateSecretsManager(&secrets.SecretsManagerConfig{Type: secrets.Local, Path: dataDir})
+	require.NoError(t, err)
+
+	_, err = bitcointx.GenerateAndStoreRelayerBitcoinKey(mngr, common.ChainIDStrBitcoin, false)
+	require.NoError(t, err)
+
+	cfg := bitcointx.BitcoinChainConfig{
+		Network:           "regtest",
+		NodeRPC:           bitcointx.NodeRPC{URL: "http://127.0.0.1:1", User: "u", Password: "p"},
+		MinFeeForBridging: big.NewInt(10_000_000_000_000),
+		FeeRate:           bitcointx.FeeRate{MaxFeeRateSatPerKvB: 500_000},
+		StuckTx:           bitcointx.StuckTx{MaxBoostFeeRateSatPerKvB: 500_000, MaxBoostFeeSats: 100_000},
+	}
+	cfg.ApplyDefaults()
+
+	raw, err := json.Marshal(cfg)
+	require.NoError(t, err)
+
+	return core.ChainConfig{
+		ChainType:      common.ChainTypeBitcoinStr,
+		DbsPath:        dbsPath,
+		ChainSpecific:  raw,
+		RelayerDataDir: dataDir,
+	}
 }
 
 func setupTestSecretsManager(t *testing.T) (string, secrets.SecretsManager, func()) {
