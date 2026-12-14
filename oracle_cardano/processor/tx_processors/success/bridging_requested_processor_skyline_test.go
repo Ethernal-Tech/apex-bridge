@@ -10,9 +10,11 @@ import (
 	"testing"
 	"time"
 
+	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
 	brAddrManager "github.com/Ethernal-Tech/apex-bridge/bridging_addresses_manager"
 	cardanotx "github.com/Ethernal-Tech/apex-bridge/cardano"
 	"github.com/Ethernal-Tech/apex-bridge/common"
+	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/testutil"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_cardano/core"
 	cChain "github.com/Ethernal-Tech/apex-bridge/oracle_common/chain"
 	cCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
@@ -414,6 +416,64 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
 		require.Error(t, err)
 		require.ErrorContains(t, err, "unsupported chain id found in tx")
+	})
+
+	// AD-1271: a Bitcoin chain is registered, but a Cardano oracle does not bridge to it; the
+	// request fails cleanly (handed to the refund processor) and nothing panics.
+	t.Run("ValidateAndAddClaim bitcoin destination fails cleanly", func(t *testing.T) {
+		metadata, err := common.SimulateRealMetadata(common.MetadataEncodingTypeCbor, common.BridgingRequestMetadata{
+			BridgingTxType:     sendtx.BridgingRequestType(common.BridgingTxTypeBridgingRequest),
+			DestinationChainID: common.ChainIDStrBitcoin,
+			SenderAddr:         sendtx.AddrToMetaDataAddr("addr1"),
+			Transactions: []sendtx.BridgingRequestMetadataTransaction{
+				{Address: sendtx.AddrToMetaDataAddr(validPrimeTestAddress), Amount: 1_500_000},
+			},
+			BridgingFee:  minFeeForBridgingTokens,
+			OperationFee: minOperationFee,
+		})
+		require.NoError(t, err)
+
+		appConfig := getAppConfig(true)
+		appConfig.BitcoinChains = map[string]*cCore.BitcoinChainConfig{
+			common.ChainIDStrBitcoin: {
+				ChainID: common.ChainIDStrBitcoin,
+				BitcoinChainConfig: bitcointx.BitcoinChainConfig{
+					Tokens: map[uint16]common.Token{1: {ChainSpecific: bitcointx.CurrencyTokenName, LockUnlock: true}},
+				},
+			},
+		}
+		appConfig.CardanoChains[common.ChainIDStrPrime].DestinationChains[common.ChainIDStrBitcoin] =
+			[]common.TokenPair{{SourceTokenID: primeCurrencyID, DestinationTokenID: 1, TrackSourceToken: true}}
+		appConfig.ChainIDConverter = testutil.NewTestChainIDConverter()
+
+		brAddrManagerMock.On("GetFeeMultisigAddress", common.ChainIDIntBitcoin).Return("bcrt1qfee")
+		brAddrManagerMock.On("GetAllPaymentAddresses", common.ChainIDIntBitcoin).Return([]string{"bcrt1qbridge"}, nil)
+
+		cardanoTx := &core.CardanoTx{
+			Tx: indexer.Tx{
+				Metadata: metadata,
+				Outputs: []*indexer.TxOutput{
+					{Address: primeBridgingAddr, Amount: 1_500_000 + minFeeForBridgingTokens},
+					{Address: primeTreasuryAddress, Amount: minOperationFee},
+				},
+			},
+			OriginChainID: common.ChainIDStrPrime,
+		}
+
+		var handedOver error
+
+		refundRequestProcessorMock := &core.CardanoTxSuccessRefundProcessorMock{}
+		refundRequestProcessorMock.On("HandleBridgingProcessorPreValidate", cardanoTx, appConfig).Return(nil)
+		refundRequestProcessorMock.On(
+			"HandleBridgingProcessorError", mock.Anything, cardanoTx, appConfig, mock.Anything, mock.Anything).
+			Run(func(args mock.Arguments) { handedOver, _ = args.Get(3).(error) }).
+			Return(fmt.Errorf("handed over"))
+
+		proc := NewSkylineBridgingRequestedProcessor(refundRequestProcessorMock, hclog.NewNullLogger(), chainInfos)
+
+		err = proc.ValidateAndAddClaim(&cCore.BridgeClaims{}, cardanoTx, appConfig)
+		require.ErrorContains(t, err, "handed over")
+		require.ErrorContains(t, handedOver, "invalid destination chain config")
 	})
 
 	t.Run("ValidateAndAddClaim destination chain not registered", func(t *testing.T) {

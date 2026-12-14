@@ -192,6 +192,26 @@ func (v *validatorsDataParams) Execute(outputter common.OutputFormatter) (common
 			_, _ = outputter.Write([]byte(fmt.Sprintf("Addresses on %s chain (retrieved from registered chains): \n", chainID)))
 			_, _ = outputter.Write([]byte(fmt.Sprintf("Multisig Address =  %s\n", regChain.AddressMultisig)))
 			outputter.WriteOutput()
+		case common.ChainTypeBitcoin:
+			validatorsData, err := contract.GetValidatorsChainData(&bind.CallOpts{}, chainIDConverter.ToChainIDNum(chainID))
+			if err != nil {
+				return nil, err
+			}
+
+			network, ok := chainIDConverter.BitcoinNetworks[chainID]
+			if !ok {
+				_, _ = outputter.Write([]byte(fmt.Sprintf("No bitcoin network for registered chain %s, skipping...\n", chainID)))
+
+				continue
+			}
+
+			_, _ = outputter.Write([]byte(fmt.Sprintf("Validators data on %s chain: \n", chainID)))
+
+			err = printBitcoinChainData(
+				chainID, validatorsData, network, regChain.AddressMultisig, regChain.AddressFeePayer, outputter)
+			if err != nil {
+				return nil, err
+			}
 		case common.ChainTypeSolana:
 			validatorsData, err := contract.GetValidatorsChainData(&bind.CallOpts{}, chainIDConverter.ToChainIDNum(chainID))
 			if err != nil {

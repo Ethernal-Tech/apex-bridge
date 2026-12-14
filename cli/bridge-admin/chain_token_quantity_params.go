@@ -148,6 +148,15 @@ func (g *updateChainTokenQuantityParams) ValidateFlags() error {
 		return err
 	}
 
+	chainIDsConfig, err := common.LoadChainIDsConfig(g.chainIDsConfig, "")
+	if err != nil {
+		return err
+	}
+
+	if chainIDsConfig.ToChainIDConverter().IsBitcoinChainID(g.chainID) {
+		return validateBitcoinTokenQuantity(amount, g.isWrappedToken)
+	}
+
 	return nil
 }
 

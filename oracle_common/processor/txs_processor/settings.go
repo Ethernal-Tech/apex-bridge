@@ -51,6 +51,17 @@ func NewTxsProcessorSettings(appConfig *core.AppConfig, chainType string) *txsPr
 			gasLimitMultiplier[chain.ChainID] = defaultGasLimitMultiplier
 		}
 
+	case common.ChainTypeBitcoinStr:
+		maxBridgingClaimsToGroup = make(map[string]int, len(appConfig.BitcoinChains))
+		for _, chain := range appConfig.BitcoinChains {
+			maxBridgingClaimsToGroup[chain.ChainID] = defaultMaxClaimsToGroup
+		}
+
+		gasLimitMultiplier = make(map[string]float32, len(appConfig.BitcoinChains))
+		for _, chain := range appConfig.BitcoinChains {
+			gasLimitMultiplier[chain.ChainID] = defaultGasLimitMultiplier
+		}
+
 	default:
 		maxBridgingClaimsToGroup = make(map[string]int, len(appConfig.CardanoChains))
 		for _, chain := range appConfig.CardanoChains {

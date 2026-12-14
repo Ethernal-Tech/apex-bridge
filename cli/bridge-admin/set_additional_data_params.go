@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	clibitcoin "github.com/Ethernal-Tech/apex-bridge/cli/bitcoin"
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/eth"
 	ethtxhelper "github.com/Ethernal-Tech/apex-bridge/eth/txhelper"
@@ -71,6 +72,12 @@ func (ip *setAdditionalDataParams) ValidateFlags() error {
 		ip.feeAddr = ""
 	} else if ip.feeAddr == "" || !common.IsValidAddress(ip.chainID, ip.feeAddr, ip.chainIDConverter) {
 		return fmt.Errorf("invalid --%s flag", feeAddrFlag)
+	}
+
+	if ip.chainIDConverter.IsBitcoinChainID(ip.chainID) {
+		if err := validateBitcoinAdditionalFlags(ip.chainIDConverter, ip.chainID, ip.bridgingAddr, ip.feeAddr); err != nil {
+			return err
+		}
 	}
 
 	if ip.bridgePrivateKey == "" && ip.privateKeyConfig == "" {
@@ -144,6 +151,18 @@ func (ip *setAdditionalDataParams) Execute(
 	outputter common.OutputFormatter,
 ) (common.ICommandResult, error) {
 	ctx := context.Background()
+
+	if ip.chainIDConverter.IsBitcoinChainID(ip.chainID) {
+		reader, err := clibitcoin.NewContractReader(ip.bridgeNodeURL, ethcommon.HexToAddress(ip.bridgeSCAddr))
+		if err != nil {
+			return nil, err
+		}
+
+		if err := checkBitcoinAdditionalData(
+			ctx, reader, ip.chainIDConverter, ip.chainID, ip.bridgingAddr, ip.feeAddr); err != nil {
+			return nil, err
+		}
+	}
 
 	wallet, err := eth.GetEthWalletForBladeAdmin(false, ip.bridgePrivateKey, ip.privateKeyConfig)
 	if err != nil {

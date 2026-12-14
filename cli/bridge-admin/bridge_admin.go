@@ -26,6 +26,7 @@ var (
 	registerGatewayTokenParamsData       = &registerGatewayTokenParams{}
 	getTreasuryAddressParamsData         = &getTreasuryAddressParams{}
 	setTreasuryAddressParamsData         = &setTreasuryAddressParams{}
+	bitcoinFeeTopUpParamsData            = &bitcoinFeeTopUpParams{}
 )
 
 func GetBridgeAdminCommand() *cobra.Command {
@@ -158,6 +159,15 @@ func GetBridgeAdminCommand() *cobra.Command {
 		Run: common.GetCliRunCommand(registerGatewayTokenParamsData),
 	}
 
+	bitcoinFeeTopUpCmd := &cobra.Command{
+		Use:   "top-up-bitcoin-fee-address",
+		Short: "send BTC to the fee address of a bitcoin chain (plain transfer, not counted in the chain tokens)",
+		PreRunE: func(_ *cobra.Command, _ []string) error {
+			return bitcoinFeeTopUpParamsData.ValidateFlags()
+		},
+		Run: common.GetCliRunCommand(bitcoinFeeTopUpParamsData),
+	}
+
 	treasuryAddressCmd := NewTreasuryAddressCommand()
 
 	getChainTokenQuantityParamsData.RegisterFlags(getChainTokenQuantityCmd)
@@ -176,6 +186,7 @@ func GetBridgeAdminCommand() *cobra.Command {
 	stakeDeregistrationParamsData.RegisterFlags(deregisterStakeCmd)
 	deployCardanoScriptParamsData.RegisterFlags(deployCardanoScriptCmd)
 	registerGatewayTokenParamsData.RegisterFlags(registerGatewayTokenCmd)
+	bitcoinFeeTopUpParamsData.RegisterFlags(bitcoinFeeTopUpCmd)
 
 	bridgingAddressesBalancesCmd.AddCommand(bridgingAddressesBalancesSkylineCmd)
 
@@ -201,6 +212,7 @@ func GetBridgeAdminCommand() *cobra.Command {
 		deployCardanoScriptCmd,
 		registerGatewayTokenCmd,
 		treasuryAddressCmd,
+		bitcoinFeeTopUpCmd,
 	)
 
 	return cmd
