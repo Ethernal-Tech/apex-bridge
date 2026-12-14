@@ -163,7 +163,13 @@ func (bo *BitcoinChainObserverImpl) indexerConfig() indexer.BlockIndexerConfig {
 		ConfirmationBlockCount: bo.config.ConfirmationBlockCount,
 		AddressesOfInterest:    bo.addressesOfInterest,
 		// a deep reorg stops the indexer: a deposit may already have been claimed and an
-		// operator has to decide
+		// operator has to decide.
+		//
+		// SAFETY INVARIANT of batch settlement: a tx reaches the receiver only once its block is
+		// ConfirmationBlockCount deep, and a reorg deeper than that is fatal here. A BEC or a BEFC is
+		// final only under both, so neither this policy nor the depth may be weakened for Bitcoin
+		// (processor/txs_processor/batch_settlement.go; the receiver refuses a tx above the latest
+		// confirmed height).
 		DeepReorgPolicy: indexer.DeepReorgFatal,
 	}
 }
