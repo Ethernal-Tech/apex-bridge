@@ -17,6 +17,7 @@ import (
 	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	cDatabaseaccess "github.com/Ethernal-Tech/apex-bridge/oracle_common/database_access"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_common/utils"
+	"github.com/Ethernal-Tech/apex-bridge/telemetry"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
 	indexerdb "github.com/Ethernal-Tech/bitcoin-infrastructure/indexer/db/bbolt"
 	"github.com/hashicorp/go-hclog"
@@ -48,7 +49,7 @@ func (v *fakeTxView) GetTx(txid indexer.Hash) (*indexer.Tx, error) {
 		return nil, indexer.ErrNotFound
 	}
 
-	return &indexer.Tx{TxID: txid, Height: height}, nil
+	return &indexer.Tx{TxID: txid, Height: height, BlockHash: v.blocks[height]}, nil
 }
 
 func (v *fakeTxView) GetBlockHash(height int64) (indexer.Hash, error) {
@@ -157,7 +158,7 @@ func TestCheckTxConfirmed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, _, err := checkTxConfirmed(tc.view, tc.latest, tx)
+			got, _, _, err := checkTxConfirmed(tc.view, tc.latest, tx)
 			require.Equal(t, tc.want, got)
 			require.Equal(t, tc.err, err != nil, "err: %v", err)
 		})
@@ -206,7 +207,7 @@ func TestCheckTxConfirmedOnARealIndexerDB(t *testing.T) {
 	}
 
 	check := func(tx *core.BitcoinTx) txConfirmation {
-		got, _, err := checkTxConfirmed(db, latest, tx)
+		got, _, _, err := checkTxConfirmed(db, latest, tx)
 		require.NoError(t, err)
 
 		return got
@@ -228,6 +229,7 @@ func TestCheckTxConfirmedOnARealIndexerDB(t *testing.T) {
 
 // stateFixture is a state processor over a real oracle database with a bridging request processor.
 type stateFixture struct {
+	alerts   map[string]int // the alert counter by kind
 	t        *testing.T
 	cfg      *oCore.AppConfig
 	db       *databaseaccess.BBoltDatabase
@@ -277,6 +279,13 @@ func newStateFixture(t *testing.T) *stateFixture {
 		map[string]ConfirmedTxView{common.ChainIDStrBitcoin: f.view}, logger)
 	require.NoError(t, err)
 
+	f.alerts = map[string]int{}
+	f.state.countAlert = func(chainID, kind string) {
+		require.Equal(t, common.ChainIDStrBitcoin, chainID)
+
+		f.alerts[kind]++
+	}
+
 	return f
 }
 
@@ -313,12 +322,24 @@ func (f *stateFixture) unprocessed() []*core.BitcoinTx {
 }
 
 func (f *stateFixture) pending(tx *core.BitcoinTx) bool {
+	return f.pendingTx(tx) != nil
+}
+
+// pendingTx is the pending row of the tx, nil when it is not pending.
+func (f *stateFixture) pendingTx(tx *core.BitcoinTx) *core.BitcoinTx {
 	f.t.Helper()
 
 	pending, err := f.db.GetPendingTx(oCore.DBTxID{ChainID: common.ChainIDStrBitcoin, DBKey: tx.TxID[:]})
 	require.NoError(f.t, err)
 
-	return pending != nil
+	if pending == nil {
+		return nil
+	}
+
+	btcTx, ok := pending.(*core.BitcoinTx)
+	require.True(f.t, ok)
+
+	return btcTx
 }
 
 func claimedTxIDs(claims *oCore.BridgeClaims) [][]byte {
@@ -362,6 +383,7 @@ func TestBtcStateProcessorClaimsOnlyTxsTheIndexerConfirms(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, processed, "never invalidated")
 	require.Equal(t, 1, strings.Count(f.logs.String(), "CRITICAL ALERT: a stored tx is no longer confirmed"))
+	require.Equal(t, map[string]int{telemetry.BitcoinAlertReplacedTx: 1}, f.alerts, "monitoring counts it once")
 	require.Contains(t, f.logs.String(), common.BitcoinTxHashBytesToString(moved.TxID[:]))
 
 	// the new chain confirms it at its height (in another block): it is claimed
@@ -458,4 +480,95 @@ func TestNewBtcStateProcessorNeedsAViewOfEveryChain(t *testing.T) {
 
 	_, err := NewBtcStateProcessor(t.Context(), cfg, nil, nil, map[string]ConfirmedTxView{}, hclog.NewNullLogger())
 	require.ErrorContains(t, err, "no indexer view for bitcoin chain `bitcoin`")
+}
+
+// AD-1307 (security review N1, round 4): only the old row of a tx exists, and the indexer holds the
+// tx at another height. The row moves to the indexed height and block; a later delivery of the tx
+// at that height is skipped as already stored. The tx is claimed once, at the indexed height.
+func TestBtcStateProcessorMovesARowToTheIndexedHeight(t *testing.T) {
+	t.Parallel()
+
+	f := newStateFixture(t)
+
+	old := f.deposit(6, 100)
+	old.SubmitTryCount = 1
+	again := f.deposit(6, 104)
+	again.BlockHash = core.Hash{0x66}
+
+	require.NoError(t, f.db.AddTxs(nil, []*core.BitcoinTx{old}))
+
+	f.view.confirm(again, 104, indexer.Hash(again.BlockHash))
+	f.view.blocks[100] = indexer.Hash{0xee}
+
+	claims := claimedTxIDs(f.pass())
+
+	left := f.unprocessed()
+	require.Len(t, left, 1)
+	require.Equal(t, uint64(104), left[0].Height)
+	require.Equal(t, again.BlockHash, left[0].BlockHash)
+	require.Equal(t, uint32(1), left[0].SubmitTryCount, "the try counts are kept")
+
+	// the receiver delivers the tx at its new height: already stored there
+	_, added, err := f.db.AddNewTxs(nil, []*core.BitcoinTx{again})
+	require.NoError(t, err)
+	require.Empty(t, added)
+
+	for range 2 {
+		claims = append(claims, claimedTxIDs(f.pass())...)
+	}
+
+	require.Equal(t, [][]byte{again.TxID[:]}, claims)
+	require.Equal(t, uint64(104), f.pendingTx(again).Height)
+	require.Empty(t, f.unprocessed())
+}
+
+// AD-1307 (security review N1, round 4): a tx claimed at its old height is pending when a deep
+// reorg and a re-index move it to another height; the receiver skips its new delivery as pending.
+// Its batch fails and the row goes back to unprocessed under its old height. It must not be lost:
+// it moves to the indexed height and is claimed again, once.
+func TestBtcStateProcessorKeepsATxPutBackFromPending(t *testing.T) {
+	t.Parallel()
+
+	f := newStateFixture(t)
+
+	tx := f.deposit(7, 100)
+	f.view.confirm(tx, 100, indexer.Hash(tx.BlockHash))
+
+	require.NoError(t, f.db.AddTxs(nil, []*core.BitcoinTx{tx}))
+	require.Equal(t, [][]byte{tx.TxID[:]}, claimedTxIDs(f.pass()))
+
+	pending := f.pendingTx(tx)
+	require.NotNil(t, pending)
+
+	// the deep reorg and the re-index: the tx is at 104 now, block 100 is another one
+	again := f.deposit(7, 104)
+	again.BlockHash = core.Hash{0x77}
+
+	f.view.mu.Lock()
+	delete(f.view.txs, indexer.Hash(tx.TxID))
+	f.view.blocks[100] = indexer.Hash{0xee}
+	f.view.mu.Unlock()
+	f.view.confirm(again, 104, indexer.Hash(again.BlockHash))
+
+	_, added, err := f.db.AddNewTxs(nil, []*core.BitcoinTx{again})
+	require.NoError(t, err)
+	require.Empty(t, added, "skipped: the tx is pending")
+
+	// the batch fails: the row goes back to unprocessed, under its old height
+	require.NoError(t, f.db.UpdateTxs(&core.BitcoinUpdateTxsData{
+		MovePendingToUnprocessed: []oCore.BaseTx{pending},
+	}, f.cfg.ChainIDConverter))
+
+	left := f.unprocessed()
+	require.Len(t, left, 1)
+	require.Equal(t, uint64(100), left[0].Height)
+
+	claims := make([][]byte, 0, 1)
+	for range 3 {
+		claims = append(claims, claimedTxIDs(f.pass())...)
+	}
+
+	require.Equal(t, [][]byte{tx.TxID[:]}, claims, "claimed again, once")
+	require.Equal(t, uint64(104), f.pendingTx(tx).Height)
+	require.Empty(t, f.unprocessed())
 }

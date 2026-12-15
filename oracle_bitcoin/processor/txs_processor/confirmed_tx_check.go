@@ -25,9 +25,12 @@ const (
 	// txConfirmed: the indexer holds the tx, confirmed at the row's height. Only such a row is
 	// claimed.
 	txConfirmed txConfirmation = iota
-	// txSuperseded: the indexer holds the tx confirmed at another height. It was mined again after
-	// a reorg, and the receiver stores it again under the new height (the row key holds the
-	// height): this row is a duplicate and is removed without a claim, so the tx is claimed once.
+	// txSuperseded: the indexer holds the tx confirmed at another height: it was mined again after
+	// a deep reorg. With the indexer's DeepReorgFatal policy that is seen only after an operator
+	// re-indexed. The row is moved to the indexed height and block (the row key holds the height),
+	// unless the tx is already stored there or is pending or processed: then the row is only
+	// removed. So the tx is claimed once, whether or not the receiver delivers it again: a row put
+	// back from pending (a failed batch) keeps its old height and is not delivered again.
 	txSuperseded
 	// txReplaced: the indexer has a different confirmed block at the row's height and does not
 	// hold the tx: a deep reorg replaced its block. The tx may still confirm again (it went back to
@@ -44,11 +47,12 @@ const (
 // database when the tx was confirmed. latest is the indexer's latest confirmed block (nil when it
 // has none), read once per pass. The indexer stores every confirmed tx that touches an address of
 // interest, as every tx the oracle stores does, so a tx is found by its txid wherever it confirmed.
+// indexed is the tx as the indexer holds it, for txSuperseded.
 func checkTxConfirmed(
 	view ConfirmedTxView, latest *indexer.BlockPoint, tx *core.BitcoinTx,
-) (txConfirmation, string, error) {
+) (txConfirmation, *indexer.Tx, string, error) {
 	if latest == nil {
-		return txUndecided, "the indexer has confirmed no block yet", nil
+		return txUndecided, nil, "the indexer has confirmed no block yet", nil
 	}
 
 	height := int64(tx.Height) //nolint:gosec // heights are not negative
@@ -57,37 +61,37 @@ func checkTxConfirmed(
 	if err == nil {
 		switch {
 		case indexed.Height > latest.Height:
-			return txUndecided, "the indexer holds the tx above its latest confirmed block", nil
+			return txUndecided, nil, "the indexer holds the tx above its latest confirmed block", nil
 		case indexed.Height != height:
-			return txSuperseded, fmt.Sprintf("the indexer holds the tx at height %d", indexed.Height), nil
+			return txSuperseded, indexed, fmt.Sprintf("the indexer holds the tx at height %d", indexed.Height), nil
 		default:
 			// The block hash may differ from the row's: the tx was mined again at the same height in
 			// another block. The claim carries neither the height nor the block.
-			return txConfirmed, "", nil
+			return txConfirmed, nil, "", nil
 		}
 	}
 
 	if !errors.Is(err, indexer.ErrNotFound) {
-		return txUndecided, "", fmt.Errorf("failed to read the tx from the indexer: %w", err)
+		return txUndecided, nil, "", fmt.Errorf("failed to read the tx from the indexer: %w", err)
 	}
 
 	if height > latest.Height {
-		return txUndecided, "the indexer has not confirmed the tx's height yet", nil
+		return txUndecided, nil, "the indexer has not confirmed the tx's height yet", nil
 	}
 
 	hash, err := view.GetBlockHash(height)
 	if errors.Is(err, indexer.ErrNotFound) {
-		return txUndecided, "the indexer does not hold the tx's height (indexed from a higher start)", nil
+		return txUndecided, nil, "the indexer does not hold the tx's height (indexed from a higher start)", nil
 	}
 
 	if err != nil {
-		return txUndecided, "", fmt.Errorf("failed to read the confirmed block at height %d: %w", height, err)
+		return txUndecided, nil, "", fmt.Errorf("failed to read the confirmed block at height %d: %w", height, err)
 	}
 
 	if hash == indexer.Hash(tx.BlockHash) {
 		// the same block without the tx: not a reorg (the addresses of interest changed?)
-		return txUndecided, "the indexer holds the tx's block but not the tx", nil
+		return txUndecided, nil, "the indexer holds the tx's block but not the tx", nil
 	}
 
-	return txReplaced, "", nil
+	return txReplaced, nil, "", nil
 }

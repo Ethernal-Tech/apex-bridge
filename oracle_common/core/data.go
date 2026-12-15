@@ -70,6 +70,13 @@ type SubmitClaimsEvents struct {
 	BatchExecutionInfo []*DBBatchInfoEvent
 }
 
+// UnprocessedTxMove re-keys an unprocessed row: From is the row as stored, To the same tx with the
+// fields the key is built from updated (and everything else, the try counts too, kept).
+type UnprocessedTxMove[TTx BaseTx] struct {
+	From TTx
+	To   TTx
+}
+
 type UpdateTxsData[
 	TTx BaseTx,
 	TProcessedTx BaseProcessedTx,
@@ -78,12 +85,12 @@ type UpdateTxsData[
 	ExpectedInvalid   []TExpectedTx
 	ExpectedProcessed []TExpectedTx
 
-	UpdateUnprocessed          []TTx             // if brc is rejected, need to update tryCount and lastTryTime
-	RemoveUnprocessed          []TTx             // a duplicate row of a tx stored under another key
-	MoveUnprocessedToPending   []TTx             // if brc is accepted, it moves to pending
-	MoveUnprocessedToProcessed []TProcessedTx    // if its bec or brc that is invalid
-	MovePendingToUnprocessed   []BaseTx          // for befc txs, also update tryCount and set lastTryTime to nil
-	MovePendingToProcessed     []BaseProcessedTx // for bec txs
+	UpdateUnprocessed          []TTx                    // if brc is rejected, need to update tryCount and lastTryTime
+	MoveUnprocessed            []UnprocessedTxMove[TTx] // a row whose key is stale (Bitcoin: re-mined at a new height)
+	MoveUnprocessedToPending   []TTx                    // if brc is accepted, it moves to pending
+	MoveUnprocessedToProcessed []TProcessedTx           // if its bec or brc that is invalid
+	MovePendingToUnprocessed   []BaseTx                 // for befc txs, also update tryCount and set lastTryTime to nil
+	MovePendingToProcessed     []BaseProcessedTx        // for bec txs
 	AddBatchInfoEvents         []*DBBatchInfoEvent
 	RemoveBatchInfoEvents      []*DBBatchInfoEvent
 }
@@ -92,7 +99,7 @@ func (d *UpdateTxsData[TTx, TProcessedTx, TExpectedTx]) Count() int {
 	return len(d.ExpectedInvalid) +
 		len(d.ExpectedProcessed) +
 		len(d.UpdateUnprocessed) +
-		len(d.RemoveUnprocessed) +
+		len(d.MoveUnprocessed) +
 		len(d.MoveUnprocessedToPending) +
 		len(d.MoveUnprocessedToProcessed) +
 		len(d.MovePendingToUnprocessed) +

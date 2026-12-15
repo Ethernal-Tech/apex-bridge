@@ -593,7 +593,7 @@ func (bd *BBoltDBBase[TTx, TProcessedTx, TExpectedTx]) UpdateTxs(
 			return err
 		}
 
-		if err := bd.removeUnprocessed(tx, data.RemoveUnprocessed); err != nil {
+		if err := bd.moveUnprocessed(tx, data.MoveUnprocessed); err != nil {
 			return err
 		}
 
@@ -692,20 +692,35 @@ func (bd *BBoltDBBase[TTx, TProcessedTx, TExpectedTx]) updateUnprocessed(
 	return nil
 }
 
-// removeUnprocessed deletes unprocessed rows without recording the txs as pending or processed: a
-// row that duplicates the same tx stored under another key.
-func (bd *BBoltDBBase[TTx, TProcessedTx, TExpectedTx]) removeUnprocessed(
-	tx *bbolt.Tx, unprocessedTxs []TTx,
+// moveUnprocessed re-keys unprocessed rows: it deletes the row under From's key and stores To under
+// its own key, unless that would duplicate the tx: a row already stored under To's key, or the tx
+// pending or processed. Then only the old row is deleted.
+func (bd *BBoltDBBase[TTx, TProcessedTx, TExpectedTx]) moveUnprocessed(
+	tx *bbolt.Tx, moves []core.UnprocessedTxMove[TTx],
 ) error {
-	for _, unprocessedTx := range unprocessedTxs {
-		if supported := bd.SupportedChains[unprocessedTx.GetChainID()]; !supported {
-			return fmt.Errorf("unsupported chain: %s", unprocessedTx.GetChainID())
+	for _, move := range moves {
+		chainID := move.From.GetChainID()
+		if supported := bd.SupportedChains[chainID]; !supported || move.To.GetChainID() != chainID {
+			return fmt.Errorf("unsupported chain or chain change: %s -> %s", chainID, move.To.GetChainID())
 		}
 
-		unprocessedBucket := tx.Bucket(ChainBucket(UnprocessedTxsBucket, unprocessedTx.GetChainID()))
+		unprocessedBucket := tx.Bucket(ChainBucket(UnprocessedTxsBucket, chainID))
 
-		if err := unprocessedBucket.Delete(unprocessedTx.UnprocessedDBKey()); err != nil {
+		if err := unprocessedBucket.Delete(move.From.UnprocessedDBKey()); err != nil {
 			return fmt.Errorf("could not remove from unprocessed txs: %w", err)
+		}
+
+		observed, err := bd.isTxObserved(tx, move.To)
+		if err != nil {
+			return err
+		}
+
+		if observed {
+			continue
+		}
+
+		if err := bd.putUnprocessedTx(tx, move.To); err != nil {
+			return err
 		}
 	}
 

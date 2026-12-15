@@ -99,6 +99,9 @@ const (
 	BitcoinAlertHistoricalBatch = "historical_batch_unverified"
 	// BitcoinAlertBatchAlreadyExecuted counts the tx of the last batch seen after the batch executed.
 	BitcoinAlertBatchAlreadyExecuted = "batch_already_executed"
+	// BitcoinAlertReplacedTx counts unprocessed txs whose block a deep reorg replaced and that the
+	// indexer does not confirm (again): not claimed until it does, an operator reviews them.
+	BitcoinAlertReplacedTx = "replaced_tx_unconfirmed"
 )
 
 // UpdateOracleBitcoinAlertCounter counts an event of the Bitcoin oracle that needs attention, by kind.

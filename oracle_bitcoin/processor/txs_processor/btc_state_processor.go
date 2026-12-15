@@ -35,7 +35,10 @@ type BtcStateProcessor struct {
 	// undecided), so a tx that waits is logged once per outcome, not on every pass. Only the txs
 	// processor's goroutine uses it.
 	reportedTxs map[string]txConfirmation
-	logger      hclog.Logger
+	// countAlert counts an alert for monitoring (telemetry.UpdateOracleBitcoinAlertCounter); tests
+	// replace it
+	countAlert func(chainID, kind string)
+	logger     hclog.Logger
 
 	state *perTickState
 }
@@ -63,6 +66,7 @@ func NewBtcStateProcessor(
 		txProcessors: txProcessors,
 		txViews:      txViews,
 		reportedTxs:  map[string]txConfirmation{},
+		countAlert:   telemetry.UpdateOracleBitcoinAlertCounter,
 		logger:       logger,
 	}, nil
 }
@@ -432,11 +436,19 @@ func (s *BtcStateProcessor) checkUnprocessedTxs(
 	for _, unprocessedTx := range relevantUnprocessedTxs {
 		s.logger.Debug("Checking if tx is relevant", "tx", unprocessedTx)
 
-		switch s.checkConfirmed(unprocessedTx, latest) {
+		result, indexed := s.checkConfirmed(unprocessedTx, latest)
+
+		switch result {
 		case txConfirmed:
 		case txSuperseded:
-			// a duplicate of the row stored under the height the tx confirmed at again
-			s.state.updateData.RemoveUnprocessed = append(s.state.updateData.RemoveUnprocessed, unprocessedTx)
+			// mined again at another height: the row moves there (or is dropped when the tx is
+			// already stored there, pending or processed) and is claimed from there
+			moved := *unprocessedTx
+			moved.Height = uint64(indexed.Height) //nolint:gosec // heights are not negative
+			moved.BlockHash = core.Hash(indexed.BlockHash)
+
+			s.state.updateData.MoveUnprocessed = append(s.state.updateData.MoveUnprocessed,
+				oracleCore.UnprocessedTxMove[*core.BitcoinTx]{From: unprocessedTx, To: &moved})
 
 			continue
 		case txReplaced, txUndecided:
@@ -540,37 +552,42 @@ func (s *BtcStateProcessor) latestConfirmed(chainID string) (*indexer.BlockPoint
 // until the new chain confirms it. It is never invalidated, as it may still confirm (it went back
 // to the mempool or is mined above the latest confirmed block): a deposit the reorg double-spent
 // stays unprocessed for good, with a critical alert, until an operator retires it.
-func (s *BtcStateProcessor) checkConfirmed(tx *core.BitcoinTx, latest *indexer.BlockPoint) txConfirmation {
+func (s *BtcStateProcessor) checkConfirmed(
+	tx *core.BitcoinTx, latest *indexer.BlockPoint,
+) (txConfirmation, *indexer.Tx) {
 	txID := common.BitcoinTxHashBytesToString(tx.TxID[:])
 	key := string(tx.UnprocessedDBKey())
 
-	result, reason, err := checkTxConfirmed(s.txViews[tx.OriginChainID], latest, tx)
+	result, indexed, reason, err := checkTxConfirmed(s.txViews[tx.OriginChainID], latest, tx)
 	if err != nil {
 		// a read error is not remembered: the next one is logged again
 		s.logger.Error("Failed to check that the tx is still confirmed, it is not claimed now",
 			"chainID", tx.OriginChainID, "txID", txID, "err", err)
 
-		return result
+		return result, nil
 	}
 
 	if result == txConfirmed || result == txSuperseded {
 		delete(s.reportedTxs, key)
 
 		if result == txSuperseded {
-			s.logger.Info("A tx was confirmed again at another height, its old row is removed",
+			s.logger.Info("A tx was confirmed again at another height, its row moves there",
 				"chainID", tx.OriginChainID, "txID", txID, "height", tx.Height, "reason", reason)
 		}
 
-		return result
+		return result, indexed
 	}
 
 	if reported, ok := s.reportedTxs[key]; ok && reported == result {
-		return result
+		return result, nil
 	}
 
 	s.reportedTxs[key] = result
 
 	if result == txReplaced {
+		// monitoring counts the stuck deposits; once per tx per process, as the alert
+		s.countAlert(tx.OriginChainID, telemetry.BitcoinAlertReplacedTx)
+
 		s.logger.Error("CRITICAL ALERT: a stored tx is no longer confirmed on the chain the indexer follows "+
 			"(a deep reorg replaced its block); it is not claimed until the indexer confirms it again. "+
 			"If the reorg double-spent it, an operator has to retire it",
@@ -580,7 +597,7 @@ func (s *BtcStateProcessor) checkConfirmed(tx *core.BitcoinTx, latest *indexer.B
 			"chainID", tx.OriginChainID, "txID", txID, "height", tx.Height, "reason", reason)
 	}
 
-	return result
+	return result, nil
 }
 
 func (s *BtcStateProcessor) UpdateBridgingRequestStates(
