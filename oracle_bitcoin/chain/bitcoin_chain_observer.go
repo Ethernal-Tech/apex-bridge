@@ -87,8 +87,10 @@ func newBitcoindSource(
 		User:       config.NodeRPC.User,
 		Password:   config.NodeRPC.Password,
 		CookieFile: config.NodeRPC.CookieFile,
-		Network:    network,
-		Logger:     logger,
+		// the operator's opt-in for credentials over plain http on a trusted private network
+		AllowInsecureHTTP: config.NodeRPC.AllowInsecureHTTP,
+		Network:           network,
+		Logger:            logger,
 	})
 }
 

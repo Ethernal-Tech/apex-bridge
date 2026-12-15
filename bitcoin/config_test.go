@@ -138,7 +138,10 @@ func TestValidateBounds(t *testing.T) {
 		"node url empty":                {func(c *BitcoinChainConfig) { c.NodeRPC.URL = "" }, "nodeRpc.url"},
 		"node url scheme":               {func(c *BitcoinChainConfig) { c.NodeRPC.URL = "ftp://host" }, "nodeRpc.url"},
 		"node user without password":    {func(c *BitcoinChainConfig) { c.NodeRPC.Password = "" }, "together"},
-		"node user and cookie":          {func(c *BitcoinChainConfig) { c.NodeRPC.CookieFile = "/x/.cookie" }, "either"},
+		"fallback url scheme": {func(c *BitcoinChainConfig) {
+			c.FallbackBroadcasters = []NodeRPC{{URL: "http://127.0.0.1:1"}, {URL: "ftp://host"}}
+		}, "fallbackBroadcasters[1]"},
+		"node user and cookie": {func(c *BitcoinChainConfig) { c.NodeRPC.CookieFile = "/x/.cookie" }, "either"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -223,6 +226,68 @@ func TestSampleConfigLoadsAndRoundTrips(t *testing.T) {
 
 	_, err = NewBitcoinChainConfig(noMax)
 	require.ErrorContains(t, err, "maxFeeRateSatPerKvB is required")
+}
+
+// AD-1274: credentials, or a url path or query, over plain http to a host that is not loopback are
+// refused by validation unless nodeRpc.allowInsecureHttp is set, the same rule as the library's
+// node client. The flag is checked on the fallback broadcasters too.
+func TestNodeRPCTransportSecurity(t *testing.T) {
+	t.Parallel()
+
+	const errSub = "allowInsecureHttp"
+
+	for name, tc := range map[string]struct {
+		rpc     NodeRPC
+		refused bool
+	}{
+		"http private ip, user":         {NodeRPC{URL: "http://10.0.0.5:8332", User: "u", Password: "p"}, true},
+		"http hostname, cookie":         {NodeRPC{URL: "http://bitcoind:8332", CookieFile: "/x/.cookie"}, true},
+		"http remote, key in path":      {NodeRPC{URL: "http://node.example/key"}, true},
+		"http remote, query":            {NodeRPC{URL: "http://node.example/?k=v"}, true},
+		"http remote, userinfo":         {NodeRPC{URL: "http://u:p@node.example"}, true},
+		"http private ip, user, opt in": {NodeRPC{URL: "http://10.0.0.5:8332", User: "u", Password: "p", AllowInsecureHTTP: true}, false},
+		"http hostname, cookie, opt in": {NodeRPC{URL: "http://bitcoind:8332", CookieFile: "/x/.cookie", AllowInsecureHTTP: true}, false},
+		"https remote, user":            {NodeRPC{URL: "https://node.example:8332/key", User: "u", Password: "p"}, false},
+		"http loopback ip, user":        {NodeRPC{URL: "http://127.0.0.1:18443", User: "u", Password: "p"}, false},
+		"http ipv6 loopback, cookie":    {NodeRPC{URL: "http://[::1]:18443", CookieFile: "/x/.cookie"}, false},
+		"http localhost, user":          {NodeRPC{URL: "http://LocalHost:18443/wallet", User: "u", Password: "p"}, false},
+		"http remote, no credentials":   {NodeRPC{URL: "http://node.example:8332"}, false},
+		"http remote, root path":        {NodeRPC{URL: "http://node.example:8332/"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			err := tc.rpc.validate()
+			if !tc.refused {
+				require.NoError(t, err)
+
+				return
+			}
+
+			require.ErrorContains(t, err, errSub)
+			require.NotContains(t, err.Error(), "node.example", "the url is never echoed")
+
+			// the chain config refuses it as the node and as a fallback broadcaster
+			cfg := validConfig()
+			cfg.NodeRPC = tc.rpc
+			require.ErrorContains(t, cfg.Validate(), errSub)
+
+			cfg = validConfig()
+			cfg.FallbackBroadcasters = []NodeRPC{tc.rpc}
+			require.ErrorContains(t, cfg.Validate(), "fallbackBroadcasters[0]")
+		})
+	}
+
+	// the flag shows in String, the credentials never do
+	n := NodeRPC{URL: "http://10.0.0.5:8332/SECRETKEY", User: "SECRETUSER", Password: "SECRETPASS", AllowInsecureHTTP: true}
+	require.Contains(t, n.String(), "insecure: true")
+	require.NotContains(t, n.String(), "SECRET")
+	require.NotContains(t, NodeRPC{URL: "https://node.example"}.String(), "insecure")
+
+	// the json name of the field
+	raw, err := json.Marshal(n)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"allowInsecureHttp":true`)
 }
 
 func TestNodeRPCDoesNotLeak(t *testing.T) {
