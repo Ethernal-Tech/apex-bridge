@@ -132,6 +132,29 @@ func TestMoveUnprocessed(t *testing.T) {
 		require.Empty(t, unprocessedByKey(t, db))
 	})
 
+	// AD-1307 (security review): a tx that was already processed is not put back to be claimed
+	t.Run("only deletes when the tx is processed", func(t *testing.T) {
+		t.Parallel()
+
+		db, cfg := newBtcDB(t)
+
+		old := row(1, 100)
+		processed := moved(old, 104).ToProcessedBitcoinTx(false)
+
+		require.NoError(t, db.AddTxs([]*core.ProcessedBitcoinTx{processed}, []*core.BitcoinTx{old}))
+		require.Len(t, unprocessedByKey(t, db), 1)
+
+		require.NoError(t, db.UpdateTxs(&oCore.UpdateTxsData[*core.BitcoinTx, *core.ProcessedBitcoinTx,
+			*core.BridgeExpectedBitcoinTx]{MoveUnprocessed: []oCore.UnprocessedTxMove[*core.BitcoinTx]{move(old, moved(old, 104))}},
+			cfg.ChainIDConverter))
+
+		require.Empty(t, unprocessedByKey(t, db), "the row at 100 is gone and nothing is put at 104")
+
+		stored, err := db.GetProcessedTx(oCore.DBTxID{ChainID: common.ChainIDStrBitcoin, DBKey: processed.GetTxHash()})
+		require.NoError(t, err)
+		require.NotNil(t, stored, "the processed tx is kept")
+	})
+
 	t.Run("an unsupported chain rolls the update back", func(t *testing.T) {
 		t.Parallel()
 
