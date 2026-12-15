@@ -26,6 +26,7 @@ func (bd *BBoltDatabase) Init(db *bbolt.DB, appConfig *cCore.AppConfig, typeRegi
 	bd.BBoltDBBase.DB = db
 	bd.SupportedChains = make(map[string]bool, len(appConfig.BitcoinChains))
 	bd.TypeRegister = typeRegister
+	bd.ExpectedKeyResolver = expectedKeyByHash
 
 	for _, chain := range appConfig.BitcoinChains {
 		bd.SupportedChains[chain.ChainID] = true
@@ -55,6 +56,26 @@ func (bd *BBoltDatabase) AddExpectedTxs(expectedTxs []*core.BridgeExpectedBitcoi
 
 		return false, nil
 	})
+}
+
+// expectedKeyByHash returns the key of the stored expected row of the chain and hash of expected (the
+// bucket is the chain's). ReplaceExpectedTx changes the key of a row (the TTL is in it) while the state
+// processor may hold the old copy, so a move to processed resolves the row by hash, not by the key it
+// was read with. The key of expected itself is returned when no row has the hash.
+func expectedKeyByHash(bucket *bbolt.Bucket, expected *core.BridgeExpectedBitcoinTx) []byte {
+	if key := expected.DBKey(); bucket.Get(key) != nil {
+		return key
+	}
+
+	cursor := bucket.Cursor()
+
+	for k, _ := cursor.First(); k != nil; k, _ = cursor.Next() {
+		if bytes.HasSuffix(k, expected.Hash[:]) {
+			return bytes.Clone(k)
+		}
+	}
+
+	return expected.DBKey()
 }
 
 // ReplaceExpectedTx replaces the expected tx old with replacement, of the same chain and hash, in
