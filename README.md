@@ -142,6 +142,12 @@ instead. Whatever the source, a `user:password` is written in plain text into th
 but the validator components config, the relayer config and the chain ids file are not written as one transaction: if
 the command fails in between, the files written so far stay updated, so rerun it.
 
+**Bitcoin relayer broadcasting.** The relayer sends a confirmed batch with `sendrawtransaction` through `nodeRpc`, and
+tries the optional `fallbackBroadcasters` (same format as `nodeRpc`) when the node does not take it. A fallback's
+acceptance counts only when the primary node itself knows the transaction, checked with `getmempoolentry` and then
+`getrawtransaction`. Run the primary node with `-txindex=1`: without it a fallback-accepted transaction that is already
+mined cannot be verified, and the batch is retried until the node's mempool or index shows it.
+
 # How to generate ecdsa keys for evm relayer(s)
 ```shell
 $ go run ./main.go wallet-create --chain nexus --validator-data-dir /home/bbs/cardano --type relayer-evm --show-pk
@@ -679,6 +685,27 @@ $ apex-bridge bridge-admin update-chain-max-number-of-transactions \
         --key 922769e22b70614d4172fc899126785841f4de7d7c009fc338923ce50683023d
 ```
 - instead of `--key` it is possible to set key secret manager configuration file with `--key-config /path/config.json`.
+- Bitcoin chain: the receivers of one batch must fit a single TRUC transaction. Keep
+  `max-number-of-transactions × MaxReceiversPerBridgingRequest × 43 vB` (a P2TR/P2WSH output) within
+  the batcher's receiver output budget (`txbuilder.ReceiverOutputBudget`), with room for at least 2
+  extra inputs:
+
+  | Validators | Budget (1 bridging + 1 fee input) | Each extra input | Budget with 2 extra inputs |
+  |---:|---:|---:|---:|
+  | 4 | 9,600 vB | 133.5 vB | 9,333 vB |
+  | 5 | 9,550 vB | 158.25 vB | 9,233 vB |
+  | 7 | 9,483 vB | 191.75 vB | 9,099 vB |
+  | 10 | 9,366 vB | 250.5 vB | 8,865 vB |
+
+  Example: 20 × 4 × 43 = 3,440 vB fits every row. Recheck the rule whenever one of its terms grows:
+  an admin raises the chain's batch size with this command, a validator config raises
+  `MaxReceiversPerBridgingRequest`, or the validator set grows (larger inputs, smaller budget).
+- If a Bitcoin batch does not fit, the batcher builds nothing and logs `ALERT: the receivers do not
+  fit one Bitcoin batch` (`ErrTooManyOutputs`). The batcher does not split or skip transactions, so
+  every following round fails the same way and no Bitcoin payout goes out. The way out is to lower
+  the chain's batch size with this command: the bridge counts the transactions of the next batch
+  with the current value, so the next round gets fewer transactions and builds; the rest go into
+  the following batches.
 
 ```shell
 $ apex-bridge bridge-admin set-min-amounts \
