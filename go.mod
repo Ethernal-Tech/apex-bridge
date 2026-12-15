@@ -10,7 +10,7 @@ replace github.com/blinklabs-io/gouroboros => github.com/Ethernal-Tech/gouroboro
 
 require (
 	github.com/DataDog/dd-trace-go/v2 v2.12.0
-	github.com/Ethernal-Tech/bitcoin-infrastructure v0.0.0-20261210125915-cb744766336a
+	github.com/Ethernal-Tech/bitcoin-infrastructure v0.0.0-20261211100346-e94e2f4c3473
 	github.com/Ethernal-Tech/blockchain-event-tracker v0.0.0-20261023113908-ed976452bc2d
 	github.com/Ethernal-Tech/bn256 v0.0.0-20240711150404-47c82e53dd19
 	github.com/Ethernal-Tech/cardano-infrastructure v0.0.0-20261120094405-a929f370b67e
@@ -21,6 +21,7 @@ require (
 	github.com/btcsuite/btcd/btcec/v2 v2.5.1
 	github.com/btcsuite/btcd/chaincfg/v2 v2.0.0
 	github.com/btcsuite/btcd/chainhash/v2 v2.0.0
+	github.com/btcsuite/btcd/psbt/v2 v2.0.1
 	github.com/btcsuite/btcd/txscript/v2 v2.0.1
 	github.com/btcsuite/btcd/wire/v2 v2.0.2
 	github.com/ethereum/go-ethereum v1.17.10
@@ -74,7 +75,6 @@ require (
 	github.com/bits-and-blooms/bitset v1.25.0 // indirect
 	github.com/blendle/zapdriver v1.3.1 // indirect
 	github.com/btcsuite/btcd/btcutil/v2 v2.0.0 // indirect
-	github.com/btcsuite/btcd/psbt/v2 v2.0.1 // indirect
 	github.com/btcsuite/btclog v1.0.0 // indirect
 	github.com/cenkalti/backoff/v4 v4.3.0 // indirect
 	github.com/cenkalti/backoff/v5 v5.0.3 // indirect

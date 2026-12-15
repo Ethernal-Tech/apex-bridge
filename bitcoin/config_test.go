@@ -97,6 +97,7 @@ func TestValidateBounds(t *testing.T) {
 		"max inputs negative":         {func(c *BitcoinChainConfig) { c.MaxInputsPerBatch = -1 }, "maxInputsPerBatch"},
 		"min bridging above max":      {func(c *BitcoinChainConfig) { c.MaxInputsPerBatch = 5; c.MinBridgingInputs = 6 }, "minBridgingInputs"},
 		"fee utxo count high":         {func(c *BitcoinChainConfig) { c.MaxFeeUtxoCount = 41 }, "maxFeeUtxoCount"},
+		"fee utxo count 40":           {func(c *BitcoinChainConfig) { c.MaxFeeUtxoCount = 40 }, "maxFeeUtxoCount"},
 		"min fee zero":                {func(c *BitcoinChainConfig) { c.MinFeeForBridging = big.NewInt(0) }, "minFeeForBridging"},
 		"min fee not whole sats":      {func(c *BitcoinChainConfig) { c.MinFeeForBridging = big.NewInt(1_000_000_000_001) }, "minFeeForBridging"},
 		"network unknown":             {func(c *BitcoinChainConfig) { c.Network = "testnet3" }, "unsupported bitcoin network"},
@@ -165,6 +166,7 @@ func TestValidateBounds(t *testing.T) {
 			c.FeeRate.MaxFeeRateSatPerKvB = 3_333_333
 		},
 		"max inputs 80":             func(c *BitcoinChainConfig) { c.MaxInputsPerBatch = 80; c.MinBridgingInputs = 80 },
+		"fee utxo count 39":         func(c *BitcoinChainConfig) { c.MaxFeeUtxoCount = 39 },
 		"regtest one confirmation":  func(c *BitcoinChainConfig) { c.ConfirmationBlockCount = 1 },
 		"mainnet six confirmations": func(c *BitcoinChainConfig) { c.Network = "mainnet"; c.ConfirmationBlockCount = 6 },
 		"cookie auth": func(c *BitcoinChainConfig) {

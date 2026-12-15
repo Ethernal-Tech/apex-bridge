@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 
+	clibitcoin "github.com/Ethernal-Tech/apex-bridge/cli/bitcoin"
 	clibridgeadmin "github.com/Ethernal-Tech/apex-bridge/cli/bridge-admin"
 	clicreateaddress "github.com/Ethernal-Tech/apex-bridge/cli/create-address"
 	clideployevm "github.com/Ethernal-Tech/apex-bridge/cli/deploy-evm"
@@ -47,6 +48,7 @@ func (rc *RootCommand) registerSubCommands() {
 		clideployevm.GetDeployEVMCommand(),
 		clideploysolana.GetDeploySolanaCommand(),
 		clibridgeadmin.GetBridgeAdminCommand(),
+		clibitcoin.GetBitcoinCommand(),
 		cliversion.GetVersionCommand(),
 		cliscversion.GetScVersionCommand(),
 	)
