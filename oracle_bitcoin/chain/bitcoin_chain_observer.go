@@ -450,14 +450,7 @@ func (bo *BitcoinChainObserverImpl) watch() {
 				bo.logger.Error("Failed to process the unprocessed confirmed txs", "chainID", bo.config.ChainID, "err", err)
 			}
 		case err := <-syncer.ErrorCh():
-			// the syncer has stopped itself: a deep reorg or an inconsistency between the node and the
-			// stored state. Restarting it would only fail again, an operator has to step in.
-			bo.logger.Error("CRITICAL ALERT: the bitcoin indexer stopped with a fatal error",
-				"alert", "critical", "chainID", bo.config.ChainID, "err", err)
-
-			if bo.fatalHook != nil {
-				bo.fatalHook(bo.config.ChainID, err)
-			}
+			bo.reportFatal(err)
 
 			return
 		case err := <-syncer.AlertCh():
@@ -466,8 +459,13 @@ func (bo *BitcoinChainObserverImpl) watch() {
 			if bo.isStalled() {
 				bo.logger.Warn("The bitcoin indexer is not making progress, restarting it", "chainID", bo.config.ChainID)
 
-				if err := bo.restart(); err != nil {
+				fatal, err := bo.restart()
+				if err != nil {
 					bo.logger.Error("Failed to restart the bitcoin indexer", "chainID", bo.config.ChainID, "err", err)
+				}
+
+				if fatal {
+					return
 				}
 			}
 		}
@@ -535,25 +533,50 @@ func IsStalled(prevHeight int64, point *indexer.BlockPoint, nodeTip int64, confi
 	return latest <= prevHeight
 }
 
-func (bo *BitcoinChainObserverImpl) restart() error {
+// reportFatal handles the fatal error that stopped the syncer: a deep reorg or an inconsistency
+// between the node and the stored state. Restarting it would only fail again, an operator has to
+// step in.
+func (bo *BitcoinChainObserverImpl) reportFatal(err error) {
+	bo.logger.Error("CRITICAL ALERT: the bitcoin indexer stopped with a fatal error",
+		"alert", "critical", "chainID", bo.config.ChainID, "err", err)
+
+	if bo.fatalHook != nil {
+		bo.fatalHook(bo.config.ChainID, err)
+	}
+}
+
+// restart replaces a stalled syncer. It tells whether the old syncer had stopped with a fatal error
+// in the meantime: then it is reported and no new syncer is started.
+func (bo *BitcoinChainObserverImpl) restart() (fatal bool, err error) {
 	bo.mu.Lock()
 	old := bo.syncer
 	bo.mu.Unlock()
 
 	if old != nil {
 		_ = old.Close()
+
+		// A fatal error may have come while the stall was checked. Close waits for the syncer's
+		// goroutine, which puts a fatal error in the buffered ErrorCh before it exits, so after Close
+		// it is there or was never sent: it must not be lost with the old syncer.
+		select {
+		case fatalErr := <-old.ErrorCh():
+			bo.reportFatal(fatalErr)
+
+			return true, nil
+		default:
+		}
 	}
 
 	syncer, err := bo.newSyncer()
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	bo.mu.Lock()
 	if bo.disposed {
 		bo.mu.Unlock()
 
-		return nil
+		return false, nil
 	}
 
 	bo.syncer = syncer
@@ -561,5 +584,5 @@ func (bo *BitcoinChainObserverImpl) restart() error {
 
 	go bo.startSyncer(syncer)
 
-	return nil
+	return false, nil
 }

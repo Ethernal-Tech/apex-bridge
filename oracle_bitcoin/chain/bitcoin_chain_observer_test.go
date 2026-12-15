@@ -466,3 +466,56 @@ func pkgGoFiles(t *testing.T, dir string) []string {
 
 	return files
 }
+
+// fatalOnCloseSyncer is a syncer whose fatal error comes while the watchdog checks the stall: it is
+// in the buffered ErrorCh once Close returns, as with the indexer's syncer.
+type fatalOnCloseSyncer struct {
+	fakeSyncer
+	err error
+}
+
+func (s *fatalOnCloseSyncer) Close() error {
+	s.errCh <- s.err
+
+	return nil
+}
+
+// AD-1307 (Codex review): a fatal error that comes while the watchdog restarts a stalled syncer is
+// reported, not lost with the old syncer, and no new syncer is started.
+func TestRestartReportsAFatalErrorOfTheOldSyncer(t *testing.T) {
+	t.Parallel()
+
+	observer := newTestObserver(t, t.Context(), &core.BitcoinTxsReceiverMock{}, nil)
+
+	var reported []error
+
+	observer.SetFatalErrorHook(func(_ string, err error) { reported = append(reported, err) })
+
+	old := &fatalOnCloseSyncer{fakeSyncer: *newFakeSyncer(), err: fmt.Errorf("%w: deep reorg", indexer.ErrBlockIndexerFatal)}
+	observer.setSyncer(old)
+
+	started := 0
+	observer.newSyncer = func() (blockSyncer, error) {
+		started++
+
+		return newFakeSyncer(), nil
+	}
+
+	fatal, err := observer.restart()
+	require.NoError(t, err)
+	require.True(t, fatal)
+	require.Len(t, reported, 1)
+	require.ErrorIs(t, reported[0], indexer.ErrBlockIndexerFatal)
+	require.Zero(t, started, "no new syncer after a fatal error")
+	require.Same(t, blockSyncer(old), observer.currentSyncer())
+
+	// a stall without a fatal error restarts the syncer
+	observer.setSyncer(newFakeSyncer())
+
+	fatal, err = observer.restart()
+	require.NoError(t, err)
+	require.False(t, fatal)
+	require.Equal(t, 1, started)
+	require.Len(t, reported, 1)
+	require.NoError(t, observer.Dispose())
+}
