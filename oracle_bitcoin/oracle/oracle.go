@@ -11,6 +11,7 @@ import (
 	btc_chain "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/chain"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
 	databaseaccess "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/database_access"
+	failedtxprocessors "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/processor/tx_processors/failed"
 	successtxprocessors "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/processor/tx_processors/success"
 	btctxprocessor "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/processor/txs_processor"
 	oChain "github.com/Ethernal-Tech/apex-bridge/oracle_common/chain"
@@ -78,6 +79,7 @@ func NewBitcoinOracle(
 
 	successProcessors = append(successProcessors,
 		successtxprocessors.NewBitcoinBatchExecutedProcessor(logger),
+		failedtxprocessors.NewBitcoinBatchExecutionFailedProcessor(logger),
 		successtxprocessors.NewBitcoinHotWalletIncrementProcessor(logger),
 		successtxprocessors.NewBitcoinBridgingRequestedProcessor(refundRequestProcessor, logger, cardanoChainInfos),
 	)

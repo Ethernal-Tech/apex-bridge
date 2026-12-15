@@ -128,6 +128,24 @@ const (
 	BitcoinAlertHistoricalBatch = "historical_batch_unverified"
 	// BitcoinAlertBatchAlreadyExecuted counts the tx of the last batch seen after the batch executed.
 	BitcoinAlertBatchAlreadyExecuted = "batch_already_executed"
+	// BitcoinAlertBatchAlreadyFailed counts the cancel of the last batch seen after the batch failed.
+	BitcoinAlertBatchAlreadyFailed = "batch_already_failed"
+	// BitcoinAlertBatchConflictingSpend counts confirmed txs that spend the required fee input of an
+	// in-flight batch and are neither a version nor a cancel of it; the batch is claimed as failed.
+	BitcoinAlertBatchConflictingSpend = "batch_conflicting_spend"
+	// BitcoinAlertBatchConflictPaysReceiver counts such txs that also pay a receiver of the batch; no claim.
+	BitcoinAlertBatchConflictPaysReceiver = "batch_conflict_pays_receiver"
+	// BitcoinAlertBatchInputConflict counts confirmed txs that spend inputs of an in-flight batch other
+	// than its required fee input and are not a version of it; no claim.
+	BitcoinAlertBatchInputConflict = "batch_input_conflict"
+	// BitcoinAlertUnconfirmedTx counts txs above the latest confirmed height handed to the oracle.
+	BitcoinAlertUnconfirmedTx = "unconfirmed_tx"
+	// BitcoinAlertBatchTagMismatch counts SKYB/SKYC tagged spends whose batch id is not an in-flight batch
+	// they settle.
+	BitcoinAlertBatchTagMismatch = "batch_tag_mismatch"
+	// BitcoinAlertDoubleSettlement counts a second, different settlement of one batch (the batch and its
+	// cancel both confirmed, or a batch confirmed after the bridge failed it).
+	BitcoinAlertDoubleSettlement = "batch_double_settlement"
 )
 
 // UpdateOracleBitcoinAlertCounter counts an event of the Bitcoin oracle that needs attention, by kind.

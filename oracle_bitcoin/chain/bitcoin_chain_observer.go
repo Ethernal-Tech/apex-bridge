@@ -165,7 +165,15 @@ func (bo *BitcoinChainObserverImpl) indexerConfig() indexer.BlockIndexerConfig {
 		ConfirmationBlockCount: bo.config.ConfirmationBlockCount,
 		AddressesOfInterest:    bo.addressesOfInterest,
 		// a deep reorg stops the indexer: a deposit may already have been claimed and an
-		// operator has to decide
+		// operator has to decide.
+		//
+		// SAFETY INVARIANT of batch settlement: a tx reaches the receiver only once its block is
+		// ConfirmationBlockCount deep, and a reorg deeper than that is fatal here. Neither this policy
+		// nor the depth may be weakened for Bitcoin. This stops only the indexer: a stored settlement
+		// is safe after a deep reorg only with AD-1307 (#500), which stops the oracle and re-checks
+		// unprocessed txs against the confirmed view before a claim
+		// (processor/txs_processor/batch_settlement.go; the receiver refuses a tx above the latest
+		// confirmed height).
 		DeepReorgPolicy: indexer.DeepReorgFatal,
 	}
 }

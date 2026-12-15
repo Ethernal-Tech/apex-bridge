@@ -1,6 +1,10 @@
 package databaseaccess
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
 	cCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
@@ -22,8 +26,84 @@ func (bd *BBoltDatabase) Init(db *bbolt.DB, appConfig *cCore.AppConfig, typeRegi
 	bd.BBoltDBBase.DB = db
 	bd.SupportedChains = make(map[string]bool, len(appConfig.BitcoinChains))
 	bd.TypeRegister = typeRegister
+	bd.ExpectedKeyResolver = expectedKeyByHash
 
 	for _, chain := range appConfig.BitcoinChains {
 		bd.SupportedChains[chain.ChainID] = true
 	}
+}
+
+// AddExpectedTxs stores the expected txs whose chain and hash are not stored yet, expected or
+// processed. The key of an expected tx holds its TTL; a row stored before the TTL was set has
+// another key for the same batch, so the key alone would let a batch in twice (and a batch already
+// claimed be expected again).
+func (bd *BBoltDatabase) AddExpectedTxs(expectedTxs []*core.BridgeExpectedBitcoinTx) error {
+	return bd.AddExpectedTxsUnless(expectedTxs, func(tx *bbolt.Tx, expected *core.BridgeExpectedBitcoinTx) (bool, error) {
+		for _, name := range []string{cDatabaseaccess.ExpectedTxsBucket, cDatabaseaccess.ProcessedExpectedTxsBucket} {
+			bucket := tx.Bucket(cDatabaseaccess.ChainBucket(name, expected.ChainID))
+			if bucket == nil {
+				continue
+			}
+
+			cursor := bucket.Cursor()
+
+			for k, _ := cursor.First(); k != nil; k, _ = cursor.Next() {
+				if bytes.HasSuffix(k, expected.Hash[:]) {
+					return true, nil
+				}
+			}
+		}
+
+		return false, nil
+	})
+}
+
+// expectedKeyByHash returns the key of the stored expected row of the chain and hash of expected (the
+// bucket is the chain's). ReplaceExpectedTx changes the key of a row (the TTL is in it) while the state
+// processor may hold the old copy, so a move to processed resolves the row by hash, not by the key it
+// was read with. The key of expected itself is returned when no row has the hash.
+func expectedKeyByHash(bucket *bbolt.Bucket, expected *core.BridgeExpectedBitcoinTx) []byte {
+	if key := expected.DBKey(); bucket.Get(key) != nil {
+		return key
+	}
+
+	cursor := bucket.Cursor()
+
+	for k, _ := cursor.First(); k != nil; k, _ = cursor.Next() {
+		if bytes.HasSuffix(k, expected.Hash[:]) {
+			return bytes.Clone(k)
+		}
+	}
+
+	return expected.DBKey()
+}
+
+// ReplaceExpectedTx replaces the expected tx old with replacement, of the same chain and hash, in
+// one transaction. It does nothing when old is no longer expected (it was claimed meanwhile).
+func (bd *BBoltDatabase) ReplaceExpectedTx(old, replacement *core.BridgeExpectedBitcoinTx) error {
+	if old.ChainID != replacement.ChainID || old.Hash != replacement.Hash {
+		return fmt.Errorf("replacement of expected tx %x is another tx %x", old.Hash, replacement.Hash)
+	}
+
+	if !bd.SupportedChains[old.ChainID] {
+		return fmt.Errorf("unsupported chain: %s", old.ChainID)
+	}
+
+	data, err := json.Marshal(replacement)
+	if err != nil {
+		return fmt.Errorf("could not marshal expected tx: %w", err)
+	}
+
+	return bd.DB.Update(func(tx *bbolt.Tx) error {
+		bucket := tx.Bucket(cDatabaseaccess.ChainBucket(cDatabaseaccess.ExpectedTxsBucket, old.ChainID))
+		if bucket.Get(old.DBKey()) == nil {
+			return nil
+		}
+
+		if err := bucket.Delete(old.DBKey()); err != nil {
+			return err
+		}
+
+		return bucket.Put(replacement.DBKey(), data)
+	})
 }

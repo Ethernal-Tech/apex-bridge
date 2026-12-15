@@ -45,6 +45,15 @@ type RefundBridgingRequestBtcMetadata struct {
 	OperationFee *big.Int `json:"of,omitempty"`
 }
 
+// BtcTxTypeBatchExecutionFailed is the oracle-internal type of a confirmed tx that proves a batch
+// failed: cancel_b (or a cancel of another version of the batch) confirmed, so the batch can never
+// execute. It selects the processor that submits the BatchExecutionFailedClaim. It never leaves the
+// oracle database.
+const BtcTxTypeBatchExecutionFailed common.BridgingTxType = "batchFailed"
+
+// BatchExecutedBtcMetadata is the metadata of a tx that settles a batch: t is
+// common.BridgingTxTypeBatchExecution for a tx that executed it (b or another version of b) and
+// BtcTxTypeBatchExecutionFailed for a cancel that failed it.
 type BatchExecutedBtcMetadata struct {
 	BridgingTxType common.BridgingTxType `json:"t"`
 	BatchNonceID   uint64                `json:"n"`
