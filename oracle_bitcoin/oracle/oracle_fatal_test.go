@@ -70,22 +70,22 @@ type fakeSubmitter struct {
 
 func newFakeSubmitter() *fakeSubmitter { return &fakeSubmitter{done: make(chan struct{})} }
 
-func (f *fakeSubmitter) Start(ctx context.Context) {
-	go func() {
-		defer close(f.done)
+func (f *fakeSubmitter) Start(ctx context.Context) { go f.Run(ctx) }
 
-		ticker := time.NewTicker(tick)
-		defer ticker.Stop()
+func (f *fakeSubmitter) Run(ctx context.Context) {
+	defer close(f.done)
 
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				f.calls.Add(1)
-			}
+	ticker := time.NewTicker(tick)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			f.calls.Add(1)
 		}
-	}()
+	}
 }
 
 // fakeObserver keeps the fatal error hook and the hand-over gate the oracle sets; the test fires
@@ -173,7 +173,7 @@ func newFakeOracle(t *testing.T) *fakeOracle {
 		observers = append(observers, obs)
 	}
 
-	submitters := make([]oCore.ConfirmedBlocksSubmitter, 0, len(f.submitters))
+	submitters := make([]core.ConfirmedBlocksSubmitter, 0, len(f.submitters))
 	for _, s := range f.submitters {
 		submitters = append(submitters, s)
 	}

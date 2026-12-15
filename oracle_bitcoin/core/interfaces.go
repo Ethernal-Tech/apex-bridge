@@ -1,6 +1,8 @@
 package core
 
 import (
+	"context"
+
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
@@ -21,6 +23,14 @@ type BitcoinChainObserver interface {
 	// SetHandOverGate holds back the hand-over of confirmed txs to the txs receiver until gate is
 	// closed. Call it before Start.
 	SetHandOverGate(gate <-chan struct{})
+}
+
+// ConfirmedBlocksSubmitter is the confirmed blocks submitter of a Bitcoin chain. Run submits until
+// ctx is done and returns after its last call, so the oracle can wait for it before the caller
+// closes the databases; Start runs it on its own goroutine.
+type ConfirmedBlocksSubmitter interface {
+	oCore.ConfirmedBlocksSubmitter
+	Run(ctx context.Context)
 }
 
 type Oracle interface {

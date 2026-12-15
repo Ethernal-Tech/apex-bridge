@@ -36,14 +36,16 @@ type OracleImpl struct {
 	errorCh   chan error
 	fatalOnce sync.Once
 	// syncedCh is closed once every chain's indexer has synced cleanly with its node; it is the
-	// observers' hand-over gate.
+	// observers' hand-over gate. workers tracks startProcessingWhenSynced and the components it
+	// starts; Dispose waits for them, since the caller closes the databases after Dispose.
 	syncedCh                 chan struct{}
 	syncWaitLogInterval      time.Duration // syncWaitLogInterval; tests shorten it
+	workers                  sync.WaitGroup
 	appConfig                *oCore.AppConfig
 	bitcoinTxsProcessor      oCore.TxsProcessor
 	expectedTxsFetcher       oCore.ExpectedTxsFetcher
 	bitcoinChainObservers    []core.BitcoinChainObserver
-	confirmedBlockSubmitters []oCore.ConfirmedBlocksSubmitter
+	confirmedBlockSubmitters []core.ConfirmedBlocksSubmitter
 	logger                   hclog.Logger
 }
 
@@ -140,7 +142,7 @@ func NewBitcoinOracle(
 	)
 
 	bitcoinChainObservers := make([]core.BitcoinChainObserver, 0, len(appConfig.BitcoinChains))
-	confirmedBlockSubmitters := make([]oCore.ConfirmedBlocksSubmitter, 0, len(appConfig.BitcoinChains))
+	confirmedBlockSubmitters := make([]core.ConfirmedBlocksSubmitter, 0, len(appConfig.BitcoinChains))
 
 	for _, bitcoinChainConfig := range appConfig.BitcoinChains {
 		chainID := bitcoinChainConfig.ChainID
@@ -216,7 +218,7 @@ func newOracle(
 	txsProcessor oCore.TxsProcessor,
 	expectedTxsFetcher oCore.ExpectedTxsFetcher,
 	observers []core.BitcoinChainObserver,
-	submitters []oCore.ConfirmedBlocksSubmitter,
+	submitters []core.ConfirmedBlocksSubmitter,
 	logger hclog.Logger,
 ) *OracleImpl {
 	return &OracleImpl{
@@ -263,6 +265,9 @@ func (o *OracleImpl) Start() error {
 		}
 	}
 
+	// added here, before the goroutine, so a Dispose after Start waits for it
+	o.workers.Add(1)
+
 	go o.startProcessingWhenSynced()
 
 	o.logger.Debug("Started BitcoinOracle")
@@ -289,6 +294,8 @@ func (o *OracleImpl) Start() error {
 // confirms it again. A deposit the reorg double-spent therefore stays unprocessed for good, as
 // does a tx below the start of the re-index: an operator reviews and retires them.
 func (o *OracleImpl) startProcessingWhenSynced() {
+	defer o.workers.Done()
+
 	ticker := time.NewTicker(o.syncWaitLogInterval)
 	defer ticker.Stop()
 
@@ -321,12 +328,25 @@ func (o *OracleImpl) startProcessingWhenSynced() {
 
 	close(o.syncedCh)
 
-	go o.bitcoinTxsProcessor.Start()
-	go o.expectedTxsFetcher.Start()
+	o.goWorker(o.bitcoinTxsProcessor.Start)
+	o.goWorker(o.expectedTxsFetcher.Start)
 
 	for _, cbs := range o.confirmedBlockSubmitters {
-		cbs.Start(o.ctx)
+		o.goWorker(func() { cbs.Run(o.ctx) })
 	}
+}
+
+// goWorker runs a component on its own goroutine, tracked by workers. It is called while
+// startProcessingWhenSynced still holds its own count, so the counter never drops to zero between
+// two components and a concurrent Dispose waits for all of them.
+func (o *OracleImpl) goWorker(run func()) {
+	o.workers.Add(1)
+
+	go func() {
+		defer o.workers.Done()
+
+		run()
+	}()
 }
 
 // notSyncedObservers returns the observers whose indexer has not synced cleanly yet.
@@ -391,12 +411,22 @@ func (o *OracleImpl) stopOnFatalError(chainID string, err error) {
 	}
 }
 
+// Dispose stops the oracle and returns once nothing of it uses the databases any more: the
+// observers are disposed, and the tx processor, the expected txs fetcher and the confirmed blocks
+// submitters have returned (a call one of them was making when the context was cancelled
+// completes first). Call it once Start has returned. The fatal stop does not wait for the
+// components: it runs on an observer's goroutine.
 func (o *OracleImpl) Dispose() error {
 	// stop the processor, the expected txs fetcher and the block submitters; a no-op after a fatal
 	// stop
 	o.cancel()
 
-	return o.disposeObservers()
+	err := o.disposeObservers()
+
+	// none of the workers calls Dispose or waits for its caller, so this cannot deadlock
+	o.workers.Wait()
+
+	return err
 }
 
 // disposeObservers disposes every chain observer; disposing one twice is a no-op.
