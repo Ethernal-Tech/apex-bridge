@@ -239,14 +239,21 @@ func newEVMSmartContractTransaction(
 	confirmedTransactions []eth.ConfirmedTransaction,
 	minFeeForBridging *big.Int,
 ) eth.EVMSmartContractTransaction {
-	sourceAddrTxMap := map[string]eth.EVMSmartContractTransactionReceiver{}
+	// Keyed by the parsed address, so the same address spelled differently (letter case, 0x prefix) is merged
+	// into one receiver. Two entries with the same address would sort in map iteration order, and validators
+	// would sign different batches.
+	sourceAddrTxMap := map[ethcommon.Address]eth.EVMSmartContractTransactionReceiver{}
 	feeAmount := big.NewInt(0)
 
-	updateAmount := func(mp map[string]eth.EVMSmartContractTransactionReceiver, addr string, amount *big.Int) {
+	updateAmount := func(
+		mp map[ethcommon.Address]eth.EVMSmartContractTransactionReceiver, addrStr string, amount *big.Int,
+	) {
+		addr := common.HexToAddress(addrStr)
+
 		val, exists := mp[addr]
 		if !exists {
 			val.Amount = amount
-			val.Address = common.HexToAddress(addr)
+			val.Address = addr
 		} else {
 			val.Amount.Add(val.Amount, amount)
 		}
