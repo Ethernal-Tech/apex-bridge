@@ -253,9 +253,78 @@ func Test_getRelayersAndConfigurations_ClosesResourcesOnFailure(t *testing.T) {
 }
 
 // AD-1274: when telemetry fails to start, Start launches no relayer and releases the Bitcoin
-// submission store and the relayer database; the CLI does not call Stop after a failed Start.
+// submission store and the relayer database; the CLI does not call Stop after a failed Start. A
+// Stop after it closes nothing twice.
 func TestRelayerManagerStart_TelemetryFailureRollsBack(t *testing.T) {
 	t.Parallel()
+
+	env := newManagerEnv(t)
+	worker := &countingRelayer{}
+	tel := &fakeTelemetry{startErr: errors.New("prometheus down")}
+	rm := env.manager(worker, tel)
+
+	require.ErrorContains(t, rm.Start(), "prometheus down")
+	require.Equal(t, int32(1), tel.closed.Load(), "a partly started telemetry is closed")
+	env.requireReleased(t)
+
+	// with the fix the relayer is never launched, so the count stays 0 whatever the timing; the
+	// window only gives a relayer goroutine launched before the failure time to show up
+	require.Never(t, func() bool { return worker.started.Load() > 0 }, 200*time.Millisecond, 10*time.Millisecond,
+		"a relayer runs after the failed Start")
+
+	require.NoError(t, rm.Stop())
+	require.Equal(t, int32(1), tel.closed.Load(), "telemetry closed twice")
+	require.Equal(t, int32(1), env.db.closed.Load(), "relayer database closed twice")
+}
+
+// AD-1274: a normal Stop waits for the relayers to return and then closes the chain operations
+// (the Bitcoin submission store) and the relayer databases, so both files can be opened again.
+func TestRelayerManagerStop_ReleasesResources(t *testing.T) {
+	t.Parallel()
+
+	env := newManagerEnv(t)
+	// the relayer finishes its last round only when the test lets it
+	worker := &countingRelayer{hold: make(chan struct{})}
+	tel := &fakeTelemetry{}
+	rm := env.manager(worker, tel)
+
+	require.NoError(t, rm.Start())
+	require.Eventually(t, func() bool { return worker.started.Load() == 1 }, 5*time.Second, 5*time.Millisecond)
+
+	stopped := make(chan error, 1)
+
+	go func() { stopped <- rm.Stop() }()
+
+	// the relayer is still in its round: Stop must not return (and close what it uses)
+	require.Never(t, func() bool { return len(stopped) > 0 }, 200*time.Millisecond, 10*time.Millisecond,
+		"Stop returned before the relayer")
+	require.Equal(t, int32(0), env.db.closed.Load(), "the relayer database closed under a running relayer")
+
+	close(worker.hold)
+
+	select {
+	case err := <-stopped:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "Stop did not return after the relayer did")
+	}
+
+	require.Equal(t, int32(1), worker.exited.Load())
+	require.Equal(t, int32(1), tel.closed.Load())
+	require.Equal(t, int32(1), env.db.closed.Load())
+	env.requireReleased(t)
+}
+
+// managerEnv is a Bitcoin chain with real operations (and so a real submission store) and a real
+// relayer database, for the Start and Stop tests.
+type managerEnv struct {
+	dbsPath    string
+	operations map[string]core.ChainOperations
+	db         *countingDB
+}
+
+func newManagerEnv(t *testing.T) *managerEnv {
+	t.Helper()
 
 	dir := t.TempDir()
 	dbsPath := filepath.Join(dir, "dbs")
@@ -268,47 +337,69 @@ func TestRelayerManagerStart_TelemetryFailureRollsBack(t *testing.T) {
 	db, err := databaseaccess.NewDatabase(filepath.Join(dbsPath, common.ChainIDStrBitcoin+".db"))
 	require.NoError(t, err)
 
-	operations := map[string]core.ChainOperations{common.ChainIDStrBitcoin: ops}
-	worker := &countingRelayer{}
-	tel := &fakeTelemetry{startErr: errors.New("prometheus down")}
+	return &managerEnv{
+		dbsPath:    dbsPath,
+		operations: map[string]core.ChainOperations{common.ChainIDStrBitcoin: ops},
+		db:         &countingDB{Database: db},
+	}
+}
 
-	rm := &RelayerManagerImpl{
+func (e *managerEnv) manager(worker core.Relayer, tel telemetryService) *RelayerManagerImpl {
+	return &RelayerManagerImpl{
 		cardanoRelayers: []core.Relayer{worker},
-		operations:      operations,
-		dbs:             []core.Database{db},
+		operations:      e.operations,
+		dbs:             []core.Database{e.db},
 		telemetry:       tel,
-		telemetryWorker: NewTelemetryWorker(operations, time.Hour, hclog.NewNullLogger()),
+		telemetryWorker: NewTelemetryWorker(e.operations, time.Hour, hclog.NewNullLogger()),
 		logger:          hclog.NewNullLogger(),
 	}
+}
 
-	require.ErrorContains(t, rm.Start(), "prometheus down")
-	require.Equal(t, int32(1), tel.closed.Load(), "a partly started telemetry is closed")
+// requireReleased opens the submission store and the relayer database again; both open with a
+// 1 s lock timeout, so they fail while the manager still holds them.
+func (e *managerEnv) requireReleased(t *testing.T) {
+	t.Helper()
 
-	// the store opens with a 1 s lock timeout: it fails while the operations still hold it
 	store, err := relayer.NewBitcoinSubmissionStore(
-		filepath.Join(dbsPath, common.ChainIDStrBitcoin+"_bitcoin_relayer.db"), common.ChainIDStrBitcoin)
+		filepath.Join(e.dbsPath, common.ChainIDStrBitcoin+"_bitcoin_relayer.db"), common.ChainIDStrBitcoin)
 	require.NoError(t, err, "the Bitcoin submission store is still locked")
 	require.NoError(t, store.Close())
 
-	relayerDB, err := bbolt.Open(filepath.Join(dbsPath, common.ChainIDStrBitcoin+".db"), 0o600,
+	relayerDB, err := bbolt.Open(filepath.Join(e.dbsPath, common.ChainIDStrBitcoin+".db"), 0o600,
 		&bbolt.Options{Timeout: time.Second})
 	require.NoError(t, err, "the relayer database is still locked")
 	require.NoError(t, relayerDB.Close())
-
-	// with the fix the relayer is never launched, so the count stays 0 whatever the timing; the
-	// window only gives a relayer goroutine launched before the failure time to show up
-	require.Never(t, func() bool { return worker.started.Load() > 0 }, 200*time.Millisecond, 10*time.Millisecond,
-		"a relayer runs after the failed Start")
 }
 
-// countingRelayer counts its starts and runs until its context ends.
+// countingDB counts the Close calls of a relayer database.
+type countingDB struct {
+	core.Database
+	closed atomic.Int32
+}
+
+func (d *countingDB) Close() error {
+	d.closed.Add(1)
+
+	return d.Database.Close()
+}
+
+// countingRelayer counts its starts and returns when its context ends and, when hold is set, after
+// hold is closed (a round still running at cancellation).
 type countingRelayer struct {
 	started atomic.Int32
+	exited  atomic.Int32
+	hold    chan struct{}
 }
 
 func (r *countingRelayer) Start(ctx context.Context) {
 	r.started.Add(1)
 	<-ctx.Done()
+
+	if r.hold != nil {
+		<-r.hold
+	}
+
+	r.exited.Add(1)
 }
 
 type fakeTelemetry struct {

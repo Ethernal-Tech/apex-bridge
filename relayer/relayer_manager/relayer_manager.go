@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
@@ -20,7 +21,12 @@ import (
 	"github.com/hashicorp/go-hclog"
 )
 
-const telemetryCloseTimeout = 5 * time.Second
+const (
+	telemetryCloseTimeout = 5 * time.Second
+	// workersStopTimeout bounds how long Stop waits for the relayers and the telemetry worker to
+	// return before it closes the resources they use
+	workersStopTimeout = 30 * time.Second
+)
 
 // telemetryService is the part of telemetry.Telemetry the manager uses.
 type telemetryService interface {
@@ -35,12 +41,17 @@ type RelayerManagerImpl struct {
 	config          *core.RelayerManagerConfiguration
 	cardanoRelayers []core.Relayer
 	operations      map[string]core.ChainOperations
-	// dbs are the relayer databases, closed when Start fails
+	// dbs are the relayer databases, closed with the operations by Stop or a failed Start
 	dbs             []core.Database
 	telemetry       telemetryService
 	telemetryWorker *TelemetryWorker
 	cancelCtx       context.CancelFunc
-	logger          hclog.Logger
+	// workers are the relayer and telemetry worker goroutines Start launched
+	workers sync.WaitGroup
+	// releaseOnce closes the telemetry, the operations and the databases once, whether a failed
+	// Start, Stop or both get there
+	releaseOnce sync.Once
+	logger      hclog.Logger
 }
 
 var _ core.RelayerManager = (*RelayerManagerImpl)(nil)
@@ -116,31 +127,64 @@ func (rm *RelayerManagerImpl) Start() error {
 	if rm.telemetry.IsEnabled() {
 		if err := rm.telemetry.Start(); err != nil {
 			cancelCtx()
-			rm.closeTelemetry()
-			closeChainResources(rm.operations, rm.dbs, rm.logger)
+			rm.release()
 
 			return fmt.Errorf("failed to start telemetry. err: %w", err)
 		}
 	}
 
 	for _, r := range rm.cardanoRelayers {
-		go r.Start(ctx)
+		rm.goWorker(func() { r.Start(ctx) })
 	}
 
 	if rm.telemetry.IsEnabled() {
-		go rm.telemetryWorker.Start(ctx)
+		rm.goWorker(func() { rm.telemetryWorker.Start(ctx) })
 	}
 
 	return nil
 }
 
+// Stop cancels the relayers and the telemetry worker, waits for them to return, and then closes
+// the telemetry, the chain operations and the relayer databases (once, also after a failed Start).
 func (rm *RelayerManagerImpl) Stop() error {
 	rm.cancelCtx()
 
-	closeOperations(rm.operations, rm.logger)
-	rm.closeTelemetry()
+	done := make(chan struct{})
+
+	go func() {
+		rm.workers.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(workersStopTimeout):
+		rm.logger.Error("relayers did not stop in time, closing their resources anyway",
+			"timeout", workersStopTimeout)
+	}
+
+	rm.release()
 
 	return nil
+}
+
+func (rm *RelayerManagerImpl) goWorker(fn func()) {
+	rm.workers.Add(1)
+
+	go func() {
+		defer rm.workers.Done()
+
+		fn()
+	}()
+}
+
+// release closes the telemetry, the chain operations (the Bitcoin submission store) and the
+// relayer databases, at most once.
+func (rm *RelayerManagerImpl) release() {
+	rm.releaseOnce.Do(func() {
+		closeChainResources(rm.operations, rm.dbs, rm.logger)
+		rm.closeTelemetry()
+	})
 }
 
 func (rm *RelayerManagerImpl) closeTelemetry() {
