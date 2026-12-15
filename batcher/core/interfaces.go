@@ -57,6 +57,13 @@ type ChainOperations interface {
 	Submit(ctx context.Context, bridgeSmartContract eth.IBridgeSmartContract, batch eth.SignedBatch) error
 }
 
+// BatchKeyer is optionally implemented by ChainOperations whose re-sign skip check must compare more
+// than GeneratedBatchTxData.TxHash (Bitcoin: the hash of the whole record). Other chains keep
+// comparing TxHash.
+type BatchKeyer interface {
+	BatchKey(data *GeneratedBatchTxData) string
+}
+
 // ChainSpecificConfig defines the interface for chain-specific configurations
 type ChainSpecificConfig interface {
 	GetChainType() string

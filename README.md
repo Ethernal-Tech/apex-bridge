@@ -108,6 +108,32 @@ key[1], each with a BIP340 proof of possession), and generate its config with `g
 `--chain-ids-config` adds the chain entry with its `bitcoinNetwork`; changing the network of an existing entry needs
 `--btc-allow-network-change`).
 
+**Fee rate settings (mainnet).** `--btc-max-fee-rate` is the spending cap of the bridge. The accepted ceiling of
+10,000,000 sat/kvB is not a recommendation: set it far below it (a few times the usual rate), because the multiplied rate
+(x1.20 batch, x1.75 cancel) is paid from the fee pool. Use a fee window (`feeRate.window`) of at least 3 so one block
+cannot move the rate. Keep `minFeeForBridging` equal in the oracle and batcher configs (they share one `BitcoinChainConfig`).
+
+**Fee address runbook.** Never move the UTXOs of the fee address by hand. Every batch spends the fee change of the
+transaction that settled the previous one, so a transaction that spends a fee UTXO and is not the batch, its cancel or
+another version of it raises `CRITICAL ALERT: the fee input of the previous Bitcoin batch was spent by a transaction
+that is neither ...` and stops the batcher: a foreign spender broke the chain. Find that transaction first. The check is deliberately strict (a HARD STOP): the
+spender must be the batch, its cancel, or a version tagged with the batch id that pays the same receivers as the record
+Blade confirmed. A version with another receiver set, or a consolidation version of a payout batch, raises the same
+CRITICAL ALERT: Blade's accounting of what was paid diverged from the chain and an operator must investigate (the
+oracle side belongs to the batch-failure task, AD-1276). To add fee
+funds, send new UTXOs to the fee address (a larger top-up joins the batch when the fee change cannot pay alone).
+`ALERT: the bridging address cannot pay the batch without a dust remainder` is a stuck state: it clears with a new
+deposit (preferred). A manual top-up of the bridging address clears it too, but the bridge does not track it in
+`ChainTokens`, so it breaks the accounting of the bridging address; wait for a deposit when you can.
+
+**Coinbase outputs.** A miner may pay a coinbase output to the bridging or the fee address. The batcher does not
+spend it until it is mature: a coinbase output of height h is offered only when h <= H - 99 (H is the reference height
+of the batch), because a spend under 100 confirmations is rejected by the node and would stall the batch. Batch 1 never
+takes a coinbase output as its required fee input, even a mature one (it would change the required input when the coin
+matures and the versions of batch 1 would no longer conflict); with only coinbase fee coins the fee address counts as
+empty, so send it a regular UTXO. A mature coinbase coin at the fee address can still join a batch as an extra fee
+input, but it is never batch 1's required input.
+
 **Node credentials.** Use the node's cookie file: `--btc-node-auth cookie:/path/to/.cookie`. `user:password` given on the
 command line ends up in shell history; pass it as `--btc-node-auth env:VARIABLE` or with `--btc-node-auth-file <path>`
 instead. Whatever the source, a `user:password` is written in plain text into the generated configs, so

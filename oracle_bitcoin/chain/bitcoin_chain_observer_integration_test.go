@@ -94,7 +94,7 @@ func TestIntegrationDepositIsIndexedAndClassified(t *testing.T) {
 
 	noteScript, err := sendtx.NoteScript(&sendtx.Note{
 		Type:        sendtx.TypeBridge,
-		DestChainID: uint8(common.ChainIDIntNexus),
+		DestChainID: common.ChainIDIntNexus,
 		Receiver: sendtx.Receiver{
 			Encoding: sendtx.EncodingEVM, Bytes: goEthCommon.HexToAddress(testutil.TestEthAddr).Bytes(),
 		},
