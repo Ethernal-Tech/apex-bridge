@@ -283,10 +283,11 @@ func (o *OracleImpl) Start() error {
 // syncWaitLogInterval.
 //
 // A re-index keeps the oracle database: the txs it stored from the blocks a deep reorg replaced
-// are still unprocessed. The state processor claims a tx only while the indexer still confirms it,
-// and marks one whose block was replaced invalid with a critical alert. A tx the re-indexed view
-// cannot decide on (a re-index that starts above its height) is left unprocessed and unclaimed: an
-// operator has to review it.
+// are still unprocessed. The state processor claims a tx row only while the indexer confirms the
+// tx at the row's height. A tx whose block was replaced is never invalidated (the reorg may only
+// have moved it): it stays unprocessed and unclaimed, with a critical alert, until the indexer
+// confirms it again. A deposit the reorg double-spent therefore stays unprocessed for good, as
+// does a tx below the start of the re-index: an operator reviews and retires them.
 func (o *OracleImpl) startProcessingWhenSynced() {
 	ticker := time.NewTicker(o.syncWaitLogInterval)
 	defer ticker.Stop()

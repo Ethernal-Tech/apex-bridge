@@ -79,6 +79,7 @@ type UpdateTxsData[
 	ExpectedProcessed []TExpectedTx
 
 	UpdateUnprocessed          []TTx             // if brc is rejected, need to update tryCount and lastTryTime
+	RemoveUnprocessed          []TTx             // a duplicate row of a tx stored under another key
 	MoveUnprocessedToPending   []TTx             // if brc is accepted, it moves to pending
 	MoveUnprocessedToProcessed []TProcessedTx    // if its bec or brc that is invalid
 	MovePendingToUnprocessed   []BaseTx          // for befc txs, also update tryCount and set lastTryTime to nil
@@ -91,6 +92,7 @@ func (d *UpdateTxsData[TTx, TProcessedTx, TExpectedTx]) Count() int {
 	return len(d.ExpectedInvalid) +
 		len(d.ExpectedProcessed) +
 		len(d.UpdateUnprocessed) +
+		len(d.RemoveUnprocessed) +
 		len(d.MoveUnprocessedToPending) +
 		len(d.MoveUnprocessedToProcessed) +
 		len(d.MovePendingToUnprocessed) +

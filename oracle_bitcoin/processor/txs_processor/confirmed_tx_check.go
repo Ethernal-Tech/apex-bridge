@@ -18,48 +18,59 @@ type ConfirmedTxView interface {
 
 var _ ConfirmedTxView = (indexer.Database)(nil)
 
-// txConfirmation is what the indexer's current view says about a tx of the oracle database.
+// txConfirmation is what the indexer's current view says about a tx row of the oracle database.
 type txConfirmation int
 
 const (
-	// txConfirmed: the indexer holds the tx in a confirmed block.
+	// txConfirmed: the indexer holds the tx, confirmed at the row's height. Only such a row is
+	// claimed.
 	txConfirmed txConfirmation = iota
-	// txReplaced: the indexer has a different confirmed block at the tx's height and does not hold
-	// the tx: a deep reorg replaced its block (a re-index keeps the oracle database).
+	// txSuperseded: the indexer holds the tx confirmed at another height. It was mined again after
+	// a reorg, and the receiver stores it again under the new height (the row key holds the
+	// height): this row is a duplicate and is removed without a claim, so the tx is claimed once.
+	txSuperseded
+	// txReplaced: the indexer has a different confirmed block at the row's height and does not
+	// hold the tx: a deep reorg replaced its block. The tx may still confirm again (it went back to
+	// the mempool, or is mined above the latest confirmed block), so it is never invalidated: it
+	// stays unprocessed, unclaimed, and is claimed once the indexer confirms it. A double-spent tx
+	// stays so for good; an operator retires it after review.
 	txReplaced
-	// txUndecided: the view cannot tell yet (the height is not confirmed or not indexed, or a read
-	// failed). The tx is neither claimed nor dropped.
+	// txUndecided: the view cannot tell yet (the height is not confirmed or not indexed, the block
+	// is there without the tx, or a read failed). The tx stays unprocessed and unclaimed.
 	txUndecided
 )
 
-// checkTxConfirmed tells whether the tx, stored in the oracle database when it was confirmed, is
-// still confirmed in the indexer's current view. The indexer stores every confirmed tx that touches
-// an address of interest, as every tx the oracle stores does; a tx that confirmed again in another
-// block of the new chain is found by its txid.
-func checkTxConfirmed(view ConfirmedTxView, tx *core.BitcoinTx) (txConfirmation, string, error) {
-	latest, err := view.GetLatestConfirmedPoint()
-	if err != nil {
-		return txUndecided, "", fmt.Errorf("failed to read the latest confirmed block: %w", err)
-	}
-
+// checkTxConfirmed tells what the indexer's current view says about a tx row stored in the oracle
+// database when the tx was confirmed. latest is the indexer's latest confirmed block (nil when it
+// has none), read once per pass. The indexer stores every confirmed tx that touches an address of
+// interest, as every tx the oracle stores does, so a tx is found by its txid wherever it confirmed.
+func checkTxConfirmed(
+	view ConfirmedTxView, latest *indexer.BlockPoint, tx *core.BitcoinTx,
+) (txConfirmation, string, error) {
 	if latest == nil {
 		return txUndecided, "the indexer has confirmed no block yet", nil
 	}
 
+	height := int64(tx.Height) //nolint:gosec // heights are not negative
+
 	indexed, err := view.GetTx(indexer.Hash(tx.TxID))
 	if err == nil {
-		if indexed.Height > latest.Height {
+		switch {
+		case indexed.Height > latest.Height:
 			return txUndecided, "the indexer holds the tx above its latest confirmed block", nil
+		case indexed.Height != height:
+			return txSuperseded, fmt.Sprintf("the indexer holds the tx at height %d", indexed.Height), nil
+		default:
+			// The block hash may differ from the row's: the tx was mined again at the same height in
+			// another block. The claim carries neither the height nor the block.
+			return txConfirmed, "", nil
 		}
-
-		return txConfirmed, "", nil
 	}
 
 	if !errors.Is(err, indexer.ErrNotFound) {
 		return txUndecided, "", fmt.Errorf("failed to read the tx from the indexer: %w", err)
 	}
 
-	height := int64(tx.Height) //nolint:gosec // heights are not negative
 	if height > latest.Height {
 		return txUndecided, "the indexer has not confirmed the tx's height yet", nil
 	}

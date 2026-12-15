@@ -402,6 +402,7 @@ func TestFirstSyncHandlerKeepsEveryInterfaceOfTheIndexer(t *testing.T) {
 		"FeeChainSource":     reflect.TypeOf((*indexer.FeeChainSource)(nil)).Elem(),
 	}
 
+	// in module mode go/build asks the go command where the package is: go must be on PATH
 	pkg, err := build.Default.Import("github.com/Ethernal-Tech/bitcoin-infrastructure/indexer", ".", build.FindOnly)
 	require.NoError(t, err)
 

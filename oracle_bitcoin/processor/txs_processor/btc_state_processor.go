@@ -11,6 +11,7 @@ import (
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
 	oracleCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	"github.com/Ethernal-Tech/apex-bridge/telemetry"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
 	"github.com/hashicorp/go-hclog"
 )
 
@@ -30,7 +31,11 @@ type BtcStateProcessor struct {
 	txProcessors *txProcessorsCollection
 	// txViews is the indexer view of every chain: a tx is claimed only while it is confirmed there
 	txViews map[string]ConfirmedTxView
-	logger  hclog.Logger
+	// reportedTxs is the last outcome logged for a tx that is not claimed now (replaced or
+	// undecided), so a tx that waits is logged once per outcome, not on every pass. Only the txs
+	// processor's goroutine uses it.
+	reportedTxs map[string]txConfirmation
+	logger      hclog.Logger
 
 	state *perTickState
 }
@@ -57,6 +62,7 @@ func NewBtcStateProcessor(
 		db:           db,
 		txProcessors: txProcessors,
 		txViews:      txViews,
+		reportedTxs:  map[string]txConfirmation{},
 		logger:       logger,
 	}, nil
 }
@@ -403,6 +409,12 @@ func (s *BtcStateProcessor) checkUnprocessedTxs(
 		return
 	}
 
+	// the indexer's latest confirmed block, read once for the whole pass
+	latest, viewOK := s.latestConfirmed(s.state.blockInfo.ChainID)
+	if !viewOK {
+		return
+	}
+
 	var (
 		processedInvalidTxs  []*core.BitcoinTx
 		processedValidTxs    []*core.BitcoinTx
@@ -420,13 +432,15 @@ func (s *BtcStateProcessor) checkUnprocessedTxs(
 	for _, unprocessedTx := range relevantUnprocessedTxs {
 		s.logger.Debug("Checking if tx is relevant", "tx", unprocessedTx)
 
-		switch s.checkConfirmed(unprocessedTx) {
+		switch s.checkConfirmed(unprocessedTx, latest) {
 		case txConfirmed:
-		case txReplaced:
-			onInvalidTx(unprocessedTx)
+		case txSuperseded:
+			// a duplicate of the row stored under the height the tx confirmed at again
+			s.state.updateData.RemoveUnprocessed = append(s.state.updateData.RemoveUnprocessed, unprocessedTx)
 
 			continue
-		case txUndecided:
+		case txReplaced, txUndecided:
+			// never invalidated: the tx stays unprocessed and is claimed once the indexer confirms it
 			continue
 		}
 
@@ -497,31 +511,71 @@ func (s *BtcStateProcessor) checkUnprocessedTxs(
 		"processedExpectedTxs", processedExpectedTxs)
 }
 
-// checkConfirmed tells whether a stored tx may be claimed: it must still be confirmed in the current
-// view of its chain's indexer. The oracle database outlives the indexer database: after a deep reorg
-// an operator re-indexes, and the txs stored from the replaced blocks are still unprocessed. Such a
-// tx (a deposit double-spent by the reorg) must not be claimed, as no BTC is behind it.
-func (s *BtcStateProcessor) checkConfirmed(tx *core.BitcoinTx) txConfirmation {
-	txID := common.BitcoinTxHashBytesToString(tx.TxID[:])
-
-	view := s.txViews[tx.OriginChainID]
+// latestConfirmed reads the latest confirmed block of the chain's indexer (nil when it has none).
+// It is false when the chain has no view or the read failed: nothing of the chain is claimed then.
+func (s *BtcStateProcessor) latestConfirmed(chainID string) (*indexer.BlockPoint, bool) {
+	view := s.txViews[chainID]
 	if view == nil {
-		s.logger.Error("No indexer view of the chain, the tx is not claimed", "chainID", tx.OriginChainID, "txID", txID)
+		s.logger.Error("No indexer view of the chain, its txs are not claimed", "chainID", chainID)
 
-		return txUndecided
+		return nil, false
 	}
 
-	result, reason, err := checkTxConfirmed(view, tx)
+	latest, err := view.GetLatestConfirmedPoint()
+	if err != nil {
+		s.logger.Error("Failed to read the latest confirmed block of the indexer, no tx is claimed now",
+			"chainID", chainID, "err", err)
 
-	switch {
-	case err != nil:
+		return nil, false
+	}
+
+	return latest, true
+}
+
+// checkConfirmed tells whether a stored tx row may be claimed: the tx must be confirmed at the row's
+// height in the current view of its chain's indexer (latest is its latest confirmed block).
+//
+// The oracle database outlives the indexer database: after a deep reorg an operator re-indexes,
+// and the txs stored from the replaced blocks are still unprocessed. Such a tx is not claimed
+// until the new chain confirms it. It is never invalidated, as it may still confirm (it went back
+// to the mempool or is mined above the latest confirmed block): a deposit the reorg double-spent
+// stays unprocessed for good, with a critical alert, until an operator retires it.
+func (s *BtcStateProcessor) checkConfirmed(tx *core.BitcoinTx, latest *indexer.BlockPoint) txConfirmation {
+	txID := common.BitcoinTxHashBytesToString(tx.TxID[:])
+	key := string(tx.UnprocessedDBKey())
+
+	result, reason, err := checkTxConfirmed(s.txViews[tx.OriginChainID], latest, tx)
+	if err != nil {
+		// a read error is not remembered: the next one is logged again
 		s.logger.Error("Failed to check that the tx is still confirmed, it is not claimed now",
 			"chainID", tx.OriginChainID, "txID", txID, "err", err)
-	case result == txReplaced:
+
+		return result
+	}
+
+	if result == txConfirmed || result == txSuperseded {
+		delete(s.reportedTxs, key)
+
+		if result == txSuperseded {
+			s.logger.Info("A tx was confirmed again at another height, its old row is removed",
+				"chainID", tx.OriginChainID, "txID", txID, "height", tx.Height, "reason", reason)
+		}
+
+		return result
+	}
+
+	if reported, ok := s.reportedTxs[key]; ok && reported == result {
+		return result
+	}
+
+	s.reportedTxs[key] = result
+
+	if result == txReplaced {
 		s.logger.Error("CRITICAL ALERT: a stored tx is no longer confirmed on the chain the indexer follows "+
-			"(a deep reorg replaced its block); it is not claimed and is marked invalid",
+			"(a deep reorg replaced its block); it is not claimed until the indexer confirms it again. "+
+			"If the reorg double-spent it, an operator has to retire it",
 			"alert", "critical", "chainID", tx.OriginChainID, "txID", txID, "height", tx.Height)
-	case result == txUndecided:
+	} else {
 		s.logger.Warn("The indexer cannot confirm the tx yet, it is not claimed now",
 			"chainID", tx.OriginChainID, "txID", txID, "height", tx.Height, "reason", reason)
 	}

@@ -593,6 +593,10 @@ func (bd *BBoltDBBase[TTx, TProcessedTx, TExpectedTx]) UpdateTxs(
 			return err
 		}
 
+		if err := bd.removeUnprocessed(tx, data.RemoveUnprocessed); err != nil {
+			return err
+		}
+
 		if err := bd.moveUnprocessedToPending(tx, data.MoveUnprocessedToPending); err != nil {
 			return err
 		}
@@ -682,6 +686,26 @@ func (bd *BBoltDBBase[TTx, TProcessedTx, TExpectedTx]) updateUnprocessed(
 
 		if err = unprocessedBucket.Put(unprocessedTx.UnprocessedDBKey(), bytes); err != nil {
 			return fmt.Errorf("unprocessed tx write error: %w", err)
+		}
+	}
+
+	return nil
+}
+
+// removeUnprocessed deletes unprocessed rows without recording the txs as pending or processed: a
+// row that duplicates the same tx stored under another key.
+func (bd *BBoltDBBase[TTx, TProcessedTx, TExpectedTx]) removeUnprocessed(
+	tx *bbolt.Tx, unprocessedTxs []TTx,
+) error {
+	for _, unprocessedTx := range unprocessedTxs {
+		if supported := bd.SupportedChains[unprocessedTx.GetChainID()]; !supported {
+			return fmt.Errorf("unsupported chain: %s", unprocessedTx.GetChainID())
+		}
+
+		unprocessedBucket := tx.Bucket(ChainBucket(UnprocessedTxsBucket, unprocessedTx.GetChainID()))
+
+		if err := unprocessedBucket.Delete(unprocessedTx.UnprocessedDBKey()); err != nil {
+			return fmt.Errorf("could not remove from unprocessed txs: %w", err)
 		}
 	}
 
