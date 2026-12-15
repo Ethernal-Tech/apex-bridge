@@ -29,6 +29,8 @@ type receiverValidationCtxEthSrc struct {
 	ethSrcConfig *oCore.EthChainConfig
 	metadata     *core.BridgingRequestEthMetadata
 	feeSum       *big.Int
+	// bitcoinRule is set for a Bitcoin destination
+	bitcoinRule *oUtils.BitcoinReceiverRule
 }
 
 func NewEthBridgingRequestedProcessorSkyline(
@@ -143,6 +145,15 @@ func (p *BridgingRequestedProcessorSkylineImpl) addBridgingRequestClaim(
 				destChain.Solana.Tokens,
 				totalTokensAmount,
 			)
+		case common.ChainTypeBitcoinStr:
+			return p.processReceiverBitcoin(
+				srcChain.Eth,
+				metadata.DestinationChainID,
+				receiver,
+				srcCurrencyID,
+				destChainInfo.CurrencyTokenID,
+				totalTokensAmount,
+			)
 		default:
 			return nil, fmt.Errorf("unknown destination chain type: %s", destChain.GetChainType())
 		}
@@ -242,6 +253,7 @@ func (p *BridgingRequestedProcessorSkylineImpl) validate(
 			CardanoDestConfig: destChain.Cardano,
 			EthDestConfig:     destChain.Eth,
 			SolanaDestConfig:  destChain.Solana,
+			BitcoinDestConfig: destChain.Bitcoin,
 			DestFeeAddress:    destChainInfo.FeeAddress,
 			BridgingSettings:  &appConfig.BridgingSettings,
 			MinColCoinsAllowedToBridge: oUtils.MaxBigInt(srcChain.Eth.MinColCoinsAllowedToBridge,
@@ -253,8 +265,26 @@ func (p *BridgingRequestedProcessorSkylineImpl) validate(
 		},
 	}
 
+	if destChain.Bitcoin != nil {
+		// The receivers of a batch must fit one TRUC transaction: MaxNumberOfTransactions x
+		// MaxReceiversPerBridgingRequest x 43 vB (a P2TR/P2WSH output) within
+		// txbuilder.ReceiverOutputBudget, or the batcher alerts ErrTooManyOutputs. The batch size
+		// is set on Blade, so this is an operator rule (README, bridge-admin), not checked here.
+		receiverCtx.bitcoinRule, err = oUtils.NewBitcoinReceiverRule(destChain.Bitcoin, appConfig)
+		if err != nil {
+			return err
+		}
+	}
+
 	for _, receiver := range metadata.Transactions {
 		if err := p.validateReceiver(&receiver, receiverCtx); err != nil {
+			return err
+		}
+	}
+
+	if receiverCtx.bitcoinRule != nil {
+		// at least one payout, and the per transfer cap of the Bitcoin chain
+		if err := receiverCtx.bitcoinRule.ValidatePayouts(); err != nil {
 			return err
 		}
 	}
@@ -320,9 +350,34 @@ func (p *BridgingRequestedProcessorSkylineImpl) validateReceiver(
 		return p.validateReceiverEth(ctx, receiver, tokenPair)
 	case ctx.SolanaDestConfig != nil:
 		return p.validateReceiverSolana(ctx, receiver, tokenPair)
+	case ctx.BitcoinDestConfig != nil:
+		return p.validateReceiverBitcoin(ctx, receiver, tokenPair)
 	default:
 		return fmt.Errorf("invalid destination chain config")
 	}
+}
+
+// validateReceiverBitcoin admits wrapped BTC toward BTC only, and a receiver the Bitcoin batcher
+// can pay: the amount (wei, 18 decimals) goes through the batcher's receiver rule, which
+// refuses a sub-satoshi remainder instead of rounding it away.
+func (p *BridgingRequestedProcessorSkylineImpl) validateReceiverBitcoin(
+	ctx *receiverValidationCtxEthSrc,
+	receiver *core.BridgingRequestEthMetadataTransaction,
+	tokenPair *common.TokenPair,
+) error {
+	if ctx.bitcoinRule == nil {
+		return fmt.Errorf("no bitcoin receiver rule for destination %s", ctx.metadata.DestinationChainID)
+	}
+
+	if err := ctx.bitcoinRule.ValidateTokenPair(tokenPair, ctx.ethSrcConfig.ChainID, ctx.CurrencySrcID); err != nil {
+		return fmt.Errorf("invalid receiver. metadata: %v, receiver: %v, err: %w", ctx.metadata, receiver, err)
+	}
+
+	if err := ctx.bitcoinRule.ValidateReceiver(receiver.Address, receiver.Amount); err != nil {
+		return fmt.Errorf("invalid bitcoin receiver. metadata: %v, receiver: %v, err: %w", ctx.metadata, receiver, err)
+	}
+
+	return p.validateReceiverEthOrSol(ctx, receiver, tokenPair)
 }
 
 func (p *BridgingRequestedProcessorSkylineImpl) validateReceiverSolana(
@@ -613,6 +668,51 @@ func (p *BridgingRequestedProcessorSkylineImpl) processReceiverEthOrSol(
 		DestinationAddress: receiver.Address,
 		Amount:             amount,
 		AmountWrapped:      amountWrapped,
+		TokenId:            tokenPair.DestinationTokenID,
+	}, nil
+}
+
+// processReceiverBitcoin shapes a receiver toward a Bitcoin chain. It is the single place for
+// Bitcoin-specific receiver shaping: today it pays the BTC currency only, as the Bitcoin batcher
+// requires: Amount in wei of whole satoshis, AmountWrapped 0. A future path for wrapped tokens on
+// Bitcoin (Runes), with its own checks, goes here. The destination is tracked only when the pair
+// says so (TrackDestinationToken, which ValidateDirectionConfig requires toward Bitcoin), the
+// source as on every other path.
+func (p *BridgingRequestedProcessorSkylineImpl) processReceiverBitcoin(
+	ethSrcConfig *oCore.EthChainConfig,
+	destinationChainID string,
+	receiver *core.BridgingRequestEthMetadataTransaction,
+	currencySrcID, currencyDestID uint16,
+	totalTokensAmount *oCore.TotalTokensAmount,
+) (*oCore.BridgingRequestReceiver, error) {
+	tokenPair, err := oUtils.GetTokenPair(
+		ethSrcConfig.DestinationChains, ethSrcConfig.ChainID, destinationChainID, receiver.TokenID)
+	if err != nil {
+		return nil, err
+	}
+
+	// validation (BitcoinReceiverRule.ValidateTokenPair) admits only the currency; checked again so
+	// that nothing else can ever be shaped as a BTC payout
+	if tokenPair.DestinationTokenID != currencyDestID {
+		return nil, fmt.Errorf("bitcoin chain %s pays BTC only: destination token %d is not its currency %d",
+			destinationChainID, tokenPair.DestinationTokenID, currencyDestID)
+	}
+
+	amountWei := receiver.Amount
+
+	if tokenPair.TrackDestinationToken {
+		totalTokensAmount.TrackDestTokenAmount(amountWei, big.NewInt(0))
+	}
+
+	if ethSrcConfig.AlwaysTrackCurrencyAndWrappedCurrency || tokenPair.TrackSourceToken {
+		totalTokensAmount.TrackSourceTokenAmount(
+			tokenPair.SourceTokenID, currencySrcID, amountWei, ethSrcConfig.Tokens)
+	}
+
+	return &oCore.BridgingRequestReceiver{
+		DestinationAddress: receiver.Address,
+		Amount:             amountWei,
+		AmountWrapped:      big.NewInt(0),
 		TokenId:            tokenPair.DestinationTokenID,
 	}, nil
 }

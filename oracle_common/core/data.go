@@ -170,7 +170,8 @@ type ReceiverValidationContext struct {
 	CardanoDestConfig *CardanoChainConfig
 	EthDestConfig     *EthChainConfig
 	SolanaDestConfig  *SolanaChainConfig
-	// BitcoinDestConfig is groundwork; the Bitcoin receiver validation that uses it follows.
+	// BitcoinDestConfig is set for a Bitcoin destination; its receivers are checked with
+	// utils.BitcoinReceiverRule (the rule of the Bitcoin batcher).
 	BitcoinDestConfig *BitcoinChainConfig
 
 	BridgingSettings           *BridgingSettings

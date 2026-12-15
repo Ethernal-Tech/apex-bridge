@@ -33,6 +33,8 @@ type receiverValidationCtxCardanoSrc struct {
 	cardanoSrcConfig *cCore.CardanoChainConfig
 	metadata         *common.BridgingRequestMetadata
 	feeSum           uint64
+	// bitcoinRule is set for a Bitcoin destination
+	bitcoinRule *cUtils.BitcoinReceiverRule
 }
 
 func NewSkylineBridgingRequestedProcessor(
@@ -153,6 +155,15 @@ func (p *BridgingRequestedProcessorSkylineImpl) addBridgingRequestClaim(
 				destChain.Solana.Tokens,
 				totalTokensAmount,
 			)
+		case common.ChainTypeBitcoinStr:
+			return p.processReceiverBitcoin(
+				cardanoSrcConfig,
+				metadata.DestinationChainID,
+				receiver,
+				currencySrcID,
+				destChainInfo.CurrencyTokenID,
+				totalTokensAmount,
+			)
 		default:
 			return nil, fmt.Errorf("unknown destination chain type: %s", destChain.GetChainType())
 		}
@@ -258,6 +269,7 @@ func (p *BridgingRequestedProcessorSkylineImpl) validate(
 			CardanoDestConfig: destChain.Cardano,
 			EthDestConfig:     destChain.Eth,
 			SolanaDestConfig:  destChain.Solana,
+			BitcoinDestConfig: destChain.Bitcoin,
 			DestFeeAddress:    destChainInfo.FeeAddress,
 			BridgingSettings:  &appConfig.BridgingSettings,
 			MinColCoinsAllowedToBridge: cUtils.MaxBigInt(
@@ -269,8 +281,26 @@ func (p *BridgingRequestedProcessorSkylineImpl) validate(
 		},
 	}
 
+	if destChain.Bitcoin != nil {
+		// The receivers of a batch must fit one TRUC transaction: MaxNumberOfTransactions x
+		// MaxReceiversPerBridgingRequest x 43 vB (a P2TR/P2WSH output) within
+		// txbuilder.ReceiverOutputBudget, or the batcher alerts ErrTooManyOutputs. The batch size
+		// is set on Blade, so this is an operator rule (README, bridge-admin), not checked here.
+		receiverCtx.bitcoinRule, err = cUtils.NewBitcoinReceiverRule(destChain.Bitcoin, appConfig)
+		if err != nil {
+			return err
+		}
+	}
+
 	for _, receiver := range metadata.Transactions {
 		if err := p.validateReceiver(&receiver, receiverCtx); err != nil {
+			return err
+		}
+	}
+
+	if receiverCtx.bitcoinRule != nil {
+		// at least one payout, and the per transfer cap of the Bitcoin chain
+		if err := receiverCtx.bitcoinRule.ValidatePayouts(); err != nil {
 			return err
 		}
 	}
@@ -354,9 +384,36 @@ func (p *BridgingRequestedProcessorSkylineImpl) validateReceiver(
 		return p.validateReceiverEth(ctx, receiver, tokenPair)
 	case ctx.SolanaDestConfig != nil:
 		return p.validateReceiverSolana(ctx, receiver, tokenPair)
+	case ctx.BitcoinDestConfig != nil:
+		return p.validateReceiverBitcoin(ctx, receiver, tokenPair)
 	default:
 		return fmt.Errorf("invalid destination chain config")
 	}
+}
+
+// validateReceiverBitcoin admits wrapped BTC toward BTC only, and a receiver the Bitcoin batcher
+// can pay: the amount (DFM, 1 DFM = 100 sat) goes through the batcher's receiver rule in wei.
+func (p *BridgingRequestedProcessorSkylineImpl) validateReceiverBitcoin(
+	ctx *receiverValidationCtxCardanoSrc,
+	receiver *sendtx.BridgingRequestMetadataTransaction,
+	tokenPair *common.TokenPair,
+) error {
+	if ctx.bitcoinRule == nil {
+		return fmt.Errorf("no bitcoin receiver rule for destination %s", ctx.metadata.DestinationChainID)
+	}
+
+	if err := ctx.bitcoinRule.ValidateTokenPair(tokenPair, ctx.cardanoSrcConfig.ChainID, ctx.CurrencySrcID); err != nil {
+		return fmt.Errorf("invalid receiver. metadata: %v, receiver: %v, err: %w", ctx.metadata, receiver, err)
+	}
+
+	receiverAddr := strings.Join(receiver.Address, "")
+	amountWei := common.DfmToWei(new(big.Int).SetUint64(receiver.Amount))
+
+	if err := ctx.bitcoinRule.ValidateReceiver(receiverAddr, amountWei); err != nil {
+		return fmt.Errorf("invalid bitcoin receiver. metadata: %v, receiver: %v, err: %w", ctx.metadata, receiver, err)
+	}
+
+	return p.validateReceiverEthOrSol(ctx, receiver, tokenPair, ctx.CurrencySrcID)
 }
 
 func (p *BridgingRequestedProcessorSkylineImpl) validateReceiverEthOrSol(
@@ -820,5 +877,50 @@ func mapBCMetadataToCurrent(
 		Transactions:       txs,
 		BridgingFee:        metadataBC.BridgingFee,
 		OperationFee:       metadataBC.OperationFee,
+	}, nil
+}
+
+// processReceiverBitcoin shapes a receiver toward a Bitcoin chain. It is the single place for
+// Bitcoin-specific receiver shaping: today it pays the BTC currency only, as the Bitcoin batcher
+// requires: Amount in wei of whole satoshis, AmountWrapped 0. A future path for wrapped tokens on
+// Bitcoin (Runes), with its own checks, goes here. The destination is tracked only when the pair
+// says so (TrackDestinationToken, which ValidateDirectionConfig requires toward Bitcoin), the
+// source as on every other path.
+func (p *BridgingRequestedProcessorSkylineImpl) processReceiverBitcoin(
+	cardanoSrcConfig *cCore.CardanoChainConfig,
+	destinationChainID string,
+	receiver *sendtx.BridgingRequestMetadataTransaction,
+	currencySrcID, currencyDestID uint16,
+	totalTokensAmount *cCore.TotalTokensAmount,
+) (*cCore.BridgingRequestReceiver, error) {
+	tokenPair, err := cUtils.GetTokenPair(
+		cardanoSrcConfig.DestinationChains, cardanoSrcConfig.ChainID, destinationChainID, receiver.TokenID)
+	if err != nil {
+		return nil, err
+	}
+
+	// validation (BitcoinReceiverRule.ValidateTokenPair) admits only the currency; checked again so
+	// that nothing else can ever be shaped as a BTC payout
+	if tokenPair.DestinationTokenID != currencyDestID {
+		return nil, fmt.Errorf("bitcoin chain %s pays BTC only: destination token %d is not its currency %d",
+			destinationChainID, tokenPair.DestinationTokenID, currencyDestID)
+	}
+
+	amountWei := common.DfmToWei(new(big.Int).SetUint64(receiver.Amount)) // 1 DFM = 100 sat
+
+	if tokenPair.TrackDestinationToken {
+		totalTokensAmount.TrackDestTokenAmount(amountWei, big.NewInt(0))
+	}
+
+	if cardanoSrcConfig.AlwaysTrackCurrencyAndWrappedCurrency || tokenPair.TrackSourceToken {
+		totalTokensAmount.TrackSourceTokenAmount(
+			tokenPair.SourceTokenID, currencySrcID, amountWei, cardanoSrcConfig.Tokens)
+	}
+
+	return &cCore.BridgingRequestReceiver{
+		DestinationAddress: strings.Join(receiver.Address, ""),
+		Amount:             amountWei,
+		AmountWrapped:      big.NewInt(0),
+		TokenId:            tokenPair.DestinationTokenID,
 	}, nil
 }
