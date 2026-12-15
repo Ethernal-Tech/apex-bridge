@@ -70,73 +70,86 @@ func (df *BitcoinBridgeDataFetcherImpl) FetchExpectedTx(chainID string) (*core.B
 	return nil, fmt.Errorf("failed to FetchExpectedTx from Bridge SC")
 }
 
-const (
-	batchStatusExecuted uint8 = 2 // ConstantsLib.EXECUTED of the bridge contract
-)
-
-// ResolveBatch tells what the bridge knows about batch batchID and the tx txID that carries its
-// tag. The oracle API of the bridge gives the raw transaction of the last batch only, so:
-//   - a batch id above the last one is not reached yet (BatchFuture);
-//   - for the last batch the transaction id is compared: another tx is BatchMismatch, the same one
-//     is BatchAlreadyExecuted when the batch is executed already and BatchMatches otherwise;
-//   - an older batch can be told only by its status: executed is BatchFinalised (the id of the
-//     tx cannot be verified, which the caller records), anything else is BatchMismatch.
+// LookupBatch tells what the bridge knows about batch batchID. The oracle API of the bridge gives the
+// record of the last batch only, so Expected is set for the last batch and nil for an older one; a
+// batch id above the last one is not reached yet.
 //
-// An older batch that is IN_PROGRESS (or failed) is a mismatch because the contract does not let a
-// later batch be confirmed before the earlier one is executed or failed: Bridge.submitSignedBatchBitcoin
-// returns early unless Claims.shouldCreateBatch holds, which needs ClaimsHelper.currentBatchBlock == -1,
-// and that is reset only when the batch is executed (ClaimsProcessor, status EXECUTED) or failed
-// (status FAILED) and when a chain is registered (contracts of apex-bridge-smartcontracts,
-// feat/btc-integration). So when the last batch is N+1, batch N is executed or failed.
-func (df *BitcoinBridgeDataFetcherImpl) ResolveBatch(
-	chainID string, batchID uint64, txID core.Hash,
-) (core.BatchResolution, error) {
-	lastRaw, err := df.bridgeSC.GetRawTransactionFromLastBatch(df.ctx, chainID)
+// An older batch cannot be IN_PROGRESS: the contract does not let a later batch be confirmed before
+// the earlier one is executed or failed. Bridge.submitSignedBatchBitcoin returns early unless
+// Claims.shouldCreateBatch holds, which needs ClaimsHelper.currentBatchBlock == -1, and that is
+// reset only when the batch is executed (ClaimsProcessor, status EXECUTED) or failed (status
+// FAILED) and when a chain is registered (contracts of apex-bridge-smartcontracts,
+// feat/btc-integration).
+func (df *BitcoinBridgeDataFetcherImpl) LookupBatch(chainID string, batchID uint64) (*core.BatchLookup, error) {
+	last, lastID, err := df.lastBatch(chainID)
 	if err != nil {
-		return core.BatchFuture, fmt.Errorf("failed to get the last batch: %w", err)
+		return &core.BatchLookup{}, err
 	}
 
-	if len(lastRaw) == 0 {
-		return core.BatchFuture, nil // no batch at all yet
+	return df.lookupBatch(chainID, batchID, last, lastID)
+}
+
+// LookupLastBatch is LookupBatch of the last batch of the bridge, fetched once.
+func (df *BitcoinBridgeDataFetcherImpl) LookupLastBatch(chainID string) (*core.BatchLookup, error) {
+	last, lastID, err := df.lastBatch(chainID)
+	if err != nil || last == nil {
+		return &core.BatchLookup{}, err
 	}
 
-	last, err := ExpectedTxFromBatchRecord(chainID, lastRaw)
-	if err != nil {
-		return core.BatchFuture, err
-	}
+	return df.lookupBatch(chainID, lastID, last, lastID)
+}
 
-	lastMetadata, err := core.UnmarshalBtcMetadata[core.BatchExecutedBtcMetadata](last.Metadata)
-	if err != nil {
-		return core.BatchFuture, err
-	}
-
-	if batchID > lastMetadata.BatchNonceID {
-		return core.BatchFuture, nil
+// lookupBatch tells what the bridge knows about batchID, given its last batch (nil when it has none).
+func (df *BitcoinBridgeDataFetcherImpl) lookupBatch(
+	chainID string, batchID uint64, last *core.BridgeExpectedBitcoinTx, lastID uint64,
+) (*core.BatchLookup, error) {
+	if last == nil || batchID > lastID {
+		return &core.BatchLookup{}, nil // no batch at all yet, or not reached
 	}
 
 	status, _, err := df.bridgeSC.GetBatchStatusAndTransactions(df.ctx, chainID, batchID)
 	if err != nil {
-		return core.BatchFuture, fmt.Errorf("failed to get the status of batch %d: %w", batchID, err)
+		return nil, fmt.Errorf("failed to get the status of batch %d: %w", batchID, err)
 	}
 
-	if batchID == lastMetadata.BatchNonceID && last.Hash != txID {
-		return core.BatchMismatch, nil
+	lookup := &core.BatchLookup{Reached: true, Status: status}
+
+	if batchID == lastID {
+		lookup.Expected = last
 	}
 
-	switch {
-	case status == batchStatusExecuted && batchID == lastMetadata.BatchNonceID:
-		return core.BatchAlreadyExecuted, nil
-	case status == batchStatusExecuted:
-		return core.BatchFinalised, nil
-	case batchID == lastMetadata.BatchNonceID:
-		return core.BatchMatches, nil
-	default:
-		return core.BatchMismatch, nil
-	}
+	return lookup, nil
 }
 
-// ExpectedTxFromBatchRecord builds the expected tx of a compact batch record: InnerActionHash is
-// the txid of the batch transaction.
+// lastBatch returns the expected tx of the last batch of the bridge and its id; nil when the bridge
+// has no batch for the chain.
+func (df *BitcoinBridgeDataFetcherImpl) lastBatch(chainID string) (*core.BridgeExpectedBitcoinTx, uint64, error) {
+	lastRaw, err := df.bridgeSC.GetRawTransactionFromLastBatch(df.ctx, chainID)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to get the last batch: %w", err)
+	}
+
+	if len(lastRaw) == 0 {
+		return nil, 0, nil
+	}
+
+	last, err := ExpectedTxFromBatchRecord(chainID, lastRaw)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	metadata, err := core.UnmarshalBtcMetadata[core.BatchExecutedBtcMetadata](last.Metadata)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	return last, metadata.BatchNonceID, nil
+}
+
+// ExpectedTxFromBatchRecord builds the expected tx of a compact batch record: its Hash is the txid of
+// the batch transaction, Record the record itself and TTL the lock time of cancel_b (the earliest
+// height at which the batch may be cancelled, informational only; 0 without a cancel). The fetcher
+// and the receiver both build it here, so the same batch always has the same DB key.
 func ExpectedTxFromBatchRecord(chainID string, record []byte) (*core.BridgeExpectedBitcoinTx, error) {
 	batch, err := wallet.DecodeBatch(record)
 	if err != nil {
@@ -156,11 +169,18 @@ func ExpectedTxFromBatchRecord(chainID string, record []byte) (*core.BridgeExpec
 		return nil, fmt.Errorf("failed to marshal metadata. err: %w", err)
 	}
 
+	var cancelHeight uint64
+	if batch.Cancel != nil {
+		cancelHeight = uint64(batch.Cancel.LockTime)
+	}
+
 	return &core.BridgeExpectedBitcoinTx{
 		ChainID:  chainID,
 		Hash:     batch.TxHash(),
 		Metadata: metadata,
+		TTL:      cancelHeight,
 		Priority: 0,
+		Record:   append([]byte(nil), record...),
 	}, nil
 }
 

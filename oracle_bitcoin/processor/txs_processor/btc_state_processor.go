@@ -452,7 +452,9 @@ func (s *BtcStateProcessor) checkUnprocessedTxs(
 
 			continue
 		case txReplaced, txUndecided:
-			// never invalidated: the tx stays unprocessed and is claimed once the indexer confirms it
+			// never invalidated: the tx stays unprocessed and is claimed once the indexer confirms it.
+			// This holds for a batch settlement (a BEC or BEFC tx) too: it settles no expected tx
+			// before then (batch_settlement.go, SAFETY INVARIANT)
 			continue
 		}
 
@@ -478,7 +480,9 @@ func (s *BtcStateProcessor) checkUnprocessedTxs(
 			txProcessor.GetType() == common.TxTypeRefundRequest {
 			pendingTxs = append(pendingTxs, unprocessedTx)
 		} else {
-			if txProcessor.GetType() == common.BridgingTxTypeBatchExecution {
+			// a batch execution and a batch failure (a confirmed cancel) both settle the expected batch
+			if txProcessor.GetType() == common.BridgingTxTypeBatchExecution ||
+				txProcessor.GetType() == core.BtcTxTypeBatchExecutionFailed {
 				key := string(unprocessedTx.ToExpectedBitcoinTxKey())
 
 				if expectedTx, exists := s.state.expectedTxsMap[key]; exists {

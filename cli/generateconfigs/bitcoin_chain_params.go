@@ -21,6 +21,7 @@ const (
 	btcNodeURLFlag               = "btc-node-url"
 	btcNodeAuthFlag              = "btc-node-auth"
 	btcNodeAuthFileFlag          = "btc-node-auth-file"
+	btcNodeInsecureFlag          = "btc-node-insecure"
 	btcAllowNetworkChangeFlag    = "btc-allow-network-change"
 	btcNetworkFlag               = "btc-network"
 	btcConfirmationsFlag         = "btc-confirmations"
@@ -55,6 +56,8 @@ const (
 		"user:password on the command line ends up in shell history; the generated config file holds it in plain text"
 	btcNodeAuthFileFlagDesc = "path to a file holding the node auth (user:password or cookie:<path>), " +
 		"alternative to --" + btcNodeAuthFlag
+	btcNodeInsecureFlagDesc = "allow the node auth over plain http to a host that is not loopback " +
+		"(nodeRpc.allowInsecureHttp); it travels in clear text, so use it only on a trusted private network"
 	btcAllowNetworkChangeFlagDesc = "allow --" + chainIDsConfigFlag + " to change the bitcoinNetwork of an " +
 		"existing chain entry (the network fixes every address of the chain)"
 	btcNetworkFlagDesc       = "(mandatory) bitcoin network: mainnet, testnet4, signet or regtest"
@@ -73,7 +76,7 @@ const (
 	btcFeeWindowFlagDesc               = "number of blocks the base fee rate (fixed percentile P75) is taken over (0 = default 1)" //nolint:lll
 	btcMaxInputsPerBatchFlagDesc       = "most bridging inputs of a batch (0 = only the transaction size limit)"
 	btcMinBridgingInputsFlagDesc       = "a batch consolidates up to this many bridging UTXOs (0 = off)"
-	btcMaxFeeUtxoCountFlagDesc         = "most fee inputs a batch may spend (0 = default 1)"
+	btcMaxFeeUtxoCountFlagDesc         = "fee inputs a batch may add to its required one, 1..%d (0 = default 1)"
 	btcAnchorHeightFlagDesc            = "block height the indexer starts from (needs --" + btcAnchorHashFlag + ")"
 	btcAnchorHashFlagDesc              = "hash of the block the indexer starts from (needs --" + btcAnchorHeightFlag + ")"
 	chainIDNumFlagDesc                 = "numeric chain id for the chain ids entry (default 13 for chain id bitcoin)"
@@ -89,6 +92,7 @@ type bitcoinChainGenerateConfigsParams struct {
 	nodeURL      string
 	nodeAuth     string
 	nodeAuthFile string
+	nodeInsecure bool
 	network      string
 
 	confirmations         uint
@@ -212,8 +216,10 @@ func (p *bitcoinChainGenerateConfigsParams) validateFlags() error {
 		MinBridgingInputs:      p.minBridgingInputs,
 		MaxFeeUtxoCount:        p.maxFeeUtxoCount,
 		Network:                network.String(),
-		NodeRPC:                bitcointx.NodeRPC{URL: p.nodeURL, User: user, Password: password, CookieFile: cookieFile},
-		AnchorConfig:           bitcointx.AnchorConfig{Height: p.anchorHeight, BlockHash: p.anchorHash},
+		NodeRPC: bitcointx.NodeRPC{
+			URL: p.nodeURL, User: user, Password: password, CookieFile: cookieFile, AllowInsecureHTTP: p.nodeInsecure,
+		},
+		AnchorConfig: bitcointx.AnchorConfig{Height: p.anchorHeight, BlockHash: p.anchorHash},
 		FeeRate: bitcointx.FeeRate{
 			Window:              p.feeWindow,
 			MaxFeeRateSatPerKvB: p.maxFeeRate,
@@ -285,6 +291,7 @@ func (p *bitcoinChainGenerateConfigsParams) setFlags(cmd *cobra.Command) {
 	cmd.Flags().StringVar(&p.nodeURL, btcNodeURLFlag, "", btcNodeURLFlagDesc)
 	cmd.Flags().StringVar(&p.nodeAuth, btcNodeAuthFlag, "", btcNodeAuthFlagDesc)
 	cmd.Flags().StringVar(&p.nodeAuthFile, btcNodeAuthFileFlag, "", btcNodeAuthFileFlagDesc)
+	cmd.Flags().BoolVar(&p.nodeInsecure, btcNodeInsecureFlag, false, btcNodeInsecureFlagDesc)
 	cmd.Flags().BoolVar(&p.allowNetworkChange, btcAllowNetworkChangeFlag, false, btcAllowNetworkChangeFlagDesc)
 	cmd.Flags().StringVar(&p.network, btcNetworkFlag, "", btcNetworkFlagDesc)
 	cmd.Flags().UintVar(&p.confirmations, btcConfirmationsFlag, bitcointx.DefaultConfirmationBlockCount,
@@ -308,7 +315,7 @@ func (p *bitcoinChainGenerateConfigsParams) setFlags(cmd *cobra.Command) {
 	cmd.Flags().IntVar(&p.maxInputsPerBatch, btcMaxInputsPerBatchFlag, 0, btcMaxInputsPerBatchFlagDesc)
 	cmd.Flags().IntVar(&p.minBridgingInputs, btcMinBridgingInputsFlag, 0, btcMinBridgingInputsFlagDesc)
 	cmd.Flags().IntVar(&p.maxFeeUtxoCount, btcMaxFeeUtxoCountFlag, bitcointx.DefaultMaxFeeUtxoCount,
-		btcMaxFeeUtxoCountFlagDesc)
+		fmt.Sprintf(btcMaxFeeUtxoCountFlagDesc, bitcointx.MaxFeeUtxoCount))
 	cmd.Flags().Uint64Var(&p.anchorHeight, btcAnchorHeightFlag, 0, btcAnchorHeightFlagDesc)
 	cmd.Flags().StringVar(&p.anchorHash, btcAnchorHashFlag, "", btcAnchorHashFlagDesc)
 

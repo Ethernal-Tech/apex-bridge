@@ -190,8 +190,10 @@ func newBitcoindSource(
 		User:       config.NodeRPC.User,
 		Password:   config.NodeRPC.Password,
 		CookieFile: config.NodeRPC.CookieFile,
-		Network:    network,
-		Logger:     logger,
+		// the operator's opt-in for credentials over plain http on a trusted private network
+		AllowInsecureHTTP: config.NodeRPC.AllowInsecureHTTP,
+		Network:           network,
+		Logger:            logger,
 	})
 }
 
@@ -277,7 +279,14 @@ func (bo *BitcoinChainObserverImpl) indexerConfig() indexer.BlockIndexerConfig {
 		ConfirmationBlockCount: bo.config.ConfirmationBlockCount,
 		AddressesOfInterest:    bo.addressesOfInterest,
 		// a deep reorg stops the indexer: a deposit may already have been claimed and an
-		// operator has to decide
+		// operator has to decide.
+		//
+		// SAFETY INVARIANT of batch settlement: a tx reaches the receiver only once its block is
+		// ConfirmationBlockCount deep, and a reorg deeper than that is fatal here. Neither this policy
+		// nor the depth may be weakened for Bitcoin. The fatal error stops the whole oracle (the
+		// fatal error hook), and the state processor claims a stored tx, a settlement too, only while
+		// the indexer confirms it at its height (processor/txs_processor/batch_settlement.go; the
+		// receiver refuses a tx above the latest confirmed height).
 		DeepReorgPolicy: indexer.DeepReorgFatal,
 	}
 }

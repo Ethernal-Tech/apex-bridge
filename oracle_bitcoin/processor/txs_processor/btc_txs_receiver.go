@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sync"
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
@@ -40,14 +41,25 @@ type BtcTxsReceiverImpl struct {
 	db                          core.BitcoinTxsProcessorDB
 	txProcessors                *txProcessorsCollection
 	bridgingRequestStateUpdater common.BridgingRequestStateUpdater
-	resolver                    core.BitcoinBatchResolver
+	batchLookup                 core.BitcoinBatchLookup
 	txLookup                    core.TxLookup
 	logger                      hclog.Logger
+	// alertHook, when set, is called with the kind of every alert (tests read the alerts with it).
+	alertHook func(kind string)
+	// unconfirmed holds the txs above the latest confirmed height that were alerted already, with
+	// their heights: the alert is raised once per tx, not on every tick (pruned once confirmed).
+	unconfirmedLock sync.Mutex
+	unconfirmed     map[unconfirmedKey]int64
+}
+
+type unconfirmedKey struct {
+	chainID string
+	txID    core.Hash
 }
 
 var _ core.BitcoinTxsReceiver = (*BtcTxsReceiverImpl)(nil)
 
-// NewBtcTxsReceiver builds the receiver. resolver tells what the bridge knows about a batch id
+// NewBtcTxsReceiver builds the receiver. batchLookup tells what the bridge knows about a batch id
 // and txLookup reads the stored txs of the indexer (to recognise a spend of a bridge output by
 // its outpoint); both may be nil, then a tagged spend of an unknown batch is only deferred and
 // only the prevout script of an input marks a spend of bridge funds.
@@ -56,7 +68,7 @@ func NewBtcTxsReceiver(
 	db core.BitcoinTxsProcessorDB,
 	txProcessors *txProcessorsCollection,
 	bridgingRequestStateUpdater common.BridgingRequestStateUpdater,
-	resolver core.BitcoinBatchResolver,
+	batchLookup core.BitcoinBatchLookup,
 	txLookup core.TxLookup,
 	logger hclog.Logger,
 ) *BtcTxsReceiverImpl {
@@ -65,7 +77,7 @@ func NewBtcTxsReceiver(
 		db:                          db,
 		txProcessors:                txProcessors,
 		bridgingRequestStateUpdater: bridgingRequestStateUpdater,
-		resolver:                    resolver,
+		batchLookup:                 batchLookup,
 		txLookup:                    txLookup,
 		logger:                      logger,
 	}
@@ -83,17 +95,34 @@ type classifier struct {
 	// controlled by the validators, so an input that spends either is never a deposit.
 	bridgeScripts [][]byte
 	feeScripts    [][]byte
-	expectedTxs   []*core.BridgeExpectedBitcoinTx
+	// inFlight are the batches the bridge has in flight (the expected txs), with their records.
+	inFlight []*inFlightBatch
+	// settled maps the txid of a batch (its expected tx) to the tx that settled it: a settlement
+	// waiting for its claim, already claimed, or classified earlier in this call.
+	settled map[core.Hash]core.Hash
+	// unprocessed holds the txids of the txs that wait for their claim.
+	unprocessed map[core.Hash]struct{}
+	// legacy holds the ids of in-flight batches stored without their record that could not be
+	// upgraded yet: a tagged spend of such an id is deferred.
+	legacy map[uint64]bool
+	// lastCache is the bridge's last batch, asked once per call (nil until asked).
+	lastCache *lastBatch
 }
 
-// NewUnprocessedTxs classifies the confirmed txs of the indexer outbox:
-//   - a tx that spends bridge funds (an input from a bridging or the fee address, found by the
-//     prevout script or by the outpoint in the indexer store) is a batch execution when it carries
-//     the batch tag (SKYB, batch id) and its txid is the one of the batch of that id; any other
-//     such tx is a critical alert (it needs a quorum of validators). A tagged one for a batch the
-//     oracle does not know yet is looked up at the bridge: it is claimed when it is the last
-//     batch's tx, dropped when the batch is finalised, an alert when it is another tx, and kept
-//     in the outbox for at most DeferredBatchTxMaxBlocks while the bridge has not reached the id;
+// NewUnprocessedTxs classifies the confirmed txs of the indexer outbox. Every tx in the outbox is
+// confirmed: the indexer hands a block over only once it is ConfirmationBlockCount deep.
+//   - a tx that is a batch in flight, or spends one of its inputs, is classified by the settlement
+//     rules (batch_settlement.go): a version of b executes it (BatchExecutedClaim); a cancel, or any
+//     tx that spends the required fee input F of b, fails it (BatchExecutionFailedClaim, with a
+//     critical alert for a foreign spend); a spend of other inputs of b is a critical alert only. The
+//     batches in flight are the oracle's expected txs and the bridge's last batch. No height and no
+//     time ever fails a batch;
+//   - any other tx that spends bridge or fee funds (an input from a bridging or the fee address,
+//     found by the prevout script or by the outpoint in the indexer store) is never credited: an
+//     untagged spend of bridge funds is a critical alert, a SKYB/SKYC tagged one that settles no
+//     batch is an alert, and a tagged one whose id the bridge has not reached is kept in the outbox
+//     for at most DeferredBatchTxMaxBlocks (then dropped with an alert);
+//   - a tx the oracle stored already (a reindex offers it again) is not classified again;
 //   - a tx that pays the bridge address with a valid SKY note is a deposit (bridge) or a hot
 //     wallet increment (fund);
 //   - a tx that pays the bridge address without a valid note is refunded when the paid amount
@@ -109,6 +138,8 @@ func (r *BtcTxsReceiverImpl) NewUnprocessedTxs(
 		return nil, err
 	}
 
+	r.pruneUnconfirmed(originChainID, latestConfirmedHeight)
+
 	var (
 		bridgingRequests []*common.NewBridgingRequestStateModel
 		relevantTxs      = make([]*core.BitcoinTx, 0)
@@ -117,6 +148,19 @@ func (r *BtcTxsReceiverImpl) NewUnprocessedTxs(
 	)
 
 	for _, tx := range txs {
+		// the indexer offers a tx again after a reindex: one the oracle stored already is not
+		// classified again, so a replay has no side effects (no second claim, lookup or alert)
+		known, err := cl.known(tx.TxID)
+		if err != nil {
+			return nil, err
+		}
+
+		if known {
+			handled = append(handled, tx)
+
+			continue
+		}
+
 		btcTx, result, err := cl.classify(tx)
 		if err != nil {
 			return nil, err
@@ -145,7 +189,7 @@ func (r *BtcTxsReceiverImpl) NewUnprocessedTxs(
 		}
 
 		txProcessorType := txProcessor.GetType()
-		btcTx.Priority = utils.GetTxPriority(txProcessorType)
+		btcTx.Priority = txPriority(txProcessorType)
 
 		relevantTxs = append(relevantTxs, btcTx)
 
@@ -196,6 +240,16 @@ func (r *BtcTxsReceiverImpl) NewUnprocessedTxs(
 	return handled, nil
 }
 
+// txPriority is the priority of the common processors, and that of a batch execution for a batch
+// failure: both settle a batch.
+func txPriority(txType common.BridgingTxType) uint8 {
+	if txType == core.BtcTxTypeBatchExecutionFailed {
+		return utils.GetTxPriority(common.BridgingTxTypeBatchExecution)
+	}
+
+	return utils.GetTxPriority(txType)
+}
+
 func (r *BtcTxsReceiverImpl) newClassifier(originChainID string, latestHeight int64) (*classifier, error) {
 	config := r.appConfig.BitcoinChains[originChainID]
 	if config == nil {
@@ -232,12 +286,7 @@ func (r *BtcTxsReceiverImpl) newClassifier(originChainID string, latestHeight in
 		}
 	}
 
-	expectedTxs, err := r.db.GetAllExpectedTxs(originChainID, 0)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get expected txs: %w", err)
-	}
-
-	return &classifier{
+	cl := &classifier{
 		r:             r,
 		chainID:       originChainID,
 		converter:     r.appConfig.ChainIDConverter,
@@ -246,8 +295,15 @@ func (r *BtcTxsReceiverImpl) newClassifier(originChainID string, latestHeight in
 		latestHeight:  latestHeight,
 		bridgeScripts: bridgeScripts,
 		feeScripts:    feeScripts,
-		expectedTxs:   expectedTxs,
-	}, nil
+		settled:       map[core.Hash]core.Hash{},
+		legacy:        map[uint64]bool{},
+	}
+
+	if err := cl.loadBatches(); err != nil {
+		return nil, err
+	}
+
+	return cl, nil
 }
 
 func containsScript(scripts [][]byte, script []byte) bool {
@@ -278,7 +334,49 @@ func (c *classifier) alert(critical bool, kind, msg string, keyvals ...any) {
 		c.r.logger.Warn("ALERT: "+msg, keyvals...)
 	}
 
+	c.count(kind)
+}
+
+// firstUnconfirmed records a tx seen above the latest confirmed height and reports whether it is the
+// first time.
+func (r *BtcTxsReceiverImpl) firstUnconfirmed(chainID string, txID core.Hash, height int64) bool {
+	r.unconfirmedLock.Lock()
+	defer r.unconfirmedLock.Unlock()
+
+	key := unconfirmedKey{chainID: chainID, txID: txID}
+	if _, seen := r.unconfirmed[key]; seen {
+		return false
+	}
+
+	if r.unconfirmed == nil {
+		r.unconfirmed = make(map[unconfirmedKey]int64)
+	}
+
+	r.unconfirmed[key] = height
+
+	return true
+}
+
+// pruneUnconfirmed forgets the txs of chainID at or below the latest confirmed height: they are
+// confirmed now, and an alert for one of them again means it went back above the height.
+func (r *BtcTxsReceiverImpl) pruneUnconfirmed(chainID string, latestConfirmedHeight int64) {
+	r.unconfirmedLock.Lock()
+	defer r.unconfirmedLock.Unlock()
+
+	for key, height := range r.unconfirmed {
+		if key.chainID == chainID && height <= latestConfirmedHeight {
+			delete(r.unconfirmed, key)
+		}
+	}
+}
+
+// count counts an event of the given kind without logging it.
+func (c *classifier) count(kind string) {
 	telemetry.UpdateOracleBitcoinAlertCounter(c.chainID, kind)
+
+	if c.r.alertHook != nil {
+		c.r.alertHook(kind)
+	}
 }
 
 // spentScripts returns the scripts of the funds the inputs of tx spend. For every input it uses
@@ -330,8 +428,42 @@ func (c *classifier) classify(tx *indexer.Tx) (*core.BitcoinTx, outcome, error) 
 		return btcTx, outcomeIgnored, nil
 	}
 
+	// SAFETY INVARIANT (batch_settlement.go): every tx is confirmed, at or below the latest confirmed
+	// height. One above it would settle a batch on an unconfirmed view: it is never classified.
+	if tx.Height > c.latestHeight {
+		if c.r.firstUnconfirmed(c.chainID, tx.TxID, tx.Height) {
+			c.alert(true, telemetry.BitcoinAlertUnconfirmedTx,
+				"a tx above the latest confirmed height reached the oracle, it is not classified",
+				"txHash", txHash, "height", tx.Height, "latestConfirmedHeight", c.latestHeight)
+		}
+
+		return btcTx, outcomeDeferred, nil
+	}
+
+	// settlement matching needs only the outpoints the tx spends, so it comes before the check that
+	// the tx is complete: a spend of F whose prevout the node did not report still settles the batch
+	if result, out, err, matched := c.matchInFlight(btcTx, tx, txHash); matched {
+		return result, out, err
+	}
+
 	// a tx that cannot be read completely cannot be told from a spend of bridge funds
 	if len(tx.Inputs) == 0 || hasNilPrevout(tx) {
+		if len(tx.Inputs) > 0 {
+			// the bridge's last batch is matched by outpoints too (a complete tx gets to it through
+			// classifyControlledSpend)
+			last, err := c.last()
+			if err != nil {
+				c.r.logger.Warn("Failed to look up the bridge's last batch, deferring an incomplete tx",
+					"txHash", txHash, "err", err)
+
+				return btcTx, outcomeDeferred, nil
+			}
+
+			if last != nil && last.b != nil && last.b.touchedBy(tx) {
+				return c.settleLast(btcTx, tx, txHash, last)
+			}
+		}
+
 		c.alert(true, telemetry.BitcoinAlertUnclassifiableTx, "tx without inputs or without the prevout of an input",
 			"txHash", txHash, "inputs", len(tx.Inputs))
 
@@ -357,19 +489,8 @@ func (c *classifier) classify(tx *indexer.Tx) (*core.BitcoinTx, outcome, error) 
 		}
 	}
 
-	switch {
-	case spendsBridge:
-		res, outc := c.classifyBridgeSpend(btcTx, tx, txHash)
-
-		return res, outc, nil
-	case spendsFee:
-		// the fee address is the validators' too: what it pays out is never a deposit
-		if c.paidToBridge(tx) > 0 {
-			c.alert(false, telemetry.BitcoinAlertFeeAddressPayment,
-				"a spend of the fee address pays the bridge address, ignoring it", "txHash", txHash)
-		}
-
-		return btcTx, outcomeIgnored, nil
+	if spendsBridge || spendsFee {
+		return c.classifyControlledSpend(btcTx, tx, txHash, spendsBridge)
 	}
 
 	if c.paidToBridge(tx) == 0 {
@@ -404,170 +525,6 @@ func (c *classifier) paidToBridge(tx *indexer.Tx) int64 {
 	}
 
 	return paid
-}
-
-// batchTag returns the batch id of the one batch tag output of tx.
-func batchTag(tx *indexer.Tx) (id uint64, tagged bool) {
-	for _, out := range tx.Outputs {
-		if tagID, ok := txbuilder.ParseBatchTag(out.PkScript); ok {
-			if tagged {
-				return 0, false // two tags: not a batch
-			}
-
-			id, tagged = tagID, true
-		}
-	}
-
-	return id, tagged
-}
-
-func (c *classifier) classifyBridgeSpend(
-	btcTx *core.BitcoinTx, tx *indexer.Tx, txHash string,
-) (*core.BitcoinTx, outcome) {
-	batchID, tagged := batchTag(tx)
-	if !tagged {
-		c.unknownSpend(tx, txHash, false, 0)
-
-		return btcTx, outcomeIgnored
-	}
-
-	hashKnown, idKnown := false, false
-
-	for _, expected := range c.expectedTxs {
-		metadata, err := core.UnmarshalBtcMetadata[core.BatchExecutedBtcMetadata](expected.Metadata)
-		if err != nil {
-			continue
-		}
-
-		if expected.Hash == tx.TxID && metadata.BatchNonceID == batchID &&
-			metadata.BridgingTxType == common.BridgingTxTypeBatchExecution {
-			return c.batchExecuted(btcTx, expected.Metadata)
-		}
-
-		hashKnown = hashKnown || expected.Hash == tx.TxID
-		idKnown = idKnown || metadata.BatchNonceID == batchID
-	}
-
-	if hashKnown || idKnown {
-		// the batch (by txid or by id) is in flight, and this tx is not it
-		c.batchMismatch(txHash, batchID, "an expected batch has the same txid or the same batch id")
-
-		return btcTx, outcomeIgnored
-	}
-
-	return c.resolveUnknownBatch(btcTx, tx, txHash, batchID)
-}
-
-func (c *classifier) batchExecuted(btcTx *core.BitcoinTx, metadata []byte) (*core.BitcoinTx, outcome) {
-	btcTx.Metadata = metadata
-	btcTx.InnerActionHash = btcTx.TxID
-
-	return btcTx, outcomeRelevant
-}
-
-// resolveUnknownBatch handles a tagged spend whose batch is not an expected tx: the oracle only
-// knows the last batch of the bridge, so an older batch (a late start, a new validator, a reindex)
-// is asked of the bridge.
-func (c *classifier) resolveUnknownBatch(
-	btcTx *core.BitcoinTx, tx *indexer.Tx, txHash string, batchID uint64,
-) (*core.BitcoinTx, outcome) {
-	resolution := core.BatchFuture
-
-	if c.r.resolver != nil {
-		var err error
-
-		resolution, err = c.r.resolver.ResolveBatch(c.chainID, batchID, tx.TxID)
-		if err != nil {
-			// the bridge cannot be reached: keep the tx, it is looked at again
-			c.r.logger.Warn("Failed to resolve the batch of a spend of bridge UTXOs, deferring it",
-				"txHash", txHash, "batchId", batchID, "err", err)
-
-			return btcTx, outcomeDeferred
-		}
-	}
-
-	switch resolution {
-	case core.BatchMatches:
-		metadata, err := core.MarshalBtcMetadata(core.BatchExecutedBtcMetadata{
-			BridgingTxType: common.BridgingTxTypeBatchExecution, BatchNonceID: batchID,
-		})
-		if err != nil {
-			return btcTx, outcomeDeferred
-		}
-
-		// the state processor matches the batch execution to its expected tx: store it
-		if err := c.r.db.AddExpectedTxs([]*core.BridgeExpectedBitcoinTx{{
-			ChainID: c.chainID, Hash: tx.TxID, Metadata: metadata,
-		}}); err != nil {
-			c.r.logger.Warn("Failed to store the expected tx of a batch, deferring the tx",
-				"txHash", txHash, "batchId", batchID, "err", err)
-
-			return btcTx, outcomeDeferred
-		}
-
-		return c.batchExecuted(btcTx, metadata)
-	case core.BatchAlreadyExecuted:
-		// the batch of this tx is the last one and it is executed: a restart or a reindex shows its tx again
-		c.r.logger.Info("Tx of the last batch, which is already executed on the bridge, nothing to claim",
-			"txHash", txHash, "batchId", batchID)
-		telemetry.UpdateOracleBitcoinAlertCounter(c.chainID, telemetry.BitcoinAlertBatchAlreadyExecuted)
-
-		return btcTx, outcomeIgnored
-	case core.BatchFinalised:
-		// KNOWN GAP (accepted as a follow-up): the bridge API gives the raw tx of the last batch only,
-		// so for an older batch that is executed the txid of this tx is NOT verified. A spend of bridge
-		// UTXOs that replays the tag of an old executed batch would be dropped here with a warning.
-		// Planned fix: verify the tx through the BEC claim votes in ClaimsHelper, that is
-		// numberOfVotes(keccak256(abi.encode("BEC", {0, batchID, chainIdNum, txid}))) >= quorum.
-		c.alert(false, telemetry.BitcoinAlertHistoricalBatch,
-			"a spend of bridge UTXOs for a batch that is already executed on the bridge, nothing to claim",
-			"txHash", txHash, "batchId", batchID)
-
-		return btcTx, outcomeIgnored
-	case core.BatchMismatch:
-		c.batchMismatch(txHash, batchID, "the bridge has this batch with another transaction or it is not verifiable")
-
-		return btcTx, outcomeIgnored
-	default: // core.BatchFuture
-		return c.deferTagged(btcTx, tx, txHash, batchID)
-	}
-}
-
-// deferTagged keeps a tx whose batch id the bridge has not reached for DeferredBatchTxMaxBlocks
-// confirmed blocks. The confirmed blocks submitter waits for it meanwhile (it logs and counts it).
-func (c *classifier) deferTagged(btcTx *core.BitcoinTx, tx *indexer.Tx, txHash string, batchID uint64,
-) (*core.BitcoinTx, outcome) {
-	maxBlocks := int64(c.config.DeferredBatchTxMaxBlocksOrDefault()) //nolint:gosec
-
-	if c.latestHeight-tx.Height >= maxBlocks {
-		c.alert(true, telemetry.BitcoinAlertDeferralExpired,
-			"a spend of bridge UTXOs carries a batch id the bridge never reached, it is not a batch of the bridge",
-			"txHash", txHash, "batchId", batchID, "height", tx.Height, "latestConfirmedHeight", c.latestHeight)
-
-		return btcTx, outcomeIgnored
-	}
-
-	c.alert(false, telemetry.BitcoinAlertDeferredBridgeSpend,
-		"a spend of bridge UTXOs for a batch the bridge has not reached yet, waiting for it",
-		"txHash", txHash, "batchId", batchID, "height", tx.Height, "latestConfirmedHeight", c.latestHeight)
-
-	return btcTx, outcomeDeferred
-}
-
-func (c *classifier) unknownSpend(tx *indexer.Tx, txHash string, tagged bool, batchID uint64) {
-	c.alert(true, telemetry.BitcoinAlertUnknownBridgeSpend,
-		"unknown spend of bridge UTXOs. It needs a quorum of validators, the bridge keys may be compromised",
-		"txHash", txHash, "height", tx.Height, "batchTagged", tagged, "batchId", batchID)
-}
-
-// batchMismatch is the alert that needs an operator (the oracle itself goes on). A batch id that
-// the bridge has with another transaction means a batch was executed that the bridge did not
-// build, or the bridge state and the chain disagree.
-func (c *classifier) batchMismatch(txHash string, batchID uint64, reason string) {
-	c.alert(true, telemetry.BitcoinAlertBatchTxMismatch,
-		"ALERT, operator action required; the oracle does not stop: a spend of bridge UTXOs carries the "+
-			"tag of a batch but is not the transaction of that batch",
-		"txHash", txHash, "batchId", batchID, "reason", reason)
 }
 
 // classifyPayment handles a tx that pays the bridge address and spends no funds of the bridge.

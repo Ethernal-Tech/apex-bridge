@@ -58,6 +58,24 @@ func UpdateBatcherBatchSubmitFailed(chain string, id uint64) {
 	metrics.SetGauge([]string{batcherMetricsPrefix, "batch_submit_failed", chain}, float32(id))
 }
 
+// UpdateBatcherFeePoolInsufficient records the batch id for which the fee address of a Bitcoin
+// chain could not pay the network fee (the batcher waits for a top up).
+func UpdateBatcherFeePoolInsufficient(chain string, id uint64) {
+	metrics.SetGauge([]string{batcherMetricsPrefix, "fee_pool_insufficient", chain}, float32(id))
+}
+
+// UpdateBatcherBitcoinPreviousBatchUnresolved records the id of a Bitcoin batch that Blade has moved
+// past but that is still not settled in the confirmed view after several rounds.
+func UpdateBatcherBitcoinPreviousBatchUnresolved(chain string, id uint64) {
+	metrics.SetGauge([]string{batcherMetricsPrefix, "bitcoin_previous_batch_unresolved", chain}, float32(id))
+}
+
+// UpdateBatcherBitcoinSettlementUnexpected records the id of a Bitcoin batch whose fee input was spent
+// by a transaction that is not that batch, its cancel or tagged with its id (critical).
+func UpdateBatcherBitcoinSettlementUnexpected(chain string, id uint64) {
+	metrics.SetGauge([]string{batcherMetricsPrefix, "bitcoin_settlement_unexpected", chain}, float32(id))
+}
+
 func UpdateIndexersBlockCounter(chain string, cnt int) {
 	metrics.IncrCounter([]string{indexersMetricsPrefix, "block_counter", chain}, float32(cnt))
 }
@@ -83,6 +101,17 @@ func UpdateRelayerSendTxFailed(chain string) {
 	metrics.IncrCounter([]string{relayerMetricsPrefix, "send_tx_failed_counter", chain}, 1)
 }
 
+// UpdateRelayerBitcoinConflict counts a Bitcoin batch whose broadcast was refused because its
+// inputs are missing or spent.
+func UpdateRelayerBitcoinConflict(chain string) {
+	metrics.IncrCounter([]string{relayerMetricsPrefix, "bitcoin_conflict_counter", chain}, 1)
+}
+
+// UpdateRelayerBitcoinCancelAssemblyFailed counts a Bitcoin batch whose cancel_b could not be assembled.
+func UpdateRelayerBitcoinCancelAssemblyFailed(chain string) {
+	metrics.IncrCounter([]string{relayerMetricsPrefix, "bitcoin_cancel_assembly_failed_counter", chain}, 1)
+}
+
 // Kinds of the Bitcoin oracle alert counter.
 const (
 	BitcoinAlertUnknownBridgeSpend   = "unknown_bridge_spend"
@@ -102,6 +131,24 @@ const (
 	// BitcoinAlertReplacedTx counts unprocessed txs whose block a deep reorg replaced and that the
 	// indexer does not confirm (again): not claimed until it does, an operator reviews them.
 	BitcoinAlertReplacedTx = "replaced_tx_unconfirmed"
+	// BitcoinAlertBatchAlreadyFailed counts the cancel of the last batch seen after the batch failed.
+	BitcoinAlertBatchAlreadyFailed = "batch_already_failed"
+	// BitcoinAlertBatchConflictingSpend counts confirmed txs that spend the required fee input of an
+	// in-flight batch and are neither a version nor a cancel of it; the batch is claimed as failed.
+	BitcoinAlertBatchConflictingSpend = "batch_conflicting_spend"
+	// BitcoinAlertBatchConflictPaysReceiver counts such txs that also pay a receiver of the batch; no claim.
+	BitcoinAlertBatchConflictPaysReceiver = "batch_conflict_pays_receiver"
+	// BitcoinAlertBatchInputConflict counts confirmed txs that spend inputs of an in-flight batch other
+	// than its required fee input and are not a version of it; no claim.
+	BitcoinAlertBatchInputConflict = "batch_input_conflict"
+	// BitcoinAlertUnconfirmedTx counts txs above the latest confirmed height handed to the oracle.
+	BitcoinAlertUnconfirmedTx = "unconfirmed_tx"
+	// BitcoinAlertBatchTagMismatch counts SKYB/SKYC tagged spends whose batch id is not an in-flight batch
+	// they settle.
+	BitcoinAlertBatchTagMismatch = "batch_tag_mismatch"
+	// BitcoinAlertDoubleSettlement counts a second, different settlement of one batch (the batch and its
+	// cancel both confirmed, or a batch confirmed after the bridge failed it).
+	BitcoinAlertDoubleSettlement = "batch_double_settlement"
 )
 
 // UpdateOracleBitcoinAlertCounter counts an event of the Bitcoin oracle that needs attention, by kind.

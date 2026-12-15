@@ -8,34 +8,65 @@ import (
 	"testing"
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
+	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/bridge"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
 	databaseaccess "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/database_access"
+	failedtxprocessors "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/processor/tx_processors/failed"
 	successtxprocessors "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/processor/tx_processors/success"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/testutil"
 	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	cDatabaseaccess "github.com/Ethernal-Tech/apex-bridge/oracle_common/database_access"
+	"github.com/Ethernal-Tech/apex-bridge/telemetry"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/sendtx"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/txbuilder"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/wallet"
 	goEthCommon "github.com/ethereum/go-ethereum/common"
 	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/require"
 )
 
-type fakeResolver struct {
-	resolution map[uint64]core.BatchResolution
-	err        error
-	calls      int
+type fakeBatchLookup struct {
+	lookups map[uint64]*core.BatchLookup
+	// last is the id of the bridge's last batch, 0 for none
+	last uint64
+	err  error
+	// batchErr fails LookupBatch only (LookupLastBatch still answers)
+	batchErr  error
+	calls     int
+	lastCalls int
 }
 
-func (f *fakeResolver) ResolveBatch(_ string, batchID uint64, _ core.Hash) (core.BatchResolution, error) {
+func (f *fakeBatchLookup) LookupBatch(_ string, batchID uint64) (*core.BatchLookup, error) {
 	f.calls++
 
 	if f.err != nil {
-		return core.BatchFuture, f.err
+		return nil, f.err
 	}
 
-	return f.resolution[batchID], nil
+	if f.batchErr != nil {
+		return nil, f.batchErr
+	}
+
+	if lookup, ok := f.lookups[batchID]; ok {
+		return lookup, nil
+	}
+
+	return &core.BatchLookup{}, nil // not reached yet
+}
+
+func (f *fakeBatchLookup) LookupLastBatch(string) (*core.BatchLookup, error) {
+	f.lastCalls++
+
+	if f.err != nil {
+		return nil, f.err
+	}
+
+	if lookup, ok := f.lookups[f.last]; ok && f.last != 0 {
+		return lookup, nil
+	}
+
+	return &core.BatchLookup{}, nil
 }
 
 type fakeLookup map[indexer.Hash]*indexer.Tx
@@ -61,12 +92,20 @@ type receiverFixture struct {
 	cfg      *oCore.AppConfig
 	db       *databaseaccess.BBoltDatabase
 	receiver *BtcTxsReceiverImpl
-	resolver *fakeResolver
+	resolver *fakeBatchLookup
 	lookup   fakeLookup
 	logs     *bytes.Buffer
+	alerts   map[string]int
+	state    *BtcStateProcessor
+	procs    *txProcessorsCollection
+	updater  common.BridgingRequestStateUpdater
+	logger   hclog.Logger
 	user     string
 	userPk   []byte
 	latest   int64
+	// view is the indexer's confirmed view the state processor checks a tx against (AD-1307); feed
+	// confirms every tx it hands over, as the indexer stores every tx it hands over
+	view *fakeTxView
 }
 
 func newReceiverFixture(t *testing.T) *receiverFixture {
@@ -93,24 +132,66 @@ func newReceiverFixture(t *testing.T) *receiverFixture {
 	processors := NewTxProcessorsCollection([]core.BitcoinTxSuccessProcessor{
 		successtxprocessors.NewRefundRequestProcessor(hclog.NewNullLogger()),
 		successtxprocessors.NewBitcoinBatchExecutedProcessor(hclog.NewNullLogger()),
+		failedtxprocessors.NewBitcoinBatchExecutionFailedProcessor(hclog.NewNullLogger()),
 		successtxprocessors.NewBitcoinHotWalletIncrementProcessor(hclog.NewNullLogger()),
 		successtxprocessors.NewBitcoinBridgingRequestedProcessor(
 			successtxprocessors.NewRefundDisabledProcessor(), hclog.NewNullLogger(), nil),
 	})
 
 	user, userPk := testutil.P2WPKH(t, 7)
-	resolver := &fakeResolver{resolution: map[uint64]core.BatchResolution{}}
+	resolver := &fakeBatchLookup{lookups: map[uint64]*core.BatchLookup{}}
 	lookup := fakeLookup{}
 
-	return &receiverFixture{
+	f := &receiverFixture{
 		t: t, addrs: addrs, cfg: cfg, db: db, resolver: resolver, lookup: lookup, logs: logs,
-		user: user, userPk: userPk, latest: 100,
+		user: user, userPk: userPk, latest: 1_000, alerts: map[string]int{},
 		receiver: NewBtcTxsReceiver(cfg, db, processors, updater, resolver, lookup, logger),
+		procs:    processors, updater: updater, logger: logger,
+		view: &fakeTxView{txs: map[indexer.Hash]int64{}, blocks: map[int64]indexer.Hash{}},
+	}
+	f.receiver.alertHook = f.onAlert
+	f.state = f.newState()
+
+	return f
+}
+
+// newState builds the state processor over the fixture's database and indexer view.
+func (f *receiverFixture) newState() *BtcStateProcessor {
+	f.t.Helper()
+
+	state, err := NewBtcStateProcessor(f.t.Context(), f.cfg, f.db, f.procs,
+		map[string]ConfirmedTxView{common.ChainIDStrBitcoin: f.view}, f.logger)
+	require.NoError(f.t, err)
+
+	return state
+}
+
+// indexed makes the view hold txs confirmed in their block, with latest as the latest confirmed
+// height, as the indexer does for every tx it hands over.
+func (f *receiverFixture) indexed(txs ...*indexer.Tx) {
+	f.view.mu.Lock()
+	defer f.view.mu.Unlock()
+
+	if f.view.latest == nil || f.view.latest.Height < f.latest {
+		f.view.latest = &indexer.BlockPoint{Height: f.latest}
+	}
+
+	for _, tx := range txs {
+		if tx.Height > f.latest {
+			continue // not confirmed: the receiver defers it
+		}
+
+		f.view.txs[tx.TxID] = tx.Height
+		f.view.blocks[tx.Height] = tx.BlockHash
 	}
 }
 
+func (f *receiverFixture) onAlert(kind string) { f.alerts[kind]++ }
+
 func (f *receiverFixture) feed(txs ...*indexer.Tx) []*indexer.Tx {
 	f.t.Helper()
+
+	f.indexed(txs...)
 
 	handled, err := f.receiver.NewUnprocessedTxs(common.ChainIDStrBitcoin, txs, f.latest)
 	require.NoError(f.t, err)
@@ -170,6 +251,36 @@ func (f *receiverFixture) expectBatch(hash indexer.Hash, batchID uint64) {
 	require.NoError(f.t, f.db.AddExpectedTxs([]*core.BridgeExpectedBitcoinTx{{
 		ChainID: common.ChainIDStrBitcoin, Hash: core.Hash(hash), Metadata: md,
 	}}))
+}
+
+// expectRecord stores the expected tx of a batch as the expected txs fetcher does: with its record.
+func (f *receiverFixture) expectRecord(batch *wallet.Batch) *core.BridgeExpectedBitcoinTx {
+	f.t.Helper()
+
+	expected, err := bridge.ExpectedTxFromBatchRecord(common.ChainIDStrBitcoin, testutil.EncodeBatch(f.t, batch))
+	require.NoError(f.t, err)
+	require.NoError(f.t, f.db.AddExpectedTxs([]*core.BridgeExpectedBitcoinTx{expected}))
+
+	return expected
+}
+
+// bridgeHasLast makes batch the last batch of the bridge, with the given status.
+func (f *receiverFixture) bridgeHasLast(batch *wallet.Batch, status uint8) {
+	f.t.Helper()
+
+	expected, err := bridge.ExpectedTxFromBatchRecord(common.ChainIDStrBitcoin, testutil.EncodeBatch(f.t, batch))
+	require.NoError(f.t, err)
+
+	md, err := core.UnmarshalBtcMetadata[core.BatchExecutedBtcMetadata](expected.Metadata)
+	require.NoError(f.t, err)
+
+	f.resolver.lookups[md.BatchNonceID] = &core.BatchLookup{Reached: true, Status: status, Expected: expected}
+	f.resolver.last = md.BatchNonceID
+}
+
+// olderBatch is what the bridge says about a batch older than its last one.
+func olderBatch(status uint8) *core.BatchLookup {
+	return &core.BatchLookup{Reached: true, Status: status}
 }
 
 func (f *receiverFixture) bridgeInput(seed byte) indexer.TxInput {
@@ -359,7 +470,7 @@ func TestReceiverNonRefundableDeposit(t *testing.T) {
 	got := f.unprocessed()
 	require.Len(t, got, 1)
 	require.Equal(t, common.BridgingTxTypeBridgingRequest, mustType(t, got[0].Metadata))
-	require.Contains(t, f.logs.String(), "non_refundable_deposit")
+	require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertNonRefundableDeposit])
 }
 
 // AD-1271: txs that pay the bridge in unusual shapes never credit more than one bridge output.
@@ -458,8 +569,7 @@ func TestReceiverDepositShapes(t *testing.T) {
 
 		require.Len(t, f.feed(tx), 1)
 		require.Empty(t, f.unprocessed())
-		require.Contains(t, f.logs.String(), "CRITICAL ALERT")
-		require.Contains(t, f.logs.String(), "unknown_bridge_spend")
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertUnknownBridgeSpend])
 	})
 }
 
@@ -536,7 +646,7 @@ func TestReceiverBridgeSpendByOutpoint(t *testing.T) {
 
 	require.Len(t, f.feed(tx), 1)
 	require.Empty(t, f.unprocessed())
-	require.Contains(t, f.logs.String(), "unknown_bridge_spend")
+	require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertUnknownBridgeSpend])
 }
 
 func TestReceiverBatchExecuted(t *testing.T) {
@@ -555,7 +665,8 @@ func TestReceiverBatchExecuted(t *testing.T) {
 		require.Len(t, got, 1)
 		require.Equal(t, core.Hash(tx.TxID), got[0].InnerActionHash)
 		require.Equal(t, common.BridgingTxTypeBatchExecution, mustType(t, got[0].Metadata))
-		require.Zero(t, f.resolver.calls)
+		// the row has no record: the bridge is asked once for it (it has none), the txid still matches
+		require.Equal(t, 1, f.resolver.calls)
 	})
 
 	// AD-1271: the batch id exists with another txid. Hard stop that needs an operator.
@@ -569,22 +680,21 @@ func TestReceiverBatchExecuted(t *testing.T) {
 		require.Len(t, f.feed(tx), 1)
 		require.Empty(t, f.unprocessed())
 		require.NotNil(t, f.processed(tx))
-		require.Contains(t, f.logs.String(), "operator action required; the oracle does not stop")
-		require.Contains(t, f.logs.String(), "operator")
-		require.Contains(t, f.logs.String(), "batch_txid_mismatch")
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertBatchTxMismatch])
 	})
 
-	t.Run("the bridge has the batch with another txid needs an operator", func(t *testing.T) {
+	// AD-1276: the bridge's last batch has this id, and the tx spends none of its inputs
+	t.Run("the bridge has the batch with another tx: tag mismatch, no claim", func(t *testing.T) {
 		t.Parallel()
 
 		f := newReceiverFixture(t)
-		f.resolver.resolution[5] = core.BatchMismatch
+		f.bridgeHasLast(testutil.NewBatchWithCancel(t, testutil.DefaultBatchSpec(t, 5)), core.BatchStatusInProgress)
 		tx := f.taggedSpend(12, 101, 5)
 
 		require.Len(t, f.feed(tx), 1)
 		require.Empty(t, f.unprocessed())
 		require.NotNil(t, f.processed(tx))
-		require.Contains(t, f.logs.String(), "operator action required; the oracle does not stop")
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertBatchTagMismatch])
 	})
 }
 
@@ -598,8 +708,8 @@ func TestReceiverHistoricalBatches(t *testing.T) {
 		f := newReceiverFixture(t)
 		old1, old2, last := f.taggedSpend(40, 90, 7), f.taggedSpend(41, 91, 8), f.taggedSpend(42, 99, 9)
 		f.expectBatch(last.TxID, 9)
-		f.resolver.resolution[7] = core.BatchFinalised
-		f.resolver.resolution[8] = core.BatchFinalised
+		f.resolver.lookups[7] = olderBatch(core.BatchStatusExecuted)
+		f.resolver.lookups[8] = olderBatch(core.BatchStatusExecuted)
 
 		require.Len(t, f.feed(old1, old2, last), 3)
 
@@ -616,8 +726,9 @@ func TestReceiverHistoricalBatches(t *testing.T) {
 		t.Parallel()
 
 		f := newReceiverFixture(t)
-		f.resolver.resolution[9] = core.BatchMatches
-		tx := f.taggedSpend(43, 99, 9)
+		batch := testutil.NewBatchWithCancel(t, testutil.DefaultBatchSpec(t, 9))
+		f.bridgeHasLast(batch, core.BatchStatusInProgress)
+		tx := testutil.IndexerTx(batch.Tx, batch, 99)
 
 		require.Len(t, f.feed(tx), 1)
 
@@ -629,6 +740,8 @@ func TestReceiverHistoricalBatches(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, expected, 1)
 		require.Equal(t, core.Hash(tx.TxID), expected[0].Hash)
+		require.Equal(t, uint64(batch.Cancel.LockTime), expected[0].TTL)
+		require.NotEmpty(t, expected[0].Record)
 	})
 
 	// AD-1271: the last batch's own tx after the batch executed is counted apart from the unverified case
@@ -636,32 +749,33 @@ func TestReceiverHistoricalBatches(t *testing.T) {
 		t.Parallel()
 
 		f := newReceiverFixture(t)
-		f.resolver.resolution[9] = core.BatchAlreadyExecuted
-		tx := f.taggedSpend(47, 99, 9)
+		batch := testutil.NewBatchWithCancel(t, testutil.DefaultBatchSpec(t, 9))
+		f.bridgeHasLast(batch, core.BatchStatusExecuted)
+		tx := testutil.IndexerTx(batch.Tx, batch, 99)
 
 		require.Len(t, f.feed(tx), 1)
 		require.Empty(t, f.unprocessed())
 		require.NotNil(t, f.processed(tx))
-		require.NotContains(t, f.logs.String(), "historical_batch_unverified")
-		require.Contains(t, f.logs.String(), "already executed")
+		require.Zero(t, f.alerts[telemetry.BitcoinAlertHistoricalBatch])
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertBatchAlreadyExecuted])
 	})
 
 	t.Run("a finalised older batch is the unverified case", func(t *testing.T) {
 		t.Parallel()
 
 		f := newReceiverFixture(t)
-		f.resolver.resolution[3] = core.BatchFinalised
+		f.resolver.lookups[3] = olderBatch(core.BatchStatusExecuted)
 		tx := f.taggedSpend(48, 90, 3)
 
 		require.Len(t, f.feed(tx), 1)
-		require.Contains(t, f.logs.String(), "historical_batch_unverified")
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertHistoricalBatch])
 	})
 
 	t.Run("a finalised batch is processed without a claim", func(t *testing.T) {
 		t.Parallel()
 
 		f := newReceiverFixture(t)
-		f.resolver.resolution[3] = core.BatchFinalised
+		f.resolver.lookups[3] = olderBatch(core.BatchStatusExecuted)
 		tx := f.taggedSpend(44, 90, 3)
 
 		require.Len(t, f.feed(tx), 1)
@@ -683,7 +797,7 @@ func TestReceiverHistoricalBatches(t *testing.T) {
 		require.Len(t, f.feed(tx), 1)
 		require.Empty(t, f.unprocessed())
 		require.NotNil(t, f.processed(tx))
-		require.Contains(t, f.logs.String(), "deferral_expired")
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertDeferralExpired])
 	})
 
 	t.Run("a bridge that cannot be reached defers", func(t *testing.T) {
@@ -708,8 +822,7 @@ func TestReceiverUnknownSpend(t *testing.T) {
 	require.Len(t, f.feed(tx), 1)
 	require.Empty(t, f.unprocessed())
 	require.NotNil(t, f.processed(tx))
-	require.Contains(t, f.logs.String(), "CRITICAL ALERT")
-	require.Contains(t, f.logs.String(), "unknown_bridge_spend")
+	require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertUnknownBridgeSpend])
 }
 
 // AD-1271: a tx that cannot be read completely is a critical alert and stored invalid, not deferred.
@@ -729,7 +842,7 @@ func TestReceiverUnclassifiable(t *testing.T) {
 		processed := f.processed(tx)
 		require.NotNil(t, processed)
 		require.True(t, processed.IsInvalid)
-		require.Contains(t, f.logs.String(), "unclassifiable_tx")
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertUnclassifiableTx])
 	})
 
 	t.Run("no inputs does not panic", func(t *testing.T) {

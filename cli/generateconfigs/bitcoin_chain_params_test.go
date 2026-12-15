@@ -173,6 +173,26 @@ func TestBitcoinChainParams_NodeAuth(t *testing.T) {
 	require.NotContains(t, p.validateFlags().Error(), "secretuser")
 }
 
+// AD-1274: a node on a private network over plain http needs --btc-node-insecure, which the
+// generated config carries as nodeRpc.allowInsecureHttp.
+func TestBitcoinChainParams_NodeInsecure(t *testing.T) {
+	t.Parallel()
+
+	const privateURL = "http://bitcoind:8332"
+
+	p := newBitcoinParams(t, t.TempDir(), "--"+btcNodeURLFlag, privateURL)
+	require.ErrorContains(t, p.validateFlags(), "allowInsecureHttp")
+
+	p = newBitcoinParams(t, t.TempDir(), "--"+btcNodeURLFlag, privateURL, "--"+btcNodeInsecureFlag)
+	require.NoError(t, p.validateFlags())
+	require.True(t, p.chainConfig.NodeRPC.AllowInsecureHTTP)
+
+	// loopback needs no flag, and the default leaves it off
+	p = newBitcoinParams(t, t.TempDir())
+	require.NoError(t, p.validateFlags())
+	require.False(t, p.chainConfig.NodeRPC.AllowInsecureHTTP)
+}
+
 func writeChainIDs(t *testing.T, dir, content string) string {
 	t.Helper()
 

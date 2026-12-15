@@ -20,6 +20,10 @@ type BBoltDBBase[
 	DB              *bbolt.DB
 	SupportedChains map[string]bool
 	TypeRegister    common.TypeRegister
+	// ExpectedKeyResolver, when set, gives the key of the stored row of an expected tx that moves to
+	// processed (in the same transaction). A chain whose expected rows can change key while a caller
+	// holds an older copy resolves the row by its hash; nil uses DBKey.
+	ExpectedKeyResolver func(bucket *bbolt.Bucket, expectedTx TExpectedTx) []byte
 }
 
 func (bd *BBoltDBBase[TTx, TProcessedTx, TExpectedTx]) GetUnprocessedTxs(
@@ -641,6 +645,10 @@ func (bd *BBoltDBBase[TTx, TProcessedTx, TExpectedTx]) markAndMoveExpectedTxs(
 		bucket := tx.Bucket(ChainBucket(ExpectedTxsBucket, expectedTx.GetChainID()))
 		processedBucket := tx.Bucket(ChainBucket(ProcessedExpectedTxsBucket, expectedTx.GetChainID()))
 		key := expectedTx.DBKey()
+
+		if bd.ExpectedKeyResolver != nil {
+			key = bd.ExpectedKeyResolver(bucket, expectedTx)
+		}
 
 		if data := bucket.Get(key); len(data) > 0 {
 			var dbExpectedTx TExpectedTx

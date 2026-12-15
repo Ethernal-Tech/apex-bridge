@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"log/slog"
 	"math/big"
+	"net"
 	"net/url"
 	"strings"
 
 	btccommon "github.com/Ethernal-Tech/bitcoin-infrastructure/common"
+	btcwallet "github.com/Ethernal-Tech/bitcoin-infrastructure/wallet"
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
 )
@@ -39,8 +41,15 @@ const (
 	DefaultNoBatchPeriodPercent = 0.2
 
 	DefaultMaxFeeUtxoCount = 1
-	// MaxFeeUtxoCount is the largest MaxFeeUtxoCount (wallet.MaxWitnessSignatures / 2).
-	MaxFeeUtxoCount = 40
+	// RequiredFeeInputCount is the number of fee inputs every batch spends besides the ones
+	// MaxFeeUtxoCount allows: the batcher always passes exactly one txbuilder.BatchParams.RequiredFeeInputs
+	// entry (the fee change of the previous batch, or the pinned input of batch 1), to payouts and
+	// consolidations alike.
+	RequiredFeeInputCount = 1
+	// MaxFeeUtxoCount is the largest MaxFeeUtxoCount. The library refuses a batch whose required
+	// and further fee inputs together exceed wallet.MaxWitnessSignatures / 2 (40), so the required
+	// input's slot is reserved: 39.
+	MaxFeeUtxoCount = btcwallet.MaxWitnessSignatures/2 - RequiredFeeInputCount
 	// MaxInputsPerBatchLimit is wallet.MaxWitnessSignatures.
 	MaxInputsPerBatchLimit = 80
 
@@ -97,8 +106,8 @@ type BitcoinChainConfig struct {
 	// (txbuilder.BatchParams.MinBridgingInputs). 0 = off, at most MaxInputsPerBatch when that is
 	// set. IDENTICAL.
 	MinBridgingInputs int `json:"minBridgingInputs"`
-	// MaxFeeUtxoCount is the most fee inputs a batch may spend (txbuilder.BatchParams.MaxFeeUtxoCount).
-	// 1..MaxFeeUtxoCount, default 1. IDENTICAL.
+	// MaxFeeUtxoCount is the most fee inputs a batch may spend besides its required fee input
+	// (txbuilder.BatchParams.MaxFeeUtxoCount). 1..MaxFeeUtxoCount (39), default 1. IDENTICAL.
 	MaxFeeUtxoCount int `json:"maxFeeUtxoCount"`
 	// MinFeeForBridging is the minimum bridging fee in wei (18 decimals). It must be a whole number
 	// of satoshis (multiple of 10^10) and positive. IDENTICAL.
@@ -110,6 +119,9 @@ type BitcoinChainConfig struct {
 	Network string `json:"network"`
 	// NodeRPC is the Bitcoin node endpoint. LOCAL.
 	NodeRPC NodeRPC `json:"nodeRpc"`
+	// FallbackBroadcasters are optional extra endpoints the relayer tries, in order, when
+	// NodeRPC does not accept a batch transaction (sendrawtransaction only). LOCAL.
+	FallbackBroadcasters []NodeRPC `json:"fallbackBroadcasters,omitempty"`
 	// AnchorConfig is where the indexer starts. LOCAL, but all validators must reach the same
 	// view of the chain from it.
 	AnchorConfig AnchorConfig `json:"anchorConfig"`
@@ -128,6 +140,12 @@ type NodeRPC struct {
 	Password string `json:"password,omitempty"`
 	// CookieFile is the node's .cookie file, an alternative to User/Password.
 	CookieFile string `json:"cookieFile,omitempty"`
+	// AllowInsecureHTTP lets the credentials (user/password or cookieFile), or a URL path or query
+	// that may hold an API key, go over plain http to a host that is not loopback
+	// (provider.BitcoindConfig.AllowInsecureHTTP). They then travel in clear text and anyone on the
+	// path can read them: set it only for a node on a trusted private network, and prefer https.
+	// Without it such an endpoint is refused. LOCAL.
+	AllowInsecureHTTP bool `json:"allowInsecureHttp,omitempty"`
 }
 
 func (n NodeRPC) String() string {
@@ -136,7 +154,12 @@ func (n NodeRPC) String() string {
 		host = u.Scheme + "://" + u.Host
 	}
 
-	return fmt.Sprintf("NodeRPC{host: %s, auth: %t}", host, n.User != "" || n.CookieFile != "")
+	insecure := ""
+	if n.AllowInsecureHTTP {
+		insecure = ", insecure: true"
+	}
+
+	return fmt.Sprintf("NodeRPC{host: %s, auth: %t%s}", host, n.User != "" || n.CookieFile != "", insecure)
 }
 
 // GoString keeps %#v from printing the credentials.
@@ -168,7 +191,8 @@ type FeeRate struct {
 	NoBatchPeriodPercent float64 `json:"noBatchPeriodPercent"`
 	// TipOffset: indexer.FeeRateConfig.TipOffset, 1..12, default 1.
 	TipOffset uint64 `json:"tipOffset"`
-	// Window: indexer.FeeRateConfig.Window, 1..12, default 1.
+	// Window: indexer.FeeRateConfig.Window, 1..12, default 1. On mainnet use at least 3: the fee rate
+	// is a percentile over this many blocks, so a single block cannot move it (AD-1273 review).
 	Window uint `json:"window"`
 	// MaxTipLag: indexer.FeeRateConfig.MaxTipLag, 1..12, default 2.
 	MaxTipLag uint64 `json:"maxTipLag"`
@@ -177,7 +201,9 @@ type FeeRate struct {
 	// MaxFeeRateSatPerKvB: indexer.FeeRateConfig.MaxFeeRate. REQUIRED, no default: it is the
 	// spending cap. At most 10,000,000 and not below the minimum. The ceiling also applies AFTER the
 	// multipliers: maxFeeRate x cancelMultiplierPct/100 (and x batchMultiplierPct/100) must stay
-	// within 10,000,000, because the builders pay the multiplied rate.
+	// within 10,000,000, because the builders pay the multiplied rate. The 10,000,000 is a ceiling, not
+	// a recommendation: on mainnet set this far below it (a few times the usual fee rate), because every
+	// validator pays up to this rate from the fee pool when the network is congested or the source lies.
 	MaxFeeRateSatPerKvB int64 `json:"maxFeeRateSatPerKvB"`
 	// MinRelayFeeSatPerKvB: txbuilder.BatchParams.MinRelayFee, at least 1. In the library 0 means
 	// "default", so here 0 is replaced by the default 1000 before validation.
@@ -294,6 +320,12 @@ func (config BitcoinChainConfig) Validate() error {
 		return err
 	}
 
+	for i, fb := range config.FallbackBroadcasters {
+		if err := fb.validate(); err != nil {
+			return fmt.Errorf("fallbackBroadcasters[%d]: %w", i, err)
+		}
+	}
+
 	if err := config.FeeRate.validate(); err != nil {
 		return err
 	}
@@ -316,7 +348,9 @@ func (config BitcoinChainConfig) validateChain() error {
 		config.MinBridgingInputs > MaxInputsPerBatchLimit:
 		return fmt.Errorf("minBridgingInputs %d is negative or above maxInputsPerBatch", config.MinBridgingInputs)
 	case config.MaxFeeUtxoCount < 1 || config.MaxFeeUtxoCount > MaxFeeUtxoCount:
-		return fmt.Errorf("maxFeeUtxoCount %d is not in [1, %d]", config.MaxFeeUtxoCount, MaxFeeUtxoCount)
+		return fmt.Errorf("maxFeeUtxoCount %d is not in [1, %d]: every batch also spends %d required fee input "+
+			"and the library allows %d fee inputs in total", config.MaxFeeUtxoCount, MaxFeeUtxoCount,
+			RequiredFeeInputCount, btcwallet.MaxWitnessSignatures/2)
 	case config.MinFeeForBridging == nil || config.MinFeeForBridging.Sign() <= 0:
 		return errors.New("minFeeForBridging must be set and positive")
 	}
@@ -366,7 +400,33 @@ func (n NodeRPC) validate() error {
 		return errors.New("nodeRpc.cookieFile has surrounding spaces")
 	}
 
+	// the rule of the library (checkTransportSecurity of provider.BitcoindConfig), checked here so
+	// that config validation reports it and not only the start of the node client
+	if u.Scheme == "http" && !n.AllowInsecureHTTP && !isLoopbackHost(u.Hostname()) &&
+		(hasUser || n.CookieFile != "" || urlMayHoldSecret(u)) {
+		return errors.New("nodeRpc: credentials (user/password or cookieFile) or a url path or query " +
+			"would go over plain http to a host that is not loopback; use https, or set " +
+			"nodeRpc.allowInsecureHttp for a node on a trusted private network")
+	}
+
 	return nil
+}
+
+// isLoopbackHost is localhost or a loopback IP, as the library decides it.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+
+	ip := net.ParseIP(host)
+
+	return ip != nil && ip.IsLoopback()
+}
+
+// urlMayHoldSecret reports userinfo, a path beyond the root (an API key or a wallet name) or a
+// query, as the library decides it.
+func urlMayHoldSecret(u *url.URL) bool {
+	return u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != ""
 }
 
 func (f FeeRate) validate() error {

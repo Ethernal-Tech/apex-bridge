@@ -83,30 +83,31 @@ type BitcoinTxsReceiver interface {
 		handled []*indexer.Tx, err error)
 }
 
-// BatchResolution is what the bridge says about the batch a spend of bridge UTXOs claims to be.
-type BatchResolution int
-
+// Batch statuses of the bridge contract (ConstantsLib).
 const (
-	// BatchFuture: the bridge has not reached the batch id yet (or has no batch at all).
-	BatchFuture BatchResolution = iota
-	// BatchMatches: the batch exists, its transaction id is the one of the tx and it is not
-	// finalised on the bridge yet.
-	BatchMatches
-	// BatchAlreadyExecuted: the batch is the last one, its transaction id is the one of the tx and
-	// it is already executed on the bridge; nothing is left to claim.
-	BatchAlreadyExecuted
-	// BatchFinalised: an older batch that is executed on the bridge; nothing is left to claim. The
-	// transaction id of the tx could not be verified (see BitcoinBridgeDataFetcherImpl.ResolveBatch).
-	BatchFinalised
-	// BatchMismatch: the batch exists and the tx is not its transaction, or the batch cannot be
-	// verified (an older batch that is not executed).
-	BatchMismatch
+	BatchStatusInProgress uint8 = 1
+	BatchStatusExecuted   uint8 = 2
+	BatchStatusFailed     uint8 = 3
 )
 
-// BitcoinBatchResolver asks the bridge about a batch by id; txID is the id of the tx that carries
-// the batch tag.
-type BitcoinBatchResolver interface {
-	ResolveBatch(chainID string, batchID uint64, txID Hash) (BatchResolution, error)
+// BatchLookup is what the bridge says about a batch id.
+type BatchLookup struct {
+	// Reached is false while the bridge has no batch with this id (or no batch at all).
+	Reached bool
+	// Status is the status of the batch on the bridge (BatchStatusInProgress, Executed or Failed).
+	Status uint8
+	// Expected is the expected tx of the batch, with its record, when the batch is the last batch of
+	// the bridge. It is nil for an older batch: the oracle API of the bridge gives the record of the
+	// last batch only.
+	Expected *BridgeExpectedBitcoinTx
+}
+
+// BitcoinBatchLookup asks the bridge about a batch by id, or about its last batch.
+type BitcoinBatchLookup interface {
+	LookupBatch(chainID string, batchID uint64) (*BatchLookup, error)
+	// LookupLastBatch is LookupBatch of the last batch of the bridge; Reached is false when the
+	// bridge has no batch for the chain yet.
+	LookupLastBatch(chainID string) (*BatchLookup, error)
 }
 
 // TxLookup reads a stored tx of the indexer by txid (indexer.StorageHandler implements it).
@@ -116,14 +117,20 @@ type TxLookup interface {
 
 type BitcoinBridgeDataFetcher interface {
 	oCore.BridgeDataFetcher
-	BitcoinBatchResolver
+	BitcoinBatchLookup
 	FetchExpectedTx(chainID string) (*BridgeExpectedBitcoinTx, error)
 }
 
 type BridgeExpectedBitcoinTxsDB interface {
 	GetExpectedTxs(chainID string, priority uint8, threshold int) ([]*BridgeExpectedBitcoinTx, error)
 	GetAllExpectedTxs(chainID string, threshold int) ([]*BridgeExpectedBitcoinTx, error)
+	// AddExpectedTxs stores the expected txs whose chain and hash are not stored yet, expected or
+	// processed: the DB key holds the TTL too, which an older row may lack.
 	AddExpectedTxs(expectedTxs []*BridgeExpectedBitcoinTx) error
+	// ReplaceExpectedTx replaces a stored expected tx with one of the same chain and hash (a row
+	// stored without its record is upgraded with the record of the bridge). It does nothing when
+	// old is no longer expected.
+	ReplaceExpectedTx(old, replacement *BridgeExpectedBitcoinTx) error
 }
 
 type BitcoinTxSuccessProcessor interface {
