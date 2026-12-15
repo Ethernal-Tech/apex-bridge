@@ -519,3 +519,309 @@ func TestRestartReportsAFatalErrorOfTheOldSyncer(t *testing.T) {
 	require.Len(t, reported, 1)
 	require.NoError(t, observer.Dispose())
 }
+
+// txsOutboxDB is an indexer database whose outbox holds txs.
+type txsOutboxDB struct {
+	outboxDB
+	txs []*indexer.Tx
+}
+
+func (d txsOutboxDB) GetUnprocessedConfirmedTxs(int) ([]*indexer.Tx, error) { return d.txs, nil }
+
+// AD-1307 (Codex review): the hand-over that starts when the gate opens does not hold back the
+// fatal error of the syncer. While the receiver is still busy with the outbox, the fatal error
+// reaches the hook (the owner stops) and the rest of the outbox is not handed over.
+func TestWatchReportsAFatalErrorWhileTheGateHandOverIsBlocked(t *testing.T) {
+	t.Parallel()
+
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+
+	var calls atomic.Int32
+
+	receiver := &core.BitcoinTxsReceiverMock{
+		NewUnprocessedTxsFn: func(_ string, txs []*indexer.Tx) ([]*indexer.Tx, error) {
+			calls.Add(1)
+
+			entered <- struct{}{}
+
+			<-release
+
+			return txs, nil
+		},
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	db := txsOutboxDB{txs: []*indexer.Tx{testutil.NewTestTx(1, 10, nil, nil), testutil.NewTestTx(2, 10, nil, nil)}}
+	observer := newTestObserver(t, ctx, receiver, db)
+	observer.handOverChunk = 1
+
+	reported := make(chan error, 1)
+
+	// as the oracle does: the hook stops the owner
+	observer.SetFatalErrorHook(func(_ string, err error) {
+		cancel()
+
+		reported <- err
+	})
+
+	gate := make(chan struct{})
+	observer.SetHandOverGate(gate)
+
+	syncer := newFakeSyncer()
+	observer.setSyncer(syncer)
+
+	watchDone := make(chan struct{})
+
+	go func() {
+		defer close(watchDone)
+
+		observer.watch()
+	}()
+
+	close(gate)
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the outbox was not handed over when the gate opened")
+	}
+
+	syncer.errCh <- fmt.Errorf("%w: deep reorg", indexer.ErrBlockIndexerFatal)
+
+	select {
+	case err := <-reported:
+		require.ErrorIs(t, err, indexer.ErrBlockIndexerFatal)
+	case <-time.After(5 * time.Second):
+		close(release)
+		require.FailNow(t, "the fatal error waited for the hand-over")
+	}
+
+	require.Error(t, ctx.Err(), "the owner stopped while the hand-over is still blocked")
+
+	select {
+	case <-watchDone:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "watch did not return after the fatal error")
+	}
+
+	close(release)
+	require.NoError(t, observer.Dispose()) // waits for the hand-over
+	require.Equal(t, int32(1), calls.Load(), "the chunk after the stop is not handed over")
+}
+
+// AD-1307 (Codex review): the outbox goes to the receiver in chunks, and the hand-over stops
+// between two chunks when the owner stops.
+func TestProcessOutboxStopsBetweenChunks(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	var (
+		calls  atomic.Int32
+		marked atomic.Int32
+	)
+
+	receiver := &core.BitcoinTxsReceiverMock{
+		NewUnprocessedTxsFn: func(_ string, txs []*indexer.Tx) ([]*indexer.Tx, error) {
+			if calls.Add(1) == 2 {
+				cancel()
+			}
+
+			return txs, nil
+		},
+	}
+
+	db := &markCountingDB{
+		txsOutboxDB: txsOutboxDB{txs: []*indexer.Tx{
+			testutil.NewTestTx(1, 10, nil, nil), testutil.NewTestTx(2, 10, nil, nil),
+			testutil.NewTestTx(3, 10, nil, nil), testutil.NewTestTx(4, 10, nil, nil),
+			testutil.NewTestTx(5, 10, nil, nil),
+		}},
+		marked: &marked,
+	}
+
+	observer := newTestObserver(t, ctx, receiver, db)
+	observer.handOverChunk = 2
+
+	require.NoError(t, observer.processOutbox())
+	require.Equal(t, int32(2), calls.Load(), "the third chunk is not handed over after the stop")
+	require.Equal(t, int32(4), marked.Load(), "the chunks handed over are marked processed")
+}
+
+// markCountingDB counts the txs marked processed.
+type markCountingDB struct {
+	txsOutboxDB
+	marked *atomic.Int32
+}
+
+func (d *markCountingDB) MarkConfirmedTxsProcessed(txs []*indexer.Tx) error {
+	d.marked.Add(int32(len(txs)))
+
+	return nil
+}
+
+// failingSyncer is a syncer whose Sync always fails, so the observer retries it.
+type failingSyncer struct {
+	fakeSyncer
+	syncs atomic.Int32
+}
+
+func (s *failingSyncer) Sync() error {
+	s.syncs.Add(1)
+
+	return errors.New("node unreachable")
+}
+
+// AD-1307 (security review): once the watchdog replaced a syncer, or the observer was disposed,
+// the retries of its Sync stop: a stale Sync would reset the shared indexer database and start a
+// goroutine no one closes.
+func TestRestartRetiresTheSyncerItReplaces(t *testing.T) {
+	t.Parallel()
+
+	observer := newTestObserver(t, t.Context(), &core.BitcoinTxsReceiverMock{}, nil)
+	observer.syncerRetryDelay = time.Millisecond
+
+	old := &failingSyncer{fakeSyncer: *newFakeSyncer()}
+	oldStartCtx := observer.setSyncer(old)
+	startDone := make(chan struct{})
+
+	go func() {
+		defer close(startDone)
+
+		observer.startSyncer(oldStartCtx, old)
+	}()
+
+	require.Eventually(t, func() bool { return old.syncs.Load() >= 2 }, 5*time.Second, time.Millisecond)
+
+	replacement := &failingSyncer{fakeSyncer: *newFakeSyncer()}
+	observer.newSyncer = func() (blockSyncer, error) { return replacement, nil }
+
+	fatal, err := observer.restart()
+	require.NoError(t, err)
+	require.False(t, fatal)
+
+	select {
+	case <-startDone:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the replaced syncer is still retried")
+	}
+
+	syncs := old.syncs.Load()
+
+	require.Eventually(t, func() bool { return replacement.syncs.Load() >= 2 }, 5*time.Second, time.Millisecond)
+	require.Equal(t, syncs, old.syncs.Load(), "the replaced syncer is not started again")
+
+	// an attempt already past the retry delay when the syncer is replaced does not start it either
+	require.ErrorIs(t, observer.syncIfCurrent(oldStartCtx, old), context.Canceled)
+	require.Equal(t, syncs, old.syncs.Load())
+
+	require.NoError(t, observer.Dispose())
+
+	// Dispose retires the current syncer under the same lock as its Sync
+	syncs = replacement.syncs.Load()
+
+	time.Sleep(20 * time.Millisecond)
+	require.Equal(t, syncs, replacement.syncs.Load(), "a disposed observer starts no syncer")
+}
+
+// AD-1307 (security review): a syncer the watchdog closed is not started again when no new syncer
+// can be built in its place.
+func TestRestartRetiresTheOldSyncerWhenNoNewOneIsBuilt(t *testing.T) {
+	t.Parallel()
+
+	observer := newTestObserver(t, t.Context(), &core.BitcoinTxsReceiverMock{}, nil)
+	observer.syncerRetryDelay = time.Millisecond
+
+	old := &failingSyncer{fakeSyncer: *newFakeSyncer()}
+	startDone := make(chan struct{})
+
+	go func() {
+		defer close(startDone)
+
+		observer.startSyncer(observer.setSyncer(old), old)
+	}()
+
+	require.Eventually(t, func() bool { return old.syncs.Load() >= 2 }, 5*time.Second, time.Millisecond)
+
+	observer.newSyncer = func() (blockSyncer, error) { return nil, errors.New("no node") }
+
+	fatal, err := observer.restart()
+	require.Error(t, err)
+	require.False(t, fatal)
+
+	select {
+	case <-startDone:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the closed syncer is still retried")
+	}
+
+	require.NoError(t, observer.Dispose())
+}
+
+// AD-1307: Dispose waits for the hand-over that started when the gate opened (the caller closes
+// the databases next), and a disposed observer hands nothing over.
+func TestDisposeWaitsForTheGateHandOver(t *testing.T) {
+	t.Parallel()
+
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+
+	var calls atomic.Int32
+
+	receiver := &core.BitcoinTxsReceiverMock{
+		NewUnprocessedTxsFn: func(_ string, txs []*indexer.Tx) ([]*indexer.Tx, error) {
+			if calls.Add(1) == 1 {
+				entered <- struct{}{}
+
+				<-release
+			}
+
+			return txs, nil
+		},
+	}
+
+	observer := newTestObserver(t, t.Context(), receiver, outboxDB{})
+	gate := make(chan struct{})
+	observer.SetHandOverGate(gate)
+	observer.setSyncer(newFakeSyncer())
+
+	go observer.watch()
+
+	close(gate)
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the outbox was not handed over when the gate opened")
+	}
+
+	disposed := make(chan struct{})
+
+	go func() {
+		defer close(disposed)
+
+		_ = observer.Dispose()
+	}()
+
+	select {
+	case <-disposed:
+		require.FailNow(t, "Dispose returned while the hand-over is in the receiver")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+
+	select {
+	case <-disposed:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "Dispose did not return after the hand-over")
+	}
+
+	require.NoError(t, observer.processOutbox())
+	require.NoError(t, observer.confirmedBlockHandler(&indexer.Block{Height: 11}, nil))
+	require.Equal(t, int32(1), calls.Load(), "a disposed observer hands nothing over")
+}

@@ -16,7 +16,12 @@ import (
 	"github.com/hashicorp/go-hclog"
 )
 
-const syncerStartRetryDelay = 5 * time.Second
+const (
+	syncerStartRetryDelay = 5 * time.Second
+	// outboxHandOverChunk is the number of txs handed to the receiver at a time: the hand-over
+	// stops between two chunks when the owner stops.
+	outboxHandOverChunk = 100
+)
 
 // nodeSource is the node the indexer follows. *provider.BitcoindClient implements it.
 type nodeSource = indexer.ChainSource
@@ -102,17 +107,25 @@ type BitcoinChainObserverImpl struct {
 	// newSource and newSyncer build the node client and the syncer; tests replace them.
 	newSource func() (nodeSource, error)
 	newSyncer func() (blockSyncer, error)
+	// syncerRetryDelay and handOverChunk are syncerStartRetryDelay and outboxHandOverChunk; tests
+	// shorten them.
+	syncerRetryDelay time.Duration
+	handOverChunk    int
 
 	syncedCh   chan struct{}
 	syncedOnce sync.Once
 
 	outboxMu sync.Mutex
+	// handOvers tracks the hand-over started when the gate opens; Dispose waits for it.
+	handOvers sync.WaitGroup
 
-	mu       sync.Mutex
-	source   nodeSource
-	syncer   blockSyncer
-	disposed bool
-	closedCh chan struct{}
+	mu     sync.Mutex
+	source nodeSource
+	syncer blockSyncer
+	// stopStart retires the current syncer: a retry of its Sync stops (see startSyncer).
+	stopStart context.CancelFunc
+	disposed  bool
+	closedCh  chan struct{}
 	// lastHeight is the latest confirmed height the watchdog saw.
 	lastHeight int64
 }
@@ -147,6 +160,8 @@ func NewBitcoinChainObserver(
 		closedCh:            make(chan struct{}),
 		syncedCh:            make(chan struct{}),
 		lastHeight:          int64(indexer.BeforeGenesisHeight),
+		syncerRetryDelay:    syncerStartRetryDelay,
+		handOverChunk:       outboxHandOverChunk,
 	}
 	bo.newSource = bo.bitcoindSource
 	bo.newSyncer = bo.newBlockSyncer
@@ -196,9 +211,9 @@ func (bo *BitcoinChainObserverImpl) Start() error {
 		return err
 	}
 
-	bo.setSyncer(syncer)
+	startCtx := bo.setSyncer(syncer)
 
-	go bo.startSyncer(syncer)
+	go bo.startSyncer(startCtx, syncer)
 	go bo.watch()
 
 	return nil
@@ -206,21 +221,29 @@ func (bo *BitcoinChainObserverImpl) Start() error {
 
 func (bo *BitcoinChainObserverImpl) Dispose() error {
 	bo.mu.Lock()
-	defer bo.mu.Unlock()
 
 	if bo.disposed {
+		bo.mu.Unlock()
+
 		return nil
 	}
 
 	bo.disposed = true
 
 	close(bo.closedCh)
+	bo.retireSyncerLocked()
 
 	if bo.syncer != nil {
 		if err := bo.syncer.Close(); err != nil {
 			bo.logger.Error("Failed to close syncer", "chainID", bo.config.ChainID, "err", err)
 		}
 	}
+
+	bo.mu.Unlock()
+
+	// the gate's hand-over stops at the end of the chunk in progress: the caller closes the
+	// databases after Dispose
+	bo.handOvers.Wait()
 
 	return nil
 }
@@ -282,11 +305,33 @@ func (bo *BitcoinChainObserverImpl) SetHandOverGate(gate <-chan struct{}) {
 	bo.handOverGate = gate
 }
 
-func (bo *BitcoinChainObserverImpl) setSyncer(syncer blockSyncer) {
+// setSyncer makes syncer the current one and retires the previous one. The returned context is
+// cancelled when syncer is retired in turn; startSyncer takes it.
+func (bo *BitcoinChainObserverImpl) setSyncer(syncer blockSyncer) context.Context {
 	bo.mu.Lock()
 	defer bo.mu.Unlock()
 
+	return bo.setSyncerLocked(syncer)
+}
+
+func (bo *BitcoinChainObserverImpl) setSyncerLocked(syncer blockSyncer) context.Context {
+	bo.retireSyncerLocked()
+
+	startCtx, stopStart := context.WithCancel(bo.ctx)
+
 	bo.syncer = syncer
+	bo.stopStart = stopStart
+
+	return startCtx
+}
+
+// retireSyncerLocked stops the retries of the current syncer's Sync. Call it with bo.mu held,
+// before the syncer is closed.
+func (bo *BitcoinChainObserverImpl) retireSyncerLocked() {
+	if bo.stopStart != nil {
+		bo.stopStart()
+		bo.stopStart = nil
+	}
 }
 
 func (bo *BitcoinChainObserverImpl) currentSyncer() blockSyncer {
@@ -296,22 +341,31 @@ func (bo *BitcoinChainObserverImpl) currentSyncer() blockSyncer {
 	return bo.syncer
 }
 
-func (bo *BitcoinChainObserverImpl) startSyncer(syncer blockSyncer) {
-	_ = common.RetryForever(bo.ctx, syncerStartRetryDelay, func(context.Context) error {
-		select {
-		case <-bo.closedCh:
-			return context.Canceled
-		default:
-		}
-
-		err := syncer.Sync()
-		if err != nil {
+// startSyncer calls Sync until it succeeds or the syncer is retired (startCtx is cancelled).
+func (bo *BitcoinChainObserverImpl) startSyncer(startCtx context.Context, syncer blockSyncer) {
+	_ = common.RetryForever(startCtx, bo.syncerRetryDelay, func(context.Context) error {
+		err := bo.syncIfCurrent(startCtx, syncer)
+		if err != nil && startCtx.Err() == nil {
 			bo.logger.Error("Failed to start the syncer of the bitcoin chain observer. Retrying...",
 				"chainID", bo.config.ChainID, "err", err)
 		}
 
 		return err
 	})
+}
+
+// syncIfCurrent starts syncer unless it was retired. restart and Dispose retire a syncer under
+// bo.mu before they close it, and the check and Sync run under bo.mu too: a replaced syncer is
+// never started (its Sync resets the shared indexer database and starts a goroutine no one closes).
+func (bo *BitcoinChainObserverImpl) syncIfCurrent(startCtx context.Context, syncer blockSyncer) error {
+	bo.mu.Lock()
+	defer bo.mu.Unlock()
+
+	if err := startCtx.Err(); err != nil {
+		return err
+	}
+
+	return syncer.Sync()
 }
 
 // confirmedBlockHandler is called for every confirmed block. It does not rely on the txs of the
@@ -368,12 +422,25 @@ func (bo *BitcoinChainObserverImpl) processOutbox() error {
 		latest = point.Height
 	}
 
-	// the owner may have stopped while the outbox was read; a hand-over already in the receiver
-	// when it stops completes
-	if !bo.mayHandOver() {
-		return nil
+	chunk := max(bo.handOverChunk, 1)
+
+	for start := 0; start < len(txs); start += chunk {
+		// the owner may have stopped while the outbox was read or a chunk was handed over; a
+		// chunk already in the receiver when it stops completes
+		if !bo.mayHandOver() {
+			return nil
+		}
+
+		if err := bo.handOver(txs[start:min(start+chunk, len(txs))], latest); err != nil {
+			return err
+		}
 	}
 
+	return nil
+}
+
+// handOver gives txs to the receiver and marks the ones it handled as processed.
+func (bo *BitcoinChainObserverImpl) handOver(txs []*indexer.Tx, latest int64) error {
 	handled, err := bo.txsReceiver.NewUnprocessedTxs(bo.config.ChainID, txs, latest)
 	if err != nil {
 		return err
@@ -408,6 +475,12 @@ func (bo *BitcoinChainObserverImpl) mayHandOver() bool {
 		return false
 	}
 
+	select {
+	case <-bo.closedCh: // disposed
+		return false
+	default:
+	}
+
 	if bo.handOverGate == nil {
 		return true
 	}
@@ -418,6 +491,28 @@ func (bo *BitcoinChainObserverImpl) mayHandOver() bool {
 	default:
 		return false
 	}
+}
+
+// handOverInBackground hands the outbox over on its own goroutine, serialized with the per-block
+// hand-over by outboxMu. It is added to handOvers under bo.mu unless the observer is disposed, so
+// Dispose waits for it.
+func (bo *BitcoinChainObserverImpl) handOverInBackground() {
+	bo.mu.Lock()
+	defer bo.mu.Unlock()
+
+	if bo.disposed {
+		return
+	}
+
+	bo.handOvers.Add(1)
+
+	go func() {
+		defer bo.handOvers.Done()
+
+		if err := bo.processOutbox(); err != nil {
+			bo.logger.Error("Failed to process the unprocessed confirmed txs", "chainID", bo.config.ChainID, "err", err)
+		}
+	}()
 }
 
 // watch forwards the alerts of the syncer, stops on its fatal error (and reports it to the fatal
@@ -442,13 +537,9 @@ func (bo *BitcoinChainObserverImpl) watch() {
 		case <-gate:
 			gate = nil // a closed channel is always ready: hand over once
 
-			// Deliberately inline: while this hand-over runs, a slow receiver holds back the
-			// fatal error and alert cases. It runs once and is bounded by the size of the outbox,
-			// and the fatal error case is checked as soon as it returns.
-
-			if err := bo.processOutbox(); err != nil {
-				bo.logger.Error("Failed to process the unprocessed confirmed txs", "chainID", bo.config.ChainID, "err", err)
-			}
+			// Not inline: a slow receiver or a large outbox would hold back the fatal error case,
+			// and the owner would go on with a failed indexer.
+			bo.handOverInBackground()
 		case err := <-syncer.ErrorCh():
 			bo.reportFatal(err)
 
@@ -550,6 +641,8 @@ func (bo *BitcoinChainObserverImpl) reportFatal(err error) {
 func (bo *BitcoinChainObserverImpl) restart() (fatal bool, err error) {
 	bo.mu.Lock()
 	old := bo.syncer
+	// a retry of the old syncer's Sync must not start it once it is closed
+	bo.retireSyncerLocked()
 	bo.mu.Unlock()
 
 	if old != nil {
@@ -579,10 +672,10 @@ func (bo *BitcoinChainObserverImpl) restart() (fatal bool, err error) {
 		return false, nil
 	}
 
-	bo.syncer = syncer
+	startCtx := bo.setSyncerLocked(syncer)
 	bo.mu.Unlock()
 
-	go bo.startSyncer(syncer)
+	go bo.startSyncer(startCtx, syncer)
 
 	return false, nil
 }
