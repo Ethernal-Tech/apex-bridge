@@ -143,8 +143,10 @@ func newBitcoindProvider(
 		User:       rpc.User,
 		Password:   rpc.Password,
 		CookieFile: rpc.CookieFile,
-		Network:    network,
-		Logger:     logger,
+		// the operator's opt-in for credentials over plain http on a trusted private network
+		AllowInsecureHTTP: rpc.AllowInsecureHTTP,
+		Network:           network,
+		Logger:            logger,
 	})
 }
 

@@ -1049,6 +1049,41 @@ func setupBitcoinRelayerConfig(t *testing.T, nodeURL string, fallbacks ...bitcoi
 	}
 }
 
+// AD-1274: nodeRpc.allowInsecureHttp reaches the node client of the configured node and of every
+// fallback broadcaster; without it the library refuses credentials over plain http to a host that
+// is not loopback. The client makes no request when it is built.
+func TestBitcoinNodeAllowInsecureHTTPPassedThrough(t *testing.T) {
+	t.Parallel()
+
+	private := bitcointx.NodeRPC{URL: "http://10.0.0.5:8332", User: "u", Password: "p", AllowInsecureHTTP: true}
+
+	_, err := newBitcoindProvider(private, "regtest", hclog.NewNullLogger())
+	require.NoError(t, err)
+
+	refused := private
+	refused.AllowInsecureHTTP = false
+	_, err = newBitcoindProvider(refused, "regtest", hclog.NewNullLogger())
+	require.ErrorIs(t, err, provider.ErrInvalidConfig)
+
+	// the node and a fallback, both on the private network, through the chain config
+	chainConfig := setupBitcoinRelayerConfig(t, "http://127.0.0.1:1")
+
+	var cfg bitcointx.BitcoinChainConfig
+	require.NoError(t, json.Unmarshal(chainConfig.ChainSpecific, &cfg))
+
+	cfg.NodeRPC = private
+	fallback := private
+	fallback.URL = "http://10.0.0.6:8332"
+	cfg.FallbackBroadcasters = []bitcointx.NodeRPC{fallback}
+
+	chainConfig.ChainSpecific, err = json.Marshal(cfg)
+	require.NoError(t, err)
+
+	ops, err := NewBitcoinChainOperations(chainConfig, hclog.NewNullLogger())
+	require.NoError(t, err)
+	require.NoError(t, ops.Close())
+}
+
 func TestGetChainSpecificOperationsBitcoin(t *testing.T) {
 	t.Parallel()
 

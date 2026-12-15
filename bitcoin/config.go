@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/big"
+	"net"
 	"net/url"
 	"strings"
 
@@ -131,6 +132,12 @@ type NodeRPC struct {
 	Password string `json:"password,omitempty"`
 	// CookieFile is the node's .cookie file, an alternative to User/Password.
 	CookieFile string `json:"cookieFile,omitempty"`
+	// AllowInsecureHTTP lets the credentials (user/password or cookieFile), or a URL path or query
+	// that may hold an API key, go over plain http to a host that is not loopback
+	// (provider.BitcoindConfig.AllowInsecureHTTP). They then travel in clear text and anyone on the
+	// path can read them: set it only for a node on a trusted private network, and prefer https.
+	// Without it such an endpoint is refused. LOCAL.
+	AllowInsecureHTTP bool `json:"allowInsecureHttp,omitempty"`
 }
 
 func (n NodeRPC) String() string {
@@ -139,7 +146,12 @@ func (n NodeRPC) String() string {
 		host = u.Scheme + "://" + u.Host
 	}
 
-	return fmt.Sprintf("NodeRPC{host: %s, auth: %t}", host, n.User != "" || n.CookieFile != "")
+	insecure := ""
+	if n.AllowInsecureHTTP {
+		insecure = ", insecure: true"
+	}
+
+	return fmt.Sprintf("NodeRPC{host: %s, auth: %t%s}", host, n.User != "" || n.CookieFile != "", insecure)
 }
 
 // GoString keeps %#v from printing the credentials.
@@ -375,7 +387,33 @@ func (n NodeRPC) validate() error {
 		return errors.New("nodeRpc.cookieFile has surrounding spaces")
 	}
 
+	// the rule of the library (checkTransportSecurity of provider.BitcoindConfig), checked here so
+	// that config validation reports it and not only the start of the node client
+	if u.Scheme == "http" && !n.AllowInsecureHTTP && !isLoopbackHost(u.Hostname()) &&
+		(hasUser || n.CookieFile != "" || urlMayHoldSecret(u)) {
+		return errors.New("nodeRpc: credentials (user/password or cookieFile) or a url path or query " +
+			"would go over plain http to a host that is not loopback; use https, or set " +
+			"nodeRpc.allowInsecureHttp for a node on a trusted private network")
+	}
+
 	return nil
+}
+
+// isLoopbackHost is localhost or a loopback IP, as the library decides it.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+
+	ip := net.ParseIP(host)
+
+	return ip != nil && ip.IsLoopback()
+}
+
+// urlMayHoldSecret reports userinfo, a path beyond the root (an API key or a wallet name) or a
+// query, as the library decides it.
+func urlMayHoldSecret(u *url.URL) bool {
+	return u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != ""
 }
 
 func (f FeeRate) validate() error {

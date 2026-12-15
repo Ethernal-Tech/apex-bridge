@@ -8,7 +8,9 @@ import (
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/testutil"
+	btccommon "github.com/Ethernal-Tech/bitcoin-infrastructure/common"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/provider"
 	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/require"
 )
@@ -45,6 +47,23 @@ func TestIsStalled(t *testing.T) {
 		// the chain is not deep enough yet
 		require.False(t, IsStalled(before, nil, 6, 3, 5))
 	})
+}
+
+// AD-1274: nodeRpc.allowInsecureHttp reaches the oracle's node client; without it the library
+// refuses credentials over plain http to a host that is not loopback. No request is made.
+func TestNewBitcoindSourceAllowInsecureHTTP(t *testing.T) {
+	t.Parallel()
+
+	addrs := testutil.NewTestAddresses(t)
+	cfg := testutil.NewTestAppConfig(t, addrs).BitcoinChains[common.ChainIDStrBitcoin]
+	cfg.NodeRPC = bitcointx.NodeRPC{URL: "http://10.0.0.5:8332", User: "u", Password: "p", AllowInsecureHTTP: true}
+
+	_, err := newBitcoindSource(cfg, btccommon.NetworkRegtest, hclog.NewNullLogger())
+	require.NoError(t, err)
+
+	cfg.NodeRPC.AllowInsecureHTTP = false
+	_, err = newBitcoindSource(cfg, btccommon.NetworkRegtest, hclog.NewNullLogger())
+	require.ErrorIs(t, err, provider.ErrInvalidConfig)
 }
 
 // AD-1271: the observer logs the node endpoint without its credentials, in the JSON format too.
