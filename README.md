@@ -154,7 +154,7 @@ $ go run ./main.go register-chain \
 - `--type 1` (EVM) is required: without it Tempo would be registered as a Cardano chain.
 - `--token-supply` is the currency (stablecoin) amount locked in the Tempo NativeTokenWallet, in internal 18-decimal units: `1000000000000000000` is 1 USD.
 - `--wrapped-token-supply` stays `0` unless a token on Tempo is configured with `isWrappedCurrency`; then it must be non-zero, or every request to that token fails with NotEnoughFunds. A chain has at most one `isWrappedCurrency` token.
-- After all validators have registered the chain, cap the Tempo batch size with `bridge-admin update-chain-max-number-of-transactions --chain tempo --max-number-of-transactions 12` (see [Bridge admin commands](#bridge-admin-commands)); a Tempo `deposit` must stay under the 30M gas limit per transaction.
+- Tempo uses the global batch size of 5 bridging requests per batch. One bridging request pays up to 4 receivers (`maxReceiversPerBridgingRequest`), each in one token, so a batch of 5 bridging requests makes up to 20 transfers in one `deposit`. A transfer to a new holder costs ~263k gas on Tempo, which puts that batch at 5.8M gas (9.8M with the relayer's ×1.7 margin), under the 30M limit per transaction. Do not set a per-chain override above 12 bridging requests with `bridge-admin update-chain-max-number-of-transactions` (see [Bridge admin commands](#bridge-admin-commands)): 12 bridging requests measured 23.2M gas with the margin, and about 16 reach 30M.
 
 # How to create multisig address
 ```shell
