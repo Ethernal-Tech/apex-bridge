@@ -209,6 +209,51 @@ func TestEthChain_newEVMSmartContractTransaction(t *testing.T) {
 	}, result)
 }
 
+func TestEthChain_newEVMSmartContractTransaction_SameAddressDifferentSpelling(t *testing.T) {
+	const (
+		batchNonceID = uint64(7)
+		ttl          = uint64(1000)
+	)
+
+	// one address in checksum case, lower case and without the 0x prefix, with different amounts
+	receiver := func(addr string, amount uint64) eth.ConfirmedTransaction {
+		return eth.ConfirmedTransaction{
+			Receivers: []eth.BridgeReceiver{{
+				Amount:             new(big.Int).SetUint64(amount),
+				DestinationAddress: addr,
+			}},
+		}
+	}
+
+	confirmedTxs := []eth.ConfirmedTransaction{
+		receiver("0xAbCdEf0123456789aBcDeF0123456789AbCdEf01", 10),
+		receiver("0xabcdef0123456789abcdef0123456789abcdef01", 20),
+		receiver("abcdef0123456789abcdef0123456789abcdef01", 30),
+		receiver("0x00000000000000000000000000000000000000ff", 5),
+	}
+
+	expected := eth.EVMSmartContractTransaction{
+		BatchNonceID: batchNonceID,
+		TTL:          ttl,
+		FeeAmount:    big.NewInt(0),
+		Receivers: []eth.EVMSmartContractTransactionReceiver{
+			{
+				Address: common.HexToAddress("0xff"),
+				Amount:  common.DfmToWei(new(big.Int).SetUint64(5)),
+			},
+			{
+				Address: common.HexToAddress("0xabcdef0123456789abcdef0123456789abcdef01"),
+				Amount:  common.DfmToWei(new(big.Int).SetUint64(60)),
+			},
+		},
+	}
+
+	// map iteration order is random, so build the batch many times: every batcher must get the same one
+	for range 50 {
+		require.Equal(t, expected, newEVMSmartContractTransaction(batchNonceID, ttl, confirmedTxs, big.NewInt(0)))
+	}
+}
+
 func TestEthChain_newEVMSmartContractTransactionRefund(t *testing.T) {
 	batchNonceID := uint64(213)
 	ttl := uint64(39203902)
