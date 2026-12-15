@@ -23,8 +23,11 @@ import (
 //
 // SAFETY INVARIANT: every tx the receiver sees is confirmed at depth >= ConfirmationBlockCount (the
 // block indexer stores and hands over a block only at that depth), and a reorg deeper than that is
-// fatal to the indexer (DeepReorgFatal, set by the observer). A settlement claim is final only
-// under both.
+// fatal to the indexer (DeepReorgFatal, set by the observer). DeepReorgFatal stops only the indexer:
+// a settlement already stored here could still be claimed after its tx left the chain. Settlement is
+// safe after a deep reorg only with AD-1307 (#500), which stops the oracle on a fatal indexer error
+// and checks every unprocessed tx against the indexer's current confirmed view before a claim. It
+// must be merged before the Bitcoin oracle is wired (AD-1278).
 
 // settlement is how a confirmed tx relates to a batch the bridge has in flight.
 type settlement int
