@@ -166,6 +166,16 @@ func (p *TxsProcessorImpl) processAllStartingWithChain(
 		p.updateBridgingStateForBatch(batchTxs, p.bridgingRequestStateUpdater)
 	}
 
+	// With no claims sent, a pass that the stop overtook persists nothing: its checks ran on a view
+	// that may no longer be trusted (e.g. after a fatal indexer error), and the txs are checked
+	// again on the next start. Once claims were sent, the pass is persisted as before.
+	if bridgeClaims.Count() == 0 && p.ctx.Err() != nil {
+		p.logger.Info("Not persisting the txs processor pass: the txs processor is stopping",
+			"chainType", p.stateProcessor.GetChainType())
+
+		return
+	}
+
 	p.stateProcessor.UpdateBridgingRequestStates(bridgeClaims, p.bridgingRequestStateUpdater)
 	p.stateProcessor.PersistNew()
 }

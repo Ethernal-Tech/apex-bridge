@@ -86,3 +86,55 @@ func TestTxsProcessorSubmitsNoClaimsAfterTheContextIsCancelled(t *testing.T) {
 		require.Equal(t, int32(1), state.persisted.Load(), "only the saved events of earlier passes are persisted")
 	})
 }
+
+// checkingState builds no claims; it records the writes of a pass.
+type checkingState struct {
+	claimingState
+	updates atomic.Int32
+}
+
+func (s *checkingState) RunChecks(*core.BridgeClaims, string, int, uint8) {}
+
+func (s *checkingState) UpdateBridgingRequestStates(*core.BridgeClaims, common.BridgingRequestStateUpdater) {
+	s.updates.Add(1)
+}
+
+// AD-1307 (Codex review): a pass with no claims that the stop overtook persists nothing of its
+// checks (a tx marked invalid, a row moved) and updates no request state; with a live context the
+// same pass is persisted.
+func TestTxsProcessorPersistsNoClaimlessPassAfterTheContextIsCancelled(t *testing.T) {
+	t.Parallel()
+
+	newProcessor := func(ctx context.Context) (*TxsProcessorImpl, *checkingState, *countingClaimsSubmitter) {
+		p, _, submitter := newStopTestProcessor(ctx)
+		state := &checkingState{}
+		p.stateProcessor = state
+
+		return p, state, submitter
+	}
+
+	t.Run("live context persists", func(t *testing.T) {
+		t.Parallel()
+
+		p, state, submitter := newProcessor(t.Context())
+
+		p.processAllStartingWithChain(common.ChainIDStrNexus)
+		require.Zero(t, submitter.calls.Load())
+		require.Equal(t, int32(1), state.updates.Load())
+		require.Equal(t, int32(2), state.persisted.Load())
+	})
+
+	t.Run("cancelled context persists nothing", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		p, state, submitter := newProcessor(ctx)
+
+		p.processAllStartingWithChain(common.ChainIDStrNexus)
+		require.Zero(t, submitter.calls.Load())
+		require.Zero(t, state.updates.Load(), "no request state is updated")
+		require.Equal(t, int32(1), state.persisted.Load(), "only the saved events of earlier passes are persisted")
+	})
+}

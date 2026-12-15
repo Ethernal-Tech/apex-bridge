@@ -116,8 +116,12 @@ type BitcoinChainObserverImpl struct {
 	syncedOnce sync.Once
 
 	outboxMu sync.Mutex
-	// handOvers tracks the hand-over started when the gate opens; Dispose waits for it.
-	handOvers sync.WaitGroup
+	// background tracks watch and the hand-over started when the gate opens; Dispose waits for
+	// them, since the caller closes the databases after Dispose.
+	background sync.WaitGroup
+	// cancel cancels ctx, which is derived from the owner's context: Dispose stops a node call in
+	// progress with it.
+	cancel context.CancelFunc
 
 	mu     sync.Mutex
 	source nodeSource
@@ -149,8 +153,11 @@ func NewBitcoinChainObserver(
 		return nil, fmt.Errorf("chain %s: no addresses of interest", config.ChainID)
 	}
 
+	ctx, cancel := context.WithCancel(ctx)
+
 	bo := &BitcoinChainObserverImpl{
 		ctx:                 ctx,
+		cancel:              cancel,
 		config:              config,
 		addressesOfInterest: addressesOfInterest,
 		indexerDB:           indexerDB,
@@ -214,7 +221,8 @@ func (bo *BitcoinChainObserverImpl) Start() error {
 	startCtx := bo.setSyncer(syncer)
 
 	go bo.startSyncer(startCtx, syncer)
-	go bo.watch()
+
+	bo.goBackground(bo.watch)
 
 	return nil
 }
@@ -226,8 +234,9 @@ func (bo *BitcoinChainObserverImpl) Dispose() error {
 		bo.mu.Unlock()
 
 		// Dispose may be called twice at once (the fatal stop and a shutdown): every call returns
-		// only after the hand-over. No hand-over is added once disposed, so this Wait cannot miss one.
-		bo.handOvers.Wait()
+		// only after watch and the hand-over. Nothing is added to background once disposed, so this
+		// Wait cannot miss one.
+		bo.background.Wait()
 
 		return nil
 	}
@@ -235,6 +244,7 @@ func (bo *BitcoinChainObserverImpl) Dispose() error {
 	bo.disposed = true
 
 	close(bo.closedCh)
+	bo.cancel() // a node call of the stall check stops
 	bo.retireSyncerLocked()
 
 	if bo.syncer != nil {
@@ -245,9 +255,10 @@ func (bo *BitcoinChainObserverImpl) Dispose() error {
 
 	bo.mu.Unlock()
 
-	// the gate's hand-over stops at the end of the chunk in progress: the caller closes the
-	// databases after Dispose
-	bo.handOvers.Wait()
+	// watch returns at its next check (it may be in the stall check or a restart, which use the
+	// databases), and the gate's hand-over at the end of the chunk in progress: the caller closes
+	// the databases after Dispose. bo.mu is not held here, watch takes it.
+	bo.background.Wait()
 
 	return nil
 }
@@ -329,6 +340,12 @@ func (bo *BitcoinChainObserverImpl) setSyncerLocked(syncer blockSyncer) context.
 	return startCtx
 }
 
+// stoppingLocked tells whether the observer is disposed or its owner stopped. Call it with bo.mu
+// held.
+func (bo *BitcoinChainObserverImpl) stoppingLocked() bool {
+	return bo.disposed || bo.ctx.Err() != nil
+}
+
 // retireSyncerLocked stops the retries of the current syncer's Sync. Call it with bo.mu held,
 // before the syncer is closed.
 func (bo *BitcoinChainObserverImpl) retireSyncerLocked() {
@@ -403,6 +420,8 @@ func (bo *BitcoinChainObserverImpl) SetBlockHook(hook func(chainID string, confi
 
 // SetFatalErrorHook sets the function called once when the indexer stops with a fatal error. The
 // owner of the observer uses it to stop everything that relies on the indexer. Call it before Start.
+// The hook runs on the watch goroutine, which Dispose waits for: it must not call Dispose itself,
+// only from another goroutine.
 func (bo *BitcoinChainObserverImpl) SetFatalErrorHook(hook func(chainID string, err error)) {
 	bo.fatalHook = hook
 }
@@ -507,24 +526,37 @@ func (bo *BitcoinChainObserverImpl) mayHandOver() bool {
 }
 
 // handOverInBackground hands the outbox over on its own goroutine, serialized with the per-block
-// hand-over by outboxMu. It is added to handOvers under bo.mu unless the observer is disposed, so
-// Dispose waits for it. Nothing is started when nothing may be handed over (the owner stopped).
+// hand-over by outboxMu. Dispose waits for it. Nothing is started when nothing may be handed over
+// (the owner stopped).
 func (bo *BitcoinChainObserverImpl) handOverInBackground() {
-	bo.mu.Lock()
-	defer bo.mu.Unlock()
-
-	if bo.disposed || !bo.mayHandOver() {
+	if !bo.mayHandOver() {
 		return
 	}
 
-	bo.handOvers.Add(1)
-
-	go func() {
-		defer bo.handOvers.Done()
-
+	bo.goBackground(func() {
 		if err := bo.processOutbox(); err != nil {
 			bo.logger.Error("Failed to process the unprocessed confirmed txs", "chainID", bo.config.ChainID, "err", err)
 		}
+	})
+}
+
+// goBackground runs run on its own goroutine, tracked by background, unless the observer is
+// disposed. It is added under bo.mu, as Dispose marks the observer disposed, so Dispose's Wait
+// never misses it.
+func (bo *BitcoinChainObserverImpl) goBackground(run func()) {
+	bo.mu.Lock()
+	defer bo.mu.Unlock()
+
+	if bo.disposed {
+		return
+	}
+
+	bo.background.Add(1)
+
+	go func() {
+		defer bo.background.Done()
+
+		run()
 	}()
 }
 
@@ -653,6 +685,15 @@ func (bo *BitcoinChainObserverImpl) reportFatal(err error) {
 // in the meantime: then it is reported and no new syncer is started.
 func (bo *BitcoinChainObserverImpl) restart() (fatal bool, err error) {
 	bo.mu.Lock()
+
+	// the owner may have stopped while the stall was checked: Dispose has closed the syncer, and
+	// nothing more may touch the databases
+	if bo.stoppingLocked() {
+		bo.mu.Unlock()
+
+		return false, nil
+	}
+
 	old := bo.syncer
 	// a retry of the old syncer's Sync must not start it once it is closed
 	bo.retireSyncerLocked()
@@ -675,6 +716,15 @@ func (bo *BitcoinChainObserverImpl) restart() (fatal bool, err error) {
 			return true, nil
 		default:
 		}
+	}
+
+	// building a syncer reads the indexer database (its meta): not once the owner stopped
+	bo.mu.Lock()
+	stopping := bo.stoppingLocked()
+	bo.mu.Unlock()
+
+	if stopping {
+		return false, nil
 	}
 
 	syncer, err := bo.newSyncer()
