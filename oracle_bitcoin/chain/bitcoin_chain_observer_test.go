@@ -719,13 +719,26 @@ func TestRestartRetiresTheSyncerItReplaces(t *testing.T) {
 	require.ErrorIs(t, observer.syncIfCurrent(oldStartCtx, old), context.Canceled)
 	require.Equal(t, syncs, old.syncs.Load())
 
+	// Dispose retires the current syncer: its start context is cancelled and its retry loop ends
+	current := &failingSyncer{fakeSyncer: *newFakeSyncer()}
+	currentStartCtx := observer.setSyncer(current)
+	currentDone := make(chan struct{})
+
+	go func() {
+		defer close(currentDone)
+
+		observer.startSyncer(currentStartCtx, current)
+	}()
+
+	require.Eventually(t, func() bool { return current.syncs.Load() >= 1 }, 5*time.Second, time.Millisecond)
 	require.NoError(t, observer.Dispose())
+	require.ErrorIs(t, currentStartCtx.Err(), context.Canceled)
 
-	// Dispose retires the current syncer under the same lock as its Sync
-	syncs = replacement.syncs.Load()
-
-	time.Sleep(20 * time.Millisecond)
-	require.Equal(t, syncs, replacement.syncs.Load(), "a disposed observer starts no syncer")
+	select {
+	case <-currentDone:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "a disposed observer still retries its syncer")
+	}
 }
 
 // AD-1307 (security review): a syncer the watchdog closed is not started again when no new syncer
@@ -762,34 +775,41 @@ func TestRestartRetiresTheOldSyncerWhenNoNewOneIsBuilt(t *testing.T) {
 	require.NoError(t, observer.Dispose())
 }
 
-// AD-1307: Dispose waits for the hand-over that started when the gate opened (the caller closes
-// the databases next), and a disposed observer hands nothing over.
-func TestDisposeWaitsForTheGateHandOver(t *testing.T) {
-	t.Parallel()
+// blockedHandOver is an observer whose gate's hand-over (one tx) is in the receiver until release
+// is closed.
+type blockedHandOver struct {
+	observer *BitcoinChainObserverImpl
+	release  chan struct{}
+	calls    atomic.Int32
+	marked   atomic.Int32
+}
 
+func newBlockedHandOver(t *testing.T) *blockedHandOver {
+	t.Helper()
+
+	b := &blockedHandOver{release: make(chan struct{})}
 	entered := make(chan struct{}, 1)
-	release := make(chan struct{})
-
-	var calls atomic.Int32
 
 	receiver := &core.BitcoinTxsReceiverMock{
 		NewUnprocessedTxsFn: func(_ string, txs []*indexer.Tx) ([]*indexer.Tx, error) {
-			if calls.Add(1) == 1 {
+			if b.calls.Add(1) == 1 {
 				entered <- struct{}{}
 
-				<-release
+				<-b.release
 			}
 
 			return txs, nil
 		},
 	}
 
-	observer := newTestObserver(t, t.Context(), receiver, outboxDB{})
-	gate := make(chan struct{})
-	observer.SetHandOverGate(gate)
-	observer.setSyncer(newFakeSyncer())
+	db := &markCountingDB{txsOutboxDB: txsOutboxDB{txs: []*indexer.Tx{testutil.NewTestTx(1, 10, nil, nil)}}, marked: &b.marked}
+	b.observer = newTestObserver(t, t.Context(), receiver, db)
 
-	go observer.watch()
+	gate := make(chan struct{})
+	b.observer.SetHandOverGate(gate)
+	b.observer.setSyncer(newFakeSyncer())
+
+	go b.observer.watch()
 
 	close(gate)
 
@@ -799,29 +819,152 @@ func TestDisposeWaitsForTheGateHandOver(t *testing.T) {
 		require.FailNow(t, "the outbox was not handed over when the gate opened")
 	}
 
-	disposed := make(chan struct{})
+	return b
+}
+
+// dispose calls Dispose on its own goroutine. The returned channel tells, when Dispose returns,
+// whether the hand-over had ended (its tx was marked processed).
+func (b *blockedHandOver) dispose() <-chan bool {
+	ended := make(chan bool, 1)
 
 	go func() {
-		defer close(disposed)
+		_ = b.observer.Dispose()
 
-		_ = observer.Dispose()
+		ended <- b.marked.Load() == 1
 	}()
 
-	select {
-	case <-disposed:
-		require.FailNow(t, "Dispose returned while the hand-over is in the receiver")
-	case <-time.After(50 * time.Millisecond):
+	return ended
+}
+
+// releaseAndRequireWaited releases the receiver and requires that every Dispose returned after the
+// hand-over ended. The short wait before the release gives a Dispose that does not wait the
+// chance to return early; the assertion itself does not depend on it.
+func (b *blockedHandOver) releaseAndRequireWaited(t *testing.T, disposes ...<-chan bool) {
+	t.Helper()
+
+	for _, ended := range disposes {
+		select {
+		case <-ended:
+			require.FailNow(t, "Dispose returned while the hand-over is in the receiver")
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 
-	close(release)
+	close(b.release)
 
-	select {
-	case <-disposed:
-	case <-time.After(5 * time.Second):
-		require.FailNow(t, "Dispose did not return after the hand-over")
+	for _, ended := range disposes {
+		select {
+		case got := <-ended:
+			require.True(t, got, "Dispose returned before the hand-over ended")
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "Dispose did not return after the hand-over")
+		}
+	}
+}
+
+// AD-1307: Dispose waits for the hand-over that started when the gate opened (the caller closes
+// the databases next), also when it is called twice at once (the fatal stop and a shutdown), and a
+// disposed observer hands nothing over, also when the gate opens after Dispose.
+func TestDisposeWaitsForTheGateHandOver(t *testing.T) {
+	t.Parallel()
+
+	t.Run("once", func(t *testing.T) {
+		t.Parallel()
+
+		b := newBlockedHandOver(t)
+		b.releaseAndRequireWaited(t, b.dispose())
+
+		require.NoError(t, b.observer.processOutbox())
+		require.NoError(t, b.observer.confirmedBlockHandler(&indexer.Block{Height: 11}, nil))
+		require.Equal(t, int32(1), b.calls.Load(), "a disposed observer hands nothing over")
+	})
+
+	t.Run("twice at once", func(t *testing.T) {
+		t.Parallel()
+
+		b := newBlockedHandOver(t)
+		first := b.dispose()
+
+		<-b.observer.closedCh // the first Dispose has marked the observer disposed
+
+		second := b.dispose()
+
+		b.releaseAndRequireWaited(t, second, first)
+	})
+
+	t.Run("the gate opens after Dispose", func(t *testing.T) {
+		t.Parallel()
+
+		var calls atomic.Int32
+
+		receiver := &core.BitcoinTxsReceiverMock{
+			NewUnprocessedTxsFn: func(_ string, txs []*indexer.Tx) ([]*indexer.Tx, error) {
+				calls.Add(1)
+
+				return txs, nil
+			},
+		}
+
+		observer := newTestObserver(t, t.Context(), receiver, outboxDB{})
+		gate := make(chan struct{})
+		observer.SetHandOverGate(gate)
+		observer.setSyncer(newFakeSyncer())
+
+		require.NoError(t, observer.Dispose())
+		close(gate)
+
+		observer.handOverInBackground() // what watch does when the gate opens
+		require.NoError(t, observer.Dispose())
+		require.NoError(t, observer.processOutbox())
+		require.Zero(t, calls.Load(), "a disposed observer hands nothing over")
+	})
+}
+
+// AD-1307 (concurrency review): a syncer set after Dispose (a Start after Dispose) is not started.
+func TestASyncerSetAfterDisposeIsNotStarted(t *testing.T) {
+	t.Parallel()
+
+	observer := newTestObserver(t, t.Context(), &core.BitcoinTxsReceiverMock{}, nil)
+	require.NoError(t, observer.Dispose())
+
+	syncer := &failingSyncer{fakeSyncer: *newFakeSyncer()}
+	startCtx := observer.setSyncer(syncer)
+
+	require.ErrorIs(t, observer.syncIfCurrent(startCtx, syncer), context.Canceled)
+	require.Zero(t, syncer.syncs.Load())
+}
+
+// closeTrackingSyncer records whether it was closed.
+type closeTrackingSyncer struct {
+	fakeSyncer
+	closed atomic.Bool
+}
+
+func (s *closeTrackingSyncer) Close() error {
+	s.closed.Store(true)
+
+	return nil
+}
+
+// AD-1307 (concurrency review): when Dispose runs while the watchdog builds a new syncer, the new
+// syncer is closed and not installed.
+func TestRestartClosesTheNewSyncerWhenDisposedMeanwhile(t *testing.T) {
+	t.Parallel()
+
+	observer := newTestObserver(t, t.Context(), &core.BitcoinTxsReceiverMock{}, nil)
+	old := newFakeSyncer()
+	observer.setSyncer(old)
+
+	built := &closeTrackingSyncer{fakeSyncer: *newFakeSyncer()}
+	observer.newSyncer = func() (blockSyncer, error) {
+		require.NoError(t, observer.Dispose())
+
+		return built, nil
 	}
 
-	require.NoError(t, observer.processOutbox())
-	require.NoError(t, observer.confirmedBlockHandler(&indexer.Block{Height: 11}, nil))
-	require.Equal(t, int32(1), calls.Load(), "a disposed observer hands nothing over")
+	fatal, err := observer.restart()
+	require.NoError(t, err)
+	require.False(t, fatal)
+	require.True(t, built.closed.Load(), "the syncer built during Dispose is closed")
+	require.Same(t, blockSyncer(old), observer.currentSyncer())
 }

@@ -225,6 +225,10 @@ func (bo *BitcoinChainObserverImpl) Dispose() error {
 	if bo.disposed {
 		bo.mu.Unlock()
 
+		// Dispose may be called twice at once (the fatal stop and a shutdown): every call returns
+		// only after the hand-over. No hand-over is added once disposed, so this Wait cannot miss one.
+		bo.handOvers.Wait()
+
 		return nil
 	}
 
@@ -354,15 +358,24 @@ func (bo *BitcoinChainObserverImpl) startSyncer(startCtx context.Context, syncer
 	})
 }
 
-// syncIfCurrent starts syncer unless it was retired. restart and Dispose retire a syncer under
-// bo.mu before they close it, and the check and Sync run under bo.mu too: a replaced syncer is
-// never started (its Sync resets the shared indexer database and starts a goroutine no one closes).
+// syncIfCurrent starts syncer unless it was retired or the observer is disposed. restart and
+// Dispose retire a syncer under bo.mu before they close it, and the check and Sync run under bo.mu
+// too: a replaced syncer is never started (its Sync resets the shared indexer database and starts a
+// goroutine no one closes), nor is a syncer set after Dispose.
+//
+// Sync holds bo.mu while it runs. It only reads the latest confirmed point and drops the stale head
+// statistics in the indexer database (BlockIndexer.Reset), then starts the run goroutine; it does
+// not call the node. Dispose, restart and the stall check wait at most for these database writes.
 func (bo *BitcoinChainObserverImpl) syncIfCurrent(startCtx context.Context, syncer blockSyncer) error {
 	bo.mu.Lock()
 	defer bo.mu.Unlock()
 
 	if err := startCtx.Err(); err != nil {
 		return err
+	}
+
+	if bo.disposed {
+		return context.Canceled
 	}
 
 	return syncer.Sync()
@@ -495,12 +508,12 @@ func (bo *BitcoinChainObserverImpl) mayHandOver() bool {
 
 // handOverInBackground hands the outbox over on its own goroutine, serialized with the per-block
 // hand-over by outboxMu. It is added to handOvers under bo.mu unless the observer is disposed, so
-// Dispose waits for it.
+// Dispose waits for it. Nothing is started when nothing may be handed over (the owner stopped).
 func (bo *BitcoinChainObserverImpl) handOverInBackground() {
 	bo.mu.Lock()
 	defer bo.mu.Unlock()
 
-	if bo.disposed {
+	if bo.disposed || !bo.mayHandOver() {
 		return
 	}
 
@@ -646,6 +659,10 @@ func (bo *BitcoinChainObserverImpl) restart() (fatal bool, err error) {
 	bo.mu.Unlock()
 
 	if old != nil {
+		// Close waits for the syncer's goroutine. That goroutine may be in confirmedBlockHandler,
+		// waiting for outboxMu behind the gate's hand-over, so a restart can wait for a large outbox
+		// to be handed over. The hand-over is bounded by the outbox and stops at the next chunk once
+		// the owner stops.
 		_ = old.Close()
 
 		// A fatal error may have come while the stall was checked. Close waits for the syncer's
@@ -668,6 +685,9 @@ func (bo *BitcoinChainObserverImpl) restart() (fatal bool, err error) {
 	bo.mu.Lock()
 	if bo.disposed {
 		bo.mu.Unlock()
+
+		// Dispose ran while the new syncer was built: it was never started, close it anyway
+		_ = syncer.Close()
 
 		return false, nil
 	}
