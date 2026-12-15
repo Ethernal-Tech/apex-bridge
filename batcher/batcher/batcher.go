@@ -14,8 +14,8 @@ import (
 )
 
 type lastBatchData struct {
-	id     uint64
-	txHash string
+	id  uint64
+	key string
 }
 
 type BatcherImpl struct {
@@ -131,10 +131,15 @@ func (b *BatcherImpl) execute(ctx context.Context) (uint64, error) {
 			b.config.Chain.ChainID, err)
 	}
 
-	if generatedBatchData.TxHash == b.lastBatch.txHash {
+	batchKey := generatedBatchData.TxHash
+	if keyer, ok := b.operations.(core.BatchKeyer); ok {
+		batchKey = keyer.BatchKey(generatedBatchData)
+	}
+
+	if batchKey == b.lastBatch.key {
 		// there is nothing different to submit
 		b.logger.Debug("generated batch is the same as the previous one",
-			"batchID", batchID, "txHash", b.lastBatch.txHash,
+			"batchID", batchID, "key", b.lastBatch.key,
 			"batchType", generatedBatchData.BatchType)
 
 		return batchID, nil
@@ -176,8 +181,8 @@ func (b *BatcherImpl) execute(ctx context.Context) (uint64, error) {
 
 	// update last batch data
 	b.lastBatch = lastBatchData{
-		id:     batchID,
-		txHash: generatedBatchData.TxHash,
+		id:  batchID,
+		key: batchKey,
 	}
 
 	return batchID, nil
