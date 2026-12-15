@@ -73,7 +73,7 @@ const (
 	btcFeeWindowFlagDesc               = "number of blocks the base fee rate (fixed percentile P75) is taken over (0 = default 1)" //nolint:lll
 	btcMaxInputsPerBatchFlagDesc       = "most bridging inputs of a batch (0 = only the transaction size limit)"
 	btcMinBridgingInputsFlagDesc       = "a batch consolidates up to this many bridging UTXOs (0 = off)"
-	btcMaxFeeUtxoCountFlagDesc         = "most fee inputs a batch may spend (0 = default 1)"
+	btcMaxFeeUtxoCountFlagDesc         = "fee inputs a batch may add to its required one, 1..%d (0 = default 1)"
 	btcAnchorHeightFlagDesc            = "block height the indexer starts from (needs --" + btcAnchorHashFlag + ")"
 	btcAnchorHashFlagDesc              = "hash of the block the indexer starts from (needs --" + btcAnchorHeightFlag + ")"
 	chainIDNumFlagDesc                 = "numeric chain id for the chain ids entry (default 13 for chain id bitcoin)"
@@ -308,7 +308,7 @@ func (p *bitcoinChainGenerateConfigsParams) setFlags(cmd *cobra.Command) {
 	cmd.Flags().IntVar(&p.maxInputsPerBatch, btcMaxInputsPerBatchFlag, 0, btcMaxInputsPerBatchFlagDesc)
 	cmd.Flags().IntVar(&p.minBridgingInputs, btcMinBridgingInputsFlag, 0, btcMinBridgingInputsFlagDesc)
 	cmd.Flags().IntVar(&p.maxFeeUtxoCount, btcMaxFeeUtxoCountFlag, bitcointx.DefaultMaxFeeUtxoCount,
-		btcMaxFeeUtxoCountFlagDesc)
+		fmt.Sprintf(btcMaxFeeUtxoCountFlagDesc, bitcointx.MaxFeeUtxoCount))
 	cmd.Flags().Uint64Var(&p.anchorHeight, btcAnchorHeightFlag, 0, btcAnchorHeightFlagDesc)
 	cmd.Flags().StringVar(&p.anchorHash, btcAnchorHashFlag, "", btcAnchorHashFlagDesc)
 

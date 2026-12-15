@@ -128,3 +128,57 @@ func TestDeriveBridgeScripts_Errors(t *testing.T) {
 		})
 	}
 }
+
+// TestDeriveBridgeScriptsGolden pins the derivation to fixed keys and addresses (AD-1283). The same
+// vector is in blade-apex-bridge's e2e framework (e2e-polybft/btcfw, TestDeriveBridgeScriptsGolden),
+// which derives the bridge addresses on its own: if either side changes, both tests must change
+// together, or the e2e tests would fund addresses the validators do not control.
+//
+// The payment keys are the x-only public keys of the private keys 1..4 and the fee keys those of
+// 101..104.
+func TestDeriveBridgeScriptsGolden(t *testing.T) {
+	t.Parallel()
+
+	paymentKeys := []string{
+		"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+		"c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+		"f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+		"e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13",
+	}
+	feeKeys := []string{
+		"311091dd9860e8e20ee13473c1155f5f69635e394704eaa74009452246cfa9b3",
+		"3049f7ffc71d744bd9bed6f42dc6a28974e3a1b9d30671f800e5d46389103c7e",
+		"34c1fd04d301be89b31c0442d3e6ac24883928b45a9340781867d4232ec2dbdf",
+		"1880c9ad32fbb07e1fb52a688d9d6fe6db0df90ecd4c9483203f636ee00926dc",
+	}
+
+	const (
+		wantBridge = "bcrt1p3hpfcudfen6ysnrzm7vhjyjulauvgmnfk94xnd9r4s2patknrszq35j3aw"
+		wantFee    = "bcrt1pvf2j36eet535dde6k5t4at5vx8fel5sw6nw9cpkg6975quujtxfqv2t6v9"
+		wantK      = 3
+	)
+
+	keyInt := func(hexKey string) *big.Int {
+		v, ok := new(big.Int).SetString(hexKey, 16)
+		require.True(t, ok)
+
+		return v
+	}
+
+	data := make([]eth.ValidatorChainData, len(paymentKeys))
+	for i := range data {
+		data[i] = eth.ValidatorChainData{Key: [4]*big.Int{
+			keyInt(paymentKeys[i]), keyInt(feeKeys[i]), big.NewInt(0), big.NewInt(0),
+		}}
+	}
+
+	scripts, err := DeriveBridgeScripts(data)
+	require.NoError(t, err)
+
+	bridge, fee, err := scripts.Addresses(btccommon.NetworkRegtest)
+	require.NoError(t, err)
+	assert.Equal(t, wantBridge, bridge)
+	assert.Equal(t, wantFee, fee)
+	assert.EqualValues(t, wantK, scripts.Bridge.K())
+	assert.EqualValues(t, wantK, scripts.Fee.K())
+}

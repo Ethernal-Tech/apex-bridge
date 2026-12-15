@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/Ethernal-Tech/apex-bridge/batcher/batcher"
 	"github.com/Ethernal-Tech/apex-bridge/batcher/core"
 	cardanotx "github.com/Ethernal-Tech/apex-bridge/cardano"
 	"github.com/Ethernal-Tech/apex-bridge/common"
@@ -55,7 +56,7 @@ func TestBatcherManagerCreation(t *testing.T) {
 				common.ChainIDStrPrime: &indexer.DatabaseMock{},
 			}, map[string]eventTrackerStore.EventTrackerStore{
 				common.ChainIDStrVector: eventTrackerStore.NewTestTrackerStore(t),
-			}, nil, &common.BridgingRequestStateUpdaterMock{ReturnNil: true}, nil, nil, hclog.NewNullLogger())
+			}, nil, nil, &common.BridgingRequestStateUpdaterMock{ReturnNil: true}, nil, nil, hclog.NewNullLogger())
 		require.ErrorContains(t, err, "failed to unmarshal Cardano configuration")
 	})
 
@@ -72,7 +73,7 @@ func TestBatcherManagerCreation(t *testing.T) {
 
 		_, err := NewBatcherManager(context.Background(),
 			invalidConfig, secretsMngr, &eth.BridgeSmartContractMock{},
-			map[string]indexer.Database{}, map[string]eventTrackerStore.EventTrackerStore{}, nil,
+			map[string]indexer.Database{}, map[string]eventTrackerStore.EventTrackerStore{}, nil, nil,
 			&common.BridgingRequestStateUpdaterMock{ReturnNil: true}, nil, nil, hclog.NewNullLogger())
 		require.ErrorContains(t, err, "database not exists")
 	})
@@ -94,7 +95,36 @@ func TestBatcherManagerCreation(t *testing.T) {
 				common.ChainIDStrPrime: &indexer.DatabaseMock{},
 			}, map[string]eventTrackerStore.EventTrackerStore{
 				common.ChainIDStrVector: eventTrackerStore.NewTestTrackerStore(t),
-			}, nil, &common.BridgingRequestStateUpdaterMock{ReturnNil: true}, nil, nil, hclog.NewNullLogger())
+			}, nil, nil, &common.BridgingRequestStateUpdaterMock{ReturnNil: true}, nil, nil, hclog.NewNullLogger())
 		require.NoError(t, err)
+	})
+
+	t.Run("creation fails - bitcoin database for chain not exists", func(t *testing.T) {
+		cfg := &core.BatcherManagerConfiguration{
+			Chains: []core.ChainConfig{
+				{ChainID: common.ChainIDStrBitcoin, ChainType: "bitcoin", ChainSpecific: json.RawMessage("{}")},
+			},
+		}
+
+		_, err := NewBatcherManager(context.Background(),
+			cfg, secretsMngr, &eth.BridgeSmartContractMock{},
+			map[string]indexer.Database{}, map[string]eventTrackerStore.EventTrackerStore{}, nil, nil,
+			&common.BridgingRequestStateUpdaterMock{ReturnNil: true}, nil, nil, hclog.NewNullLogger())
+		require.ErrorContains(t, err, "database not exists for chain: bitcoin")
+	})
+
+	t.Run("creation fails - invalid bitcoin config", func(t *testing.T) {
+		cfg := &core.BatcherManagerConfiguration{
+			Chains: []core.ChainConfig{
+				{ChainID: common.ChainIDStrBitcoin, ChainType: "Bitcoin", ChainSpecific: json.RawMessage("{}")},
+			},
+		}
+
+		_, err := NewBatcherManager(context.Background(),
+			cfg, secretsMngr, &eth.BridgeSmartContractMock{},
+			map[string]indexer.Database{}, map[string]eventTrackerStore.EventTrackerStore{}, nil,
+			map[string]batcher.BitcoinIndexerStore{common.ChainIDStrBitcoin: nil},
+			&common.BridgingRequestStateUpdaterMock{ReturnNil: true}, nil, nil, hclog.NewNullLogger())
+		require.ErrorContains(t, err, "minFeeForBridging")
 	})
 }
