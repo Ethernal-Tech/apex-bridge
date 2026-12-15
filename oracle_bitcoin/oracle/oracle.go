@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/eth"
@@ -24,12 +25,18 @@ import (
 )
 
 type OracleImpl struct {
+	// ctx is derived from the context passed to NewBitcoinOracle; every component of the oracle runs
+	// on it, and Dispose cancels it. workers tracks the tx processor, the expected txs fetcher and
+	// the confirmed blocks submitters; Dispose waits for them, since the caller closes the databases
+	// after Dispose.
 	ctx                      context.Context
+	cancel                   context.CancelFunc
+	workers                  sync.WaitGroup
 	appConfig                *oCore.AppConfig
 	bitcoinTxsProcessor      oCore.TxsProcessor
 	expectedTxsFetcher       oCore.ExpectedTxsFetcher
 	bitcoinChainObservers    []core.BitcoinChainObserver
-	confirmedBlockSubmitters []oCore.ConfirmedBlocksSubmitter
+	confirmedBlockSubmitters []core.ConfirmedBlocksSubmitter
 	logger                   hclog.Logger
 }
 
@@ -56,6 +63,16 @@ func NewBitcoinOracle(
 			return nil, err
 		}
 	}
+
+	// the components run on the oracle's own context: Dispose cancels it, then waits for them
+	ctx, cancel := context.WithCancel(ctx)
+	built := false
+
+	defer func() {
+		if !built {
+			cancel()
+		}
+	}()
 
 	db := &databaseaccess.BBoltDatabase{}
 	db.Init(boltDB, appConfig, typeRegister)
@@ -105,7 +122,7 @@ func NewBitcoinOracle(
 	)
 
 	bitcoinChainObservers := make([]core.BitcoinChainObserver, 0, len(appConfig.BitcoinChains))
-	confirmedBlockSubmitters := make([]oCore.ConfirmedBlocksSubmitter, 0, len(appConfig.BitcoinChains))
+	confirmedBlockSubmitters := make([]core.ConfirmedBlocksSubmitter, 0, len(appConfig.BitcoinChains))
 
 	for _, bitcoinChainConfig := range appConfig.BitcoinChains {
 		chainID := bitcoinChainConfig.ChainID
@@ -168,8 +185,11 @@ func NewBitcoinOracle(
 		bitcoinChainObservers = append(bitcoinChainObservers, bitcoinChainObserver)
 	}
 
+	built = true
+
 	return &OracleImpl{
 		ctx:                      ctx,
+		cancel:                   cancel,
 		appConfig:                appConfig,
 		bitcoinChainObservers:    bitcoinChainObservers,
 		confirmedBlockSubmitters: confirmedBlockSubmitters,
@@ -194,11 +214,11 @@ func compact(addrs []string) []string {
 func (o *OracleImpl) Start() error {
 	o.logger.Debug("Starting BitcoinOracle")
 
-	go o.bitcoinTxsProcessor.Start()
-	go o.expectedTxsFetcher.Start()
+	o.goWorker(o.bitcoinTxsProcessor.Start)
+	o.goWorker(o.expectedTxsFetcher.Start)
 
 	for _, cbs := range o.confirmedBlockSubmitters {
-		cbs.Start(o.ctx)
+		o.goWorker(func() { cbs.Run(o.ctx) })
 	}
 
 	for _, bitcoinChainObserver := range o.bitcoinChainObservers {
@@ -213,7 +233,35 @@ func (o *OracleImpl) Start() error {
 	return nil
 }
 
+// goWorker runs a component on its own goroutine, tracked by workers (added before the goroutine
+// starts, so a Dispose after Start waits for it).
+func (o *OracleImpl) goWorker(run func()) {
+	o.workers.Add(1)
+
+	go func() {
+		defer o.workers.Done()
+
+		run()
+	}()
+}
+
+// Dispose stops the oracle and returns once nothing of it uses the databases any more: the
+// components stop on the cancelled context, the observers are disposed (each waits for its
+// watchdog), and the tx processor, the expected txs fetcher and the confirmed blocks submitters have
+// returned (a call one of them was making completes first). Call it once Start has returned.
 func (o *OracleImpl) Dispose() error {
+	o.cancel()
+
+	err := o.disposeObservers()
+
+	// no worker calls Dispose or waits for its caller, so this cannot deadlock
+	o.workers.Wait()
+
+	return err
+}
+
+// disposeObservers disposes every chain observer.
+func (o *OracleImpl) disposeObservers() error {
 	errs := make([]error, 0)
 
 	for _, bitcoinChainObserver := range o.bitcoinChainObservers {

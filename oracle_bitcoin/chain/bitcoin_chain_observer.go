@@ -21,6 +21,16 @@ const syncerStartRetryDelay = 5 * time.Second
 // nodeSource is the node the indexer follows. *provider.BitcoindClient implements it.
 type nodeSource = indexer.ChainSource
 
+// blockSyncer is the part of *indexer.BlockSyncer the observer drives; tests replace it.
+type blockSyncer interface {
+	Sync() error
+	Close() error
+	ErrorCh() <-chan error
+	AlertCh() <-chan error
+}
+
+var _ blockSyncer = (*indexer.BlockSyncer)(nil)
+
 // BitcoinChainObserverImpl runs the bitcoin-infrastructure indexer on the bridging and fee
 // addresses of a chain and hands every confirmed tx to the txs receiver. A watchdog restarts the
 // indexer when it stops making progress. The indexer database is owned by the caller (the batcher
@@ -36,11 +46,18 @@ type BitcoinChainObserverImpl struct {
 
 	blockHook func(chainID string, confirmedHeight int64)
 
+	// newSource and newSyncer build the node client and the syncer; tests replace them.
+	newSource func() (nodeSource, error)
+	newSyncer func() (blockSyncer, error)
+
 	outboxMu sync.Mutex
+	// background tracks watch; Dispose waits for it, since the caller closes the indexer database
+	// after Dispose.
+	background sync.WaitGroup
 
 	mu       sync.Mutex
 	source   nodeSource
-	syncer   *indexer.BlockSyncer
+	syncer   blockSyncer
 	disposed bool
 	closedCh chan struct{}
 	// lastHeight is the latest confirmed height the watchdog saw.
@@ -66,7 +83,7 @@ func NewBitcoinChainObserver(
 		return nil, fmt.Errorf("chain %s: no addresses of interest", config.ChainID)
 	}
 
-	return &BitcoinChainObserverImpl{
+	bo := &BitcoinChainObserverImpl{
 		ctx:                 ctx,
 		config:              config,
 		addressesOfInterest: addressesOfInterest,
@@ -76,7 +93,17 @@ func NewBitcoinChainObserver(
 		logger:              logger,
 		closedCh:            make(chan struct{}),
 		lastHeight:          int64(indexer.BeforeGenesisHeight),
-	}, nil
+	}
+	bo.newSource = bo.bitcoindSource
+	bo.newSyncer = bo.newBlockSyncer
+
+	return bo, nil
+}
+
+func (bo *BitcoinChainObserverImpl) bitcoindSource() (nodeSource, error) {
+	network, _ := btccommon.ParseNetwork(bo.config.Network) // checked by the constructor
+
+	return newBitcoindSource(bo.config, network, bo.indexerLogger)
 }
 
 func newBitcoindSource(
@@ -95,15 +122,10 @@ func newBitcoindSource(
 }
 
 func (bo *BitcoinChainObserverImpl) Start() error {
-	network, err := btccommon.ParseNetwork(bo.config.Network)
-	if err != nil {
-		return err
-	}
-
 	// the node endpoint is logged through String(), never as the struct: it holds credentials
 	bo.logger.Debug("Starting bitcoin chain observer", "chainID", bo.config.ChainID, "node", bo.config.NodeRPC.String())
 
-	source, err := newBitcoindSource(bo.config, network, bo.indexerLogger)
+	source, err := bo.newSource()
 	if err != nil {
 		return fmt.Errorf("failed to create the node client of chain %s: %w", bo.config.ChainID, err)
 	}
@@ -125,16 +147,25 @@ func (bo *BitcoinChainObserverImpl) Start() error {
 	bo.setSyncer(syncer)
 
 	go bo.startSyncer(syncer)
-	go bo.watch()
+
+	bo.goBackground(bo.watch)
 
 	return nil
 }
 
+// Dispose stops the observer and returns once watch has returned, so the caller can close the
+// indexer database: watch may be in the stall check or a restart, which read it. A node call of the
+// stall check stops when the owner's context is cancelled, which the oracle does before Dispose.
 func (bo *BitcoinChainObserverImpl) Dispose() error {
 	bo.mu.Lock()
-	defer bo.mu.Unlock()
 
 	if bo.disposed {
+		bo.mu.Unlock()
+
+		// Dispose may be called twice at once: every call returns only after watch. Nothing is
+		// added to background once disposed, so this Wait cannot miss it.
+		bo.background.Wait()
+
 		return nil
 	}
 
@@ -148,7 +179,40 @@ func (bo *BitcoinChainObserverImpl) Dispose() error {
 		}
 	}
 
+	bo.mu.Unlock()
+
+	// not under bo.mu: watch takes it
+	bo.background.Wait()
+
 	return nil
+}
+
+// goBackground runs run on its own goroutine, tracked by background, unless the observer is
+// disposed. It is added under bo.mu, as Dispose marks the observer disposed, so Dispose's Wait
+// never misses it.
+func (bo *BitcoinChainObserverImpl) goBackground(run func()) {
+	bo.mu.Lock()
+	defer bo.mu.Unlock()
+
+	if bo.disposed {
+		return
+	}
+
+	bo.background.Add(1)
+
+	go func() {
+		defer bo.background.Done()
+
+		run()
+	}()
+}
+
+// stopping tells whether the observer is disposed or its owner stopped.
+func (bo *BitcoinChainObserverImpl) stopping() bool {
+	bo.mu.Lock()
+	defer bo.mu.Unlock()
+
+	return bo.disposed || bo.ctx.Err() != nil
 }
 
 func (bo *BitcoinChainObserverImpl) GetConfig() *oCore.BitcoinChainConfig {
@@ -178,7 +242,7 @@ func (bo *BitcoinChainObserverImpl) indexerConfig() indexer.BlockIndexerConfig {
 	}
 }
 
-func (bo *BitcoinChainObserverImpl) newSyncer() (*indexer.BlockSyncer, error) {
+func (bo *BitcoinChainObserverImpl) newBlockSyncer() (blockSyncer, error) {
 	blockIndexer, err := indexer.NewBlockIndexer(
 		bo.indexerConfig(), bo.indexerDB, bo.confirmedBlockHandler, bo.indexerLogger.Named("block_indexer"))
 	if err != nil {
@@ -193,21 +257,21 @@ func (bo *BitcoinChainObserverImpl) newSyncer() (*indexer.BlockSyncer, error) {
 		source, blockIndexer, indexer.BlockSyncerConfig{}, nil, bo.indexerLogger.Named("block_syncer")), nil
 }
 
-func (bo *BitcoinChainObserverImpl) setSyncer(syncer *indexer.BlockSyncer) {
+func (bo *BitcoinChainObserverImpl) setSyncer(syncer blockSyncer) {
 	bo.mu.Lock()
 	defer bo.mu.Unlock()
 
 	bo.syncer = syncer
 }
 
-func (bo *BitcoinChainObserverImpl) currentSyncer() *indexer.BlockSyncer {
+func (bo *BitcoinChainObserverImpl) currentSyncer() blockSyncer {
 	bo.mu.Lock()
 	defer bo.mu.Unlock()
 
 	return bo.syncer
 }
 
-func (bo *BitcoinChainObserverImpl) startSyncer(syncer *indexer.BlockSyncer) {
+func (bo *BitcoinChainObserverImpl) startSyncer(syncer blockSyncer) {
 	_ = common.RetryForever(bo.ctx, syncerStartRetryDelay, func(context.Context) error {
 		select {
 		case <-bo.closedCh:
@@ -392,12 +456,23 @@ func IsStalled(prevHeight int64, point *indexer.BlockPoint, nodeTip int64, confi
 }
 
 func (bo *BitcoinChainObserverImpl) restart() error {
+	// the owner may have stopped while the stall was checked: Dispose closes the syncer, and
+	// nothing more may touch the indexer database
+	if bo.stopping() {
+		return nil
+	}
+
 	bo.mu.Lock()
 	old := bo.syncer
 	bo.mu.Unlock()
 
 	if old != nil {
 		_ = old.Close()
+	}
+
+	// building a syncer reads the indexer database (its meta): not once the owner stopped
+	if bo.stopping() {
+		return nil
 	}
 
 	syncer, err := bo.newSyncer()
