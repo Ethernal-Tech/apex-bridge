@@ -97,6 +97,8 @@ type stuckTxRoutine struct {
 	doneBatch    uint64
 	doneLogged   bool
 	noRecordWarn uint64
+	// legacyReported is the batch (id + 1) whose missing batch record was already reported
+	legacyReported uint64
 }
 
 func newStuckTxRoutine(
@@ -471,7 +473,7 @@ func (r *stuckTxRoutine) boostPhase(
 ) {
 	parent, err := batchParent(sub, false)
 	if err != nil {
-		r.logger.Warn("stuck tx - no boost for this batch", "batchID", sub.BatchID, "err", err)
+		r.parentUnavailable(sub, "no boost for this batch", err)
 
 		return
 	}
@@ -619,7 +621,7 @@ func (r *stuckTxRoutine) cancelPhase(
 func (r *stuckTxRoutine) boostCancel(ctx context.Context, sub *BitcoinSubmission, cancel *wire.MsgTx) {
 	parent, err := batchParent(sub, true)
 	if err != nil {
-		r.logger.Warn("stuck tx - no boost for cancel_b", "batchID", sub.BatchID, "err", err)
+		r.parentUnavailable(sub, "no boost for cancel_b", err)
 
 		return
 	}
@@ -647,7 +649,7 @@ func (r *stuckTxRoutine) cancelPackage(
 ) {
 	parent, err := batchParent(sub, true)
 	if err != nil {
-		r.logger.Warn("stuck tx - no package for cancel_b", "batchID", sub.BatchID, "err", err)
+		r.parentUnavailable(sub, "no package for cancel_b", err)
 
 		return
 	}
@@ -1042,9 +1044,32 @@ func (r *stuckTxRoutine) checkChild(
 
 // batchParent returns b (or cancel_b) as the parent of a child, with the fee and size from the
 // batch record.
+// parentUnavailable reports why no child can be built for sub. A record without a batch record (one
+// written before the routine existed) is reported once per batch as an error and a metric: the
+// routine still rebroadcasts b and sends cancel_b alone, but boost and package cancel are skipped.
+func (r *stuckTxRoutine) parentUnavailable(sub *BitcoinSubmission, what string, err error) {
+	if !errors.Is(err, errNoBatchRecord) {
+		r.logger.Warn("stuck tx - "+what, "batchID", sub.BatchID, "err", err)
+
+		return
+	}
+
+	if r.legacyReported == sub.BatchID+1 {
+		return
+	}
+
+	r.legacyReported = sub.BatchID + 1
+
+	r.logger.Error("stuck tx - the submission has no batch record (stored before this version): no boost and "+
+		"no package cancel for this batch; rebroadcast and cancel_b alone still work", "batchID", sub.BatchID)
+	telemetry.UpdateRelayerBitcoinStuckTx(r.chainID, "step_failed")
+}
+
+var errNoBatchRecord = errors.New("the submission has no batch record")
+
 func batchParent(sub *BitcoinSubmission, cancel bool) (*txbuilder.Parent, error) {
 	if len(sub.BatchRecord) == 0 {
-		return nil, errors.New("the submission has no batch record")
+		return nil, errNoBatchRecord
 	}
 
 	batch, err := btcwallet.DecodeBatch(sub.BatchRecord)

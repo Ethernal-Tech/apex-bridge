@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/bbolt"
 )
 
 // stuckFixture is a batch with an anchor in b and in cancel_b, a cheap b (about 1 sat/vB).
@@ -1607,4 +1609,66 @@ func TestStuckTxEvictedOwnChildIsResentWhenThePackageWithoutItIsBelowTheTarget(t
 	rig.step(hSubmit + 4)
 	require.Len(t, node.broadcasts, 2)
 	require.Equal(t, node.broadcasts[0].TxHash(), node.broadcasts[1].TxHash())
+}
+
+// AD-1277 Codex round 4: a record stored before BatchRecord existed degrades, it does not fail.
+func TestStuckTxLegacyRecordWithoutBatchRecordDegrades(t *testing.T) {
+	node := newFakeStuckNode(200_000)
+	rig := newStuckRig(t, node)
+
+	// exactly the format of the base branch: no batchRecord, no boost, no cancelStarted
+	rawB, err := serializeTx(rig.fx.b)
+	require.NoError(t, err)
+
+	rawC, err := serializeTx(rig.fx.cancel)
+	require.NoError(t, err)
+
+	legacy, err := json.Marshal(struct {
+		BatchID       uint64 `json:"batchId"`
+		TxID          string `json:"txId"`
+		Accepted      bool   `json:"accepted,omitempty"`
+		AcceptedBy    int    `json:"acceptedBy,omitempty"`
+		HSubmit       int64  `json:"hSubmit"`
+		AttemptHeight int64  `json:"attemptHeight,omitempty"`
+		Conflict      bool   `json:"conflict,omitempty"`
+		RawTx         []byte `json:"rawTx"`
+		CancelRawTx   []byte `json:"cancelRawTx,omitempty"`
+	}{1, rig.fx.b.TxHash().String(), true, 0, hSubmit, hSubmit, false, rawB, rawC})
+	require.NoError(t, err)
+
+	require.NoError(t, rig.store.db.Update(func(tx *bbolt.Tx) error {
+		return tx.Bucket(bitcoinSubmissionBucket).Put([]byte("btc"), legacy)
+	}))
+
+	require.Empty(t, rig.get().BatchRecord)
+
+	// b is rebroadcast
+	rig.step(hSubmit + 1)
+	require.Equal(t, []chainhash.Hash{rig.fx.b.TxHash()}, node.broadcastIDs())
+
+	// no boost, no endless errors
+	for h := hSubmit + 3; h <= hSubmit+5; h++ {
+		rig.step(h)
+	}
+
+	require.Len(t, node.broadcasts, 1)
+	require.Nil(t, rig.get().Boost)
+	require.Equal(t, 1, strings.Count(rig.logs.String(), "no batch record"))
+
+	// cancel_b alone goes out at +6; when it is refused there is no package, and still one error
+	node.broadcastFn = func(tx *wire.MsgTx) error {
+		if tx.TxHash() == rig.fx.cancel.TxHash() {
+			return &provider.RPCError{Code: -26, Message: "insufficient fee, rejecting replacement"}
+		}
+
+		return nil
+	}
+
+	rig.step(hSubmit + 6)
+	rig.step(hSubmit + 7)
+
+	require.Contains(t, node.broadcastIDs(), rig.fx.cancel.TxHash())
+	require.Empty(t, node.packages)
+	require.Nil(t, rig.get().CancelBoost)
+	require.Equal(t, 1, strings.Count(rig.logs.String(), "no batch record"))
 }
