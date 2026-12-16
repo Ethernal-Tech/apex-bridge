@@ -30,6 +30,29 @@ const (
 	estimateTarget = 1
 )
 
+const (
+	// maxSameHeightRetries is how many times a height is tried when something does not complete;
+	// then the height is accepted and the next block tries again.
+	maxSameHeightRetries = 3
+	// maxChildDrops is how many consecutive drops of a child built for the same situation (batch,
+	// rate, fees) are followed by an error and a pause: the node keeps refusing it for the same reason.
+	maxChildDrops = 3
+)
+
+// dropKey is the situation a child is built for; a new batch, rate or fees change it.
+type dropKey struct {
+	batchID  uint64
+	rate     int64
+	foreign  int64
+	replaced int64
+}
+
+type dropRecord struct {
+	key    dropKey
+	count  int
+	reason string
+}
+
 // stuckTxNode is what the routine needs from the relayer's own node (provider.BitcoindClient).
 type stuckTxNode interface {
 	provider.ITxProvider
@@ -64,6 +87,12 @@ type stuckTxRoutine struct {
 	// incomplete is set during a step when something did not finish for a reason that may pass
 	// (the node did not answer): the step then fails and the same height is tried again.
 	incomplete bool
+	// retryHeight/retries bound the retries of one height (maxSameHeightRetries)
+	retryHeight int64
+	retries     int
+	// dropped counts, per child kind, the consecutive drops of a child built for the same
+	// situation (maxChildDrops)
+	dropped [2]dropRecord
 
 	doneBatch    uint64
 	doneLogged   bool
@@ -127,10 +156,25 @@ func (r *stuckTxRoutine) poll(ctx context.Context, last int64) int64 {
 	}
 
 	if err := r.step(ctx, tip.Height); err != nil {
-		r.logger.Warn("stuck tx - step incomplete, the same height is tried again", "height", tip.Height, "err", err)
+		if r.retryHeight != tip.Height {
+			r.retryHeight, r.retries = tip.Height, 0
+		}
 
-		return last
+		r.retries++
+
+		if r.retries < maxSameHeightRetries {
+			r.logger.Warn("stuck tx - step incomplete, the same height is tried again", "height", tip.Height,
+				"attempt", r.retries, "err", err)
+
+			return last
+		}
+
+		r.logger.Error("stuck tx - giving up on this height after repeated failures, the next block tries again",
+			"height", tip.Height, "attempts", r.retries, "err", err)
+		telemetry.UpdateRelayerBitcoinStuckTx(r.chainID, "step_failed")
 	}
+
+	r.retryHeight, r.retries = 0, 0
 
 	return tip.Height
 }
@@ -430,8 +474,8 @@ func (r *stuckTxRoutine) boostPhase(
 	}
 
 	var (
-		sibling int64
-		found   bool
+		sibling, foreign int64
+		found            bool
 	)
 
 	if inMempool {
@@ -440,7 +484,7 @@ func (r *stuckTxRoutine) boostPhase(
 			own = sub.Boost.TxID
 		}
 
-		if sibling, _, found, err = r.childrenFees(ctx, b.TxHash(), own); err != nil {
+		if sibling, foreign, _, found, err = r.childrenFees(ctx, b.TxHash(), own); err != nil {
 			r.logger.Warn("stuck tx - mempool entry of the batch not readable", "err", err)
 
 			r.incomplete = true
@@ -451,43 +495,44 @@ func (r *stuckTxRoutine) boostPhase(
 
 	// the child goes alone only to a b the node really has in its mempool; otherwise it goes as a
 	// package with b, which the node refuses harmlessly when b is mined or its inputs are gone
-	r.driveChild(ctx, sub, slotBoost, parent, b, inMempool && found, sibling, 0, height)
+	r.driveChild(ctx, sub, slotBoost, parent, b, inMempool && found, sibling, foreign, 0, height)
 }
 
-// childrenFees returns the fee the unconfirmed children of txid pay, without the child ownID (our
-// own boost, which a new one replaces and pays for anyway), the fee of txid together with all its
-// descendants, and whether the node has txid in its mempool. Fees are the modified fees, the ones
-// the replacement rules count.
+// childrenFees returns the fee all unconfirmed children of txid pay (total: a new child has to
+// out-pay every one of them, our own earlier boost included, BIP125 rules 3 and 4), the part of it
+// that is not the child ownID (foreign: what the rebuild trigger compares), the fee of txid together
+// with all its descendants, and whether the node has txid in its mempool. Fees are the modified
+// fees, the ones the replacement rules count.
 func (r *stuckTxRoutine) childrenFees(
 	ctx context.Context, txid chainhash.Hash, ownID string,
-) (foreign, withDescendants int64, found bool, err error) {
+) (total, foreign, withDescendants int64, found bool, err error) {
 	entry, err := r.node.GetMempoolEntry(ctx, txid)
 	if errors.Is(err, provider.ErrNotFound) {
-		return 0, 0, false, nil
+		return 0, 0, 0, false, nil
 	}
 
 	if err != nil {
-		return 0, 0, false, err
+		return 0, 0, 0, false, err
 	}
 
 	for _, child := range entry.SpentBy {
-		if child.String() == ownID {
-			continue
-		}
-
 		ce, err := r.node.GetMempoolEntry(ctx, child)
 		if errors.Is(err, provider.ErrNotFound) {
 			continue
 		}
 
 		if err != nil {
-			return 0, 0, false, err
+			return 0, 0, 0, false, err
 		}
 
-		foreign += ce.ModifiedFee
+		total += ce.ModifiedFee
+
+		if child.String() != ownID {
+			foreign += ce.ModifiedFee
+		}
 	}
 
-	return foreign, entry.DescendantFee, true, nil
+	return total, foreign, entry.DescendantFee, true, nil
 }
 
 // cancelPhase broadcasts cancel_b every block until it is mined; b is not rebroadcast any more.
@@ -569,7 +614,7 @@ func (r *stuckTxRoutine) cancelPackage(
 	var replaced int64
 
 	if bStatus.State == provider.TxStateMempool {
-		if _, replaced, _, err = r.childrenFees(ctx, b.TxHash(), ""); err != nil {
+		if _, _, replaced, _, err = r.childrenFees(ctx, b.TxHash(), ""); err != nil {
 			r.logger.Warn("stuck tx - mempool entry of the batch not readable", "err", err)
 
 			r.incomplete = true
@@ -578,7 +623,7 @@ func (r *stuckTxRoutine) cancelPackage(
 		}
 	}
 
-	r.driveChild(ctx, sub, slotCancel, parent, cancel, false, 0, replaced, 0)
+	r.driveChild(ctx, sub, slotCancel, parent, cancel, false, 0, 0, replaced, 0)
 }
 
 // driveChild builds (or reuses), stores and sends the child of kind. A stored child is sent
@@ -587,7 +632,7 @@ func (r *stuckTxRoutine) cancelPackage(
 // second child for the same situation, and a changed situation is never stuck behind an old one.
 func (r *stuckTxRoutine) driveChild(
 	ctx context.Context, sub *BitcoinSubmission, kind slot, parent *txbuilder.Parent, signedParent *wire.MsgTx,
-	parentInMempool bool, siblingFee, replacedFee, height int64,
+	parentInMempool bool, siblingFee, foreignFee, replacedFee, height int64,
 ) {
 	prev := kind.get(sub)
 
@@ -609,12 +654,21 @@ func (r *stuckTxRoutine) driveChild(
 	}
 
 	rebuild := prev == nil || target*100 >= prev.FeeRateSatPerKvB*rebumpPct ||
-		siblingFee > prev.SiblingFee || replacedFee > prev.ReplacedFee
+		foreignFee > prev.SiblingFee || replacedFee > prev.ReplacedFee
 
 	cur := prev
 
+	key := dropKey{batchID: sub.BatchID, rate: target, foreign: foreignFee, replaced: replacedFee}
+
+	if rebuild && prev == nil && r.dropped[kind].key == key && r.dropped[kind].count >= maxChildDrops {
+		r.logger.Debug("stuck tx - the same child was dropped repeatedly, waiting for a new rate, fees or batch",
+			"kind", kind.String(), "reason", r.dropped[kind].reason)
+
+		return
+	}
+
 	if rebuild {
-		cur, err = r.buildChild(ctx, parent, target, siblingFee, replacedFee, height)
+		cur, err = r.buildChild(ctx, parent, target, siblingFee, foreignFee, replacedFee, height)
 		if err != nil {
 			r.reportBuildError(sub, kind, err)
 
@@ -720,6 +774,8 @@ func (r *stuckTxRoutine) handleChildResult(
 			telemetry.UpdateRelayerBitcoinStuckTx(r.chainID, "boost")
 		}
 
+		r.dropped[kind] = dropRecord{}
+
 		r.markChild(sub, kind, boost, func(b *BitcoinBoost) { b.Accepted, b.Rejected = true, "" })
 	case sendReplacement, sendRejected:
 		r.logger.Error("stuck tx - "+kind.String()+" refused as a replacement",
@@ -740,6 +796,7 @@ func (r *stuckTxRoutine) handleChildResult(
 			"batchID", sub.BatchID, "child", boost.TxID, "reason", rejectionReason(err), "err", err)
 
 		r.dropChild(sub, kind, boost)
+		r.countDrop(sub, kind, boost, rejectionReason(err))
 	default:
 		r.logger.Warn("stuck tx - "+kind.String()+" not accepted, sent again at the next attempt",
 			"batchID", sub.BatchID, "child", boost.TxID, "reason", rejectionReason(err), "err", err)
@@ -757,6 +814,28 @@ func (r *stuckTxRoutine) markChild(sub *BitcoinSubmission, kind slot, boost *Bit
 	})
 	if err != nil {
 		r.logger.Warn("stuck tx - could not store the child's state", "err", err)
+	}
+}
+
+// countDrop counts a drop of a child built for the same situation as the last drop; the third
+// one is reported once and the routine then builds no more of it until the situation changes.
+func (r *stuckTxRoutine) countDrop(sub *BitcoinSubmission, kind slot, boost *BitcoinBoost, reason string) {
+	key := dropKey{
+		batchID: sub.BatchID, rate: boost.FeeRateSatPerKvB, foreign: boost.SiblingFee, replaced: boost.ReplacedFee,
+	}
+
+	rec := &r.dropped[kind]
+	if rec.key != key {
+		*rec = dropRecord{key: key}
+	}
+
+	rec.count++
+	rec.reason = reason
+
+	if rec.count == maxChildDrops {
+		r.logger.Error("stuck tx - the node keeps refusing the "+kind.String()+", not building it again until the "+
+			"rate, the fees or the batch change", "batchID", sub.BatchID, "reason", reason, "drops", rec.count)
+		telemetry.UpdateRelayerBitcoinStuckTx(r.chainID, "child_dropped_repeatedly")
 	}
 }
 
@@ -814,7 +893,7 @@ func (r *stuckTxRoutine) targetRate(ctx context.Context, parent *txbuilder.Paren
 // buildChild builds and signs a child of parent from the relayer's confirmed UTXOs, checks it
 // against the caps and returns it as a record ready to be stored.
 func (r *stuckTxRoutine) buildChild(
-	ctx context.Context, parent *txbuilder.Parent, target, siblingFee, replacedFee, height int64,
+	ctx context.Context, parent *txbuilder.Parent, target, siblingFee, foreignFee, replacedFee, height int64,
 ) (*BitcoinBoost, error) {
 	utxos, err := r.node.GetUtxos(ctx, r.relayerAddress)
 	if err != nil {
@@ -864,7 +943,7 @@ func (r *stuckTxRoutine) buildChild(
 
 	return &BitcoinBoost{
 		TxID: child.Tx.TxHash().String(), RawTx: raw, FeeRateSatPerKvB: target, FeeSats: child.Fee, Height: height,
-		SiblingFee: siblingFee, ReplacedFee: replacedFee,
+		SiblingFee: foreignFee, ReplacedFee: replacedFee,
 	}, nil
 }
 

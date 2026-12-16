@@ -1276,3 +1276,115 @@ func TestStuckTxRunRefusesASecondStartAndCanRestart(t *testing.T) {
 	ops.closeMu.RUnlock()
 	require.NoError(t, ops.Close())
 }
+
+// AD-1277 review round 2.
+func TestStuckTxNewBoostOutPaysTheOldOneStillInTheMempool(t *testing.T) {
+	node := newFakeStuckNode(2_000_000)
+	rig := newStuckRig(t, node)
+
+	// a rate just above the batch's own (about 1.3 sat/vB): there the 10% step alone does not
+	// cover the old child's fee plus 1 sat/vB of the new child's size (BIP125 rules 3 and 4)
+	batchParent, err := txbuilder.BatchParent(rig.fx.batch)
+	require.NoError(t, err)
+
+	rate1 := (batchParent.Fee*1000/int64(batchParent.VSize)*105/100/100 + 1) * 100
+	rate2 := rate1 * 110 / 100
+	node.estimate = provider.FeeRate(float64(rate1) / 1000)
+
+	rig.put(rig.fx.submission(t, 1, true, hSubmit))
+	node.addToMempool(rig.fx.b, rig.fx.bFee)
+
+	rig.step(hSubmit + 3)
+
+	first := rig.get().Boost
+	require.NotNil(t, first)
+	require.Len(t, node.broadcasts, 1)
+
+	// the old boost is in the mempool as the only child of b
+	old := node.broadcasts[0]
+	node.mempool[rig.fx.b.TxHash()].SpentBy = []chainhash.Hash{old.TxHash()}
+	node.mempool[old.TxHash()].ModifiedFee = first.FeeSats
+
+	node.estimate = provider.FeeRate(float64(rate2) / 1000) // exactly +10%
+
+	rig.step(hSubmit + 4)
+
+	second := rig.get().Boost
+	require.NotEqual(t, first.TxID, second.TxID)
+	require.Len(t, node.broadcasts, 2)
+	require.Zero(t, second.SiblingFee, "no foreign sibling: the trigger does not count our own boost")
+
+	// the replacement pays the old child's fee plus 1 sat/vB of its own size
+	require.GreaterOrEqual(t, second.FeeSats, first.FeeSats+int64(vsizeOf(node.broadcasts[1])))
+
+	// and the same situation does not rebuild again
+	newest := node.broadcasts[1]
+	node.mempool[rig.fx.b.TxHash()].SpentBy = []chainhash.Hash{newest.TxHash()}
+	node.mempool[newest.TxHash()].ModifiedFee = second.FeeSats
+
+	rig.step(hSubmit + 5)
+	require.Len(t, node.broadcasts, 2)
+}
+
+func TestStuckTxRepeatedDropsPauseUntilSomethingChanges(t *testing.T) {
+	node := newFakeStuckNode(2_000_000)
+	rig := newStuckRig(t, node)
+	rig.r.cfg.CancelAfterBlocks = 40
+	rig.r.cfg.MaxBoostFeeSats = 1_000_000
+	rig.put(rig.fx.submission(t, 1, true, hSubmit))
+	node.addToMempool(rig.fx.b, rig.fx.bFee)
+
+	node.broadcastFn = func(tx *wire.MsgTx) error {
+		if tx.TxHash() != rig.fx.b.TxHash() {
+			return provider.ErrMissingInputs
+		}
+
+		return nil
+	}
+
+	for h := hSubmit + 3; h < hSubmit+13; h++ {
+		rig.step(h)
+	}
+
+	require.Len(t, node.broadcasts, maxChildDrops, "no rebuild after the third drop at the same rate")
+	require.Equal(t, 1, strings.Count(rig.logs.String(), "keeps refusing"), "reported once")
+
+	// a new rate changes the situation
+	node.estimate = 80
+
+	rig.step(hSubmit + 14)
+	require.Len(t, node.broadcasts, maxChildDrops+1)
+
+	// so does a new batch
+	next := newStuckFixture(t, 2)
+	node.addToMempool(next.b, next.bFee)
+	rig.put(next.submission(t, 2, true, hSubmit+14))
+	rig.step(hSubmit + 17)
+	require.Len(t, node.broadcasts, maxChildDrops+2)
+}
+
+func TestStuckTxRetriesOfOneHeightAreBounded(t *testing.T) {
+	node := newFakeStuckNode(200_000)
+	node.broadcastFn = func(*wire.MsgTx) error { return errors.New("connection reset") }
+	rig := newStuckRig(t, node)
+	rig.put(rig.fx.submission(t, 1, true, hSubmit))
+
+	ctx := context.Background()
+	node.tip = hSubmit + 1
+
+	last := int64(-1)
+
+	for i := 1; i < maxSameHeightRetries; i++ {
+		last = rig.r.poll(ctx, last)
+		require.Equal(t, int64(-1), last, "attempt %d is retried", i)
+	}
+
+	last = rig.r.poll(ctx, last)
+	require.Equal(t, hSubmit+1, last, "the height is accepted after the last attempt")
+	require.Len(t, node.broadcasts, maxSameHeightRetries)
+
+	// accepted: no more attempts at this height
+	require.Equal(t, last, rig.r.poll(ctx, last))
+	require.Len(t, node.broadcasts, maxSameHeightRetries)
+	require.Contains(t, rig.logs.String(), "giving up on this height")
+}
