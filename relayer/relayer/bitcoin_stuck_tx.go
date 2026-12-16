@@ -254,7 +254,10 @@ func (r *stuckTxRoutine) stepOnce(ctx context.Context, height int64) error {
 	}
 
 	if !sub.Accepted || sub.HSubmit == 0 {
-		if bStatus.State == provider.TxStateNotFound {
+		// An accepted batch whose H_submit is unknown (the tip was unavailable when it was
+		// accepted) is the routine's even if the node has lost it: RelayerExecute already counts
+		// it as submitted, so nothing else would rebroadcast, boost or cancel it.
+		if !sub.Accepted && bStatus.State == provider.TxStateNotFound {
 			// SendTx owns the broadcast until a broadcaster has accepted the batch
 			r.logger.Debug("stuck tx - batch not accepted yet", "batchID", sub.BatchID)
 
@@ -337,7 +340,7 @@ func (r *stuckTxRoutine) adopt(sub *BitcoinSubmission, height int64) (*BitcoinSu
 		return nil, err
 	}
 
-	r.logger.Info("stuck tx - batch known to the node, H_submit taken from the tip",
+	r.logger.Info("stuck tx - H_submit was unknown, taken from the tip",
 		"batchID", out.BatchID, "hSubmit", out.HSubmit)
 
 	return &out, nil

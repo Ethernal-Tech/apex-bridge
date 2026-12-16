@@ -1451,3 +1451,31 @@ func TestStuckTxCancelInTheMempoolRespectsTheCap(t *testing.T) {
 	require.Nil(t, rig.get().CancelBoost)
 	require.Contains(t, rig.logs.String(), "more than the configured maximum")
 }
+
+// AD-1277 Codex round 2: an accepted batch with an unknown H_submit is not left untracked.
+func TestStuckTxAcceptedBatchWithUnknownHSubmitIsAdoptedEvenIfTheNodeLostIt(t *testing.T) {
+	node := newFakeStuckNode(200_000)
+	rig := newStuckRig(t, node)
+	rig.put(rig.fx.submission(t, 1, true, 0)) // accepted, but both tip lookups failed in SendTx
+	require.Zero(t, rig.get().HSubmit)
+
+	const tip = int64(2000)
+
+	// the node does not know b: the routine takes the tip as H_submit and rebroadcasts b
+	rig.step(tip)
+
+	require.Equal(t, tip, rig.get().HSubmit)
+	require.Equal(t, []chainhash.Hash{rig.fx.b.TxHash()}, node.broadcastIDs())
+
+	// boost and cancel come at the heights counted from the adopted H_submit
+	rig.step(tip + 2)
+	require.Len(t, node.broadcasts, 1)
+
+	rig.step(tip + 3)
+	require.NotNil(t, rig.get().Boost)
+	require.Len(t, node.broadcasts, 2)
+
+	rig.step(tip + 6)
+	require.True(t, rig.get().CancelStarted)
+	require.Equal(t, rig.fx.cancel.TxHash(), node.broadcasts[len(node.broadcasts)-1].TxHash())
+}
