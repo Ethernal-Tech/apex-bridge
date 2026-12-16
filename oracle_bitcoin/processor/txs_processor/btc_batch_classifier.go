@@ -10,6 +10,7 @@ import (
 	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	"github.com/Ethernal-Tech/apex-bridge/telemetry"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/wallet"
 )
 
 // The batch part of the classifier: which confirmed tx settles which batch (batch_settlement.go has
@@ -271,7 +272,12 @@ func (c *classifier) required(b *inFlightBatch) error {
 		lookup = c.r.txLookup
 	}
 
-	f, err := bitcointx.RequiredFeeInput(b.batch, b.id, lookup, true)
+	prev, err := c.previousSettlement(b)
+	if err != nil {
+		return err
+	}
+
+	f, err := bitcointx.RequiredFeeInput(b.batch, b.id, lookup, prev)
 	if err != nil {
 		return err
 	}
@@ -284,6 +290,42 @@ func (c *classifier) required(b *inFlightBatch) error {
 	}
 
 	return nil
+}
+
+// previousSettlement is the record of batch b.id-1 and the tx the oracle settled it with, which the choice
+// of F of b depends on (see bitcointx.RequiredFeeInput). It is read from the oracle's own database, so it
+// is the same after a restart; nil when b is batch 1 or there is none (the batch was settled before the
+// oracle kept the record, or its settling tx is not in the indexer store): F is then unknown, which defers
+// a spend of a fee input of b.
+func (c *classifier) previousSettlement(b *inFlightBatch) (*bitcointx.PreviousSettlement, error) {
+	if b.id <= 1 || c.r.txLookup == nil {
+		return nil, nil
+	}
+
+	settled, err := c.r.db.GetSettledBatch(c.chainID, b.id-1)
+	if err != nil {
+		return nil, fmt.Errorf("get the settlement of batch %d: %w", b.id-1, err)
+	}
+
+	if settled == nil || len(settled.Expected.Record) == 0 {
+		return nil, nil
+	}
+
+	record, err := wallet.DecodeBatch(settled.Expected.Record)
+	if err != nil {
+		return nil, fmt.Errorf("record of batch %d: %w", b.id-1, err)
+	}
+
+	tx, err := c.r.txLookup.GetTx(settled.Processed.TxID)
+	if errors.Is(err, indexer.ErrNotFound) {
+		return nil, nil
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("settling tx of batch %d: %w", b.id-1, err)
+	}
+
+	return &bitcointx.PreviousSettlement{Batch: record, Tx: tx}, nil
 }
 
 // kindOf classifies tx against b. A batch stored without its record is matched by txid and tag.

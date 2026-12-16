@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 
+	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
 	successtxprocessors "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/processor/tx_processors/success"
@@ -180,28 +181,32 @@ func TestRequiredFeeInput(t *testing.T) {
 
 		spec := testutil.DefaultBatchSpec(t, 4)
 
-		f, err := requiredFeeInput(testutil.NewBatchWithCancel(t, spec), 4, nil)
+		f, err := bitcointx.RequiredFeeInput(testutil.NewBatchWithCancel(t, spec), 4, nil, nil)
 		require.NoError(t, err)
 		require.Equal(t, spec.FeeInput, *f)
 	})
 
+	// AD-1306: F of batch N > 1 comes from the settlement of N-1 (a tag is data anyone can write)
 	t.Run("batch N > 1: the fee change of the settlement of N-1", func(t *testing.T) {
 		t.Parallel()
 
-		b, spec := twoFees(4)
-		lookup := fakeLookup{
-			spec.FeeInput.Hash: tagged(spec.FeeInput.Hash, 50, txbuilder.CancelTagScript(3)),
-			topUp.Hash:         tagged(topUp.Hash, 10, nil),
-		}
+		prev := testutil.NewBatchWithCancel(t, testutil.DefaultBatchSpec(t, 3))
+		settled := testutil.IndexerTx(prev.Tx, prev, 50)
+		change, ok := bitcointx.NextFeeChange(bitcointx.PreviousSettlement{Batch: prev, Tx: settled}, 3)
+		require.True(t, ok)
 
-		f, err := requiredFeeInput(b, 4, lookup)
+		spec := testutil.DefaultBatchSpec(t, 4)
+		spec.FeeInput = change
+		spec.ExtraFeeInputs = []wire.OutPoint{topUp}
+		b := testutil.NewBatchWithCancel(t, spec)
+		lookup := fakeLookup{change.Hash: settled, topUp.Hash: tagged(topUp.Hash, 10, nil)}
+
+		f, err := bitcointx.RequiredFeeInput(b, 4, lookup, &bitcointx.PreviousSettlement{Batch: prev, Tx: settled})
 		require.NoError(t, err)
-		require.Equal(t, spec.FeeInput, *f)
+		require.Equal(t, change, *f)
 
-		// the tag of another id is no settlement of N-1: F cannot be told
-		lookup[spec.FeeInput.Hash] = tagged(spec.FeeInput.Hash, 50, txbuilder.BatchTagScript(2))
-
-		f, err = requiredFeeInput(b, 4, lookup)
+		// the settlement of N-1 is not known: F cannot be told
+		f, err = bitcointx.RequiredFeeInput(b, 4, lookup, nil)
 		require.NoError(t, err)
 		require.Nil(t, f)
 	})
@@ -215,7 +220,7 @@ func TestRequiredFeeInput(t *testing.T) {
 			topUp.Hash:         tagged(topUp.Hash, 30, nil),
 		}
 
-		f, err := requiredFeeInput(b, 1, lookup)
+		f, err := bitcointx.RequiredFeeInput(b, 1, lookup, nil)
 		require.NoError(t, err)
 		require.Equal(t, spec.FeeInput, *f)
 
@@ -224,7 +229,7 @@ func TestRequiredFeeInput(t *testing.T) {
 		coinbase.Coinbase = true
 		lookup[topUp.Hash] = coinbase
 
-		f, err = requiredFeeInput(b, 1, lookup)
+		f, err = bitcointx.RequiredFeeInput(b, 1, lookup, nil)
 		require.NoError(t, err)
 		require.Equal(t, spec.FeeInput, *f)
 	})
@@ -234,21 +239,21 @@ func TestRequiredFeeInput(t *testing.T) {
 
 		b, _ := twoFees(4)
 
-		f, err := requiredFeeInput(b, 4, fakeLookup{})
+		f, err := bitcointx.RequiredFeeInput(b, 4, fakeLookup{}, nil)
 		require.NoError(t, err)
 		require.Nil(t, f)
 
 		// a fee input whose tx the indexer store fails to read: an error, the tx is looked at again
-		spec := testutil.DefaultBatchSpec(t, 4)
+		spec := testutil.DefaultBatchSpec(t, 1)
 		spec.ExtraFeeInputs = []wire.OutPoint{{Hash: brokenTxID, Index: 0}}
 
-		_, err = requiredFeeInput(testutil.NewBatchWithCancel(t, spec), 4, fakeLookup{
-			spec.FeeInput.Hash: tagged(spec.FeeInput.Hash, 50, txbuilder.CancelTagScript(3)),
-		})
+		_, err = bitcointx.RequiredFeeInput(testutil.NewBatchWithCancel(t, spec), 1, fakeLookup{
+			spec.FeeInput.Hash: tagged(spec.FeeInput.Hash, 50, nil),
+		}, nil)
 		require.Error(t, err)
 	})
 
-	t.Run("batch N > 1: two fee inputs from settlements of N-1", func(t *testing.T) {
+	t.Run("batch N > 1: the tag of a creator of a fee input decides nothing", func(t *testing.T) {
 		t.Parallel()
 
 		b, spec := twoFees(4)
@@ -257,8 +262,8 @@ func TestRequiredFeeInput(t *testing.T) {
 			topUp.Hash:         tagged(topUp.Hash, 50, txbuilder.CancelTagScript(3)),
 		}
 
-		// both cannot settle N-1 on one chain: not the batcher's choice, F cannot be told
-		f, err := requiredFeeInput(b, 4, lookup)
+		// without the settlement of N-1, F cannot be told, whatever the tags say
+		f, err := bitcointx.RequiredFeeInput(b, 4, lookup, nil)
 		require.NoError(t, err)
 		require.Nil(t, f)
 	})
@@ -594,12 +599,13 @@ func TestReceiverConflictingSpends(t *testing.T) {
 
 		f := newReceiverFixture(t)
 		topUp := wire.OutPoint{Hash: chainhash.Hash{0xfa}, Index: 0}
+		prev3 := newPreviousSettlement(t)
 		twoFees := testutil.DefaultBatchSpec(t, 4)
+		twoFees.FeeInput = prev3.change
 		twoFees.ExtraFeeInputs = []wire.OutPoint{topUp}
 		b := testutil.NewBatchWithCancel(t, twoFees)
 		f.expectRecord(b)
-		f.lookup[twoFees.FeeInput.Hash] = &indexer.Tx{TxID: twoFees.FeeInput.Hash, Height: 50,
-			Outputs: []indexer.TxOutput{{PkScript: txbuilder.BatchTagScript(3)}}}
+		prev3.settle(f) // F is the fee change of the settlement of batch 3
 		f.lookup[topUp.Hash] = &indexer.Tx{TxID: topUp.Hash, Height: 10}
 
 		require.Len(t, f.feed(spendOf(b, settleHeight, []wire.OutPoint{topUp}, testutil.Receiver(t, 40, 150_000))), 1)
@@ -1338,7 +1344,9 @@ func TestReceiverUnknownFVersionDeferred(t *testing.T) {
 	t.Parallel()
 
 	topUp := wire.OutPoint{Hash: chainhash.Hash{0xfa}, Index: 0}
+	prev3 := newPreviousSettlement(t)
 	spec := testutil.DefaultBatchSpec(t, 4)
+	spec.FeeInput = prev3.change
 	spec.ExtraFeeInputs = []wire.OutPoint{topUp}
 	skyb := wire.NewTxOut(0, txbuilder.BatchTagScript(4))
 
@@ -1409,9 +1417,8 @@ func TestReceiverUnknownFVersionDeferred(t *testing.T) {
 		tx := topUpOnly(b)
 		require.Empty(t, f.feed(tx))
 
-		// the indexer store now has the creators: F is the fee change of the settlement of batch 3
-		f.lookup[spec.FeeInput.Hash] = &indexer.Tx{TxID: spec.FeeInput.Hash, Height: 50,
-			Outputs: []indexer.TxOutput{{PkScript: txbuilder.CancelTagScript(3)}}}
+		// the oracle settled batch 3: F is its fee change
+		prev3.settle(f)
 		f.lookup[topUp.Hash] = &indexer.Tx{TxID: topUp.Hash, Height: 10}
 
 		require.Len(t, f.feed(tx), 1)
@@ -1431,13 +1438,14 @@ func TestReceiverUnknownFUntaggedSpendDeferred(t *testing.T) {
 	t.Parallel()
 
 	topUp := wire.OutPoint{Hash: chainhash.Hash{0xfa}, Index: 0}
+	prev3 := newPreviousSettlement(t)
 	spec := testutil.DefaultBatchSpec(t, 4)
+	spec.FeeInput = prev3.change
 	spec.ExtraFeeInputs = []wire.OutPoint{topUp}
 
 	// F becomes known: the fee change of the settlement of batch 3
 	learnF := func(f *receiverFixture) {
-		f.lookup[spec.FeeInput.Hash] = &indexer.Tx{TxID: spec.FeeInput.Hash, Height: 50,
-			Outputs: []indexer.TxOutput{{PkScript: txbuilder.CancelTagScript(3)}}}
+		prev3.settle(f)
 		f.lookup[topUp.Hash] = &indexer.Tx{TxID: topUp.Hash, Height: 10}
 	}
 

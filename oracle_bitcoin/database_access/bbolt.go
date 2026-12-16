@@ -107,3 +107,48 @@ func (bd *BBoltDatabase) ReplaceExpectedTx(old, replacement *core.BridgeExpected
 		return bucket.Put(replacement.DBKey(), data)
 	})
 }
+
+// GetSettledBatch returns the batch with the id that the oracle settled (its expected tx moved to the
+// processed ones, with its record) and the confirmed tx it claimed it with. It returns nil when there
+// is none: the batch is not settled, or it was settled before the oracle kept the record. It is what
+// the choice of the required fee input of the next batch is derived from.
+func (bd *BBoltDatabase) GetSettledBatch(chainID string, batchID uint64) (*core.SettledBatch, error) {
+	if !bd.SupportedChains[chainID] {
+		return nil, fmt.Errorf("unsupported chain: %s", chainID)
+	}
+
+	var expected *core.BridgeExpectedBitcoinTx
+
+	err := bd.DB.View(func(tx *bbolt.Tx) error {
+		bucket := tx.Bucket(cDatabaseaccess.ChainBucket(cDatabaseaccess.ProcessedExpectedTxsBucket, chainID))
+		if bucket == nil {
+			return nil
+		}
+
+		return bucket.ForEach(func(_, data []byte) error {
+			var row core.BridgeExpectedBitcoinTx
+			if err := json.Unmarshal(data, &row); err != nil {
+				return err
+			}
+
+			metadata, err := core.UnmarshalBtcMetadata[core.BatchExecutedBtcMetadata](row.Metadata)
+			if err != nil || metadata.BatchNonceID != batchID || row.IsInvalid {
+				return nil // not a batch, or another one
+			}
+
+			expected = &row
+
+			return nil
+		})
+	})
+	if err != nil || expected == nil {
+		return nil, err
+	}
+
+	processed, err := bd.GetProcessedTxByInnerActionTxHash(chainID, expected.Hash[:])
+	if err != nil || processed == nil {
+		return nil, err
+	}
+
+	return &core.SettledBatch{Expected: expected, Processed: processed}, nil
+}

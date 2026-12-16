@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/txbuilder"
@@ -96,25 +97,18 @@ func ClassifySettlement(tx *indexer.Tx, batch *wallet.Batch, id uint64, f *wire.
 		return NotSettlement
 	}
 
-	tags := ReadTags(tx)
-	bridge, fee := batch.Bridge.PkScript(), batch.Fee.PkScript()
-	payouts := payoutsOf(tx.Outputs, bridge, fee)
-	recorded := payoutsOf(wireOutputs(batch.Tx.TxOut), bridge, fee)
-	sameReceivers := maps.Equal(receiverSet(payouts), receiverSet(recorded))
-	// a consolidation record has no receivers: its SKYB versions pay none either, but an untagged
-	// tx that pays none is no payout of it
-	isVersion := tags.OnlyBatch(id) && sameReceivers
-	exactPayout := len(recorded) > 0 && sameReceivers
-	isCancel := tags.OnlyCancel(id) && len(payouts) == 0
+	form := versionFormOf(tx, batch, id)
+	payouts, recorded := form.payouts, form.recorded
+	exactPayout := len(recorded) > 0 && form.sameReceivers
 
 	switch {
 	case f == nil && SpendsAnyInput(tx, FeeInputs(batch)):
 		return UnknownRequired
 	case f == nil || !SpendsOutPoint(tx, *f):
 		return InputConflict
-	case isVersion:
+	case form.isVersion:
 		return SettledExecuted
-	case isCancel:
+	case form.isCancel:
 		return SettledCancelled
 	case exactPayout:
 		return SettledExecuted
@@ -125,17 +119,64 @@ func ClassifySettlement(tx *indexer.Tx, batch *wallet.Batch, id uint64, f *wire.
 	}
 }
 
-// IsExpectedSettlement reports whether tx settles the batch in the form the batcher itself produces:
-// b, cancel_b, or a tagged version or cancel. The other forms ClassifySettlement settles (an untagged
-// exact payout, a foreign spend) need the fee keys to have been used outside the batcher.
-func IsExpectedSettlement(tx *indexer.Tx, batch *wallet.Batch, id uint64, kind Settlement) bool {
+// versionForm tells whether a tx is a version of the record (the SKYB tag of id and the receivers of the
+// record) or a cancel of one (the SKYC tag of id and no receiver), and what it pays.
+type versionForm struct {
+	isVersion, isCancel, sameReceivers bool
+	payouts, recorded                  []indexer.TxOutput
+}
+
+func versionFormOf(tx *indexer.Tx, batch *wallet.Batch, id uint64) versionForm {
+	tags := ReadTags(tx)
+	bridge, fee := batch.Bridge.PkScript(), batch.Fee.PkScript()
+	form := versionForm{
+		payouts:  payoutsOf(tx.Outputs, bridge, fee),
+		recorded: payoutsOf(wireOutputs(batch.Tx.TxOut), bridge, fee),
+	}
+
+	form.sameReceivers = maps.Equal(receiverSet(form.payouts), receiverSet(form.recorded))
+	// a consolidation record has no receivers: its SKYB versions pay none either, but an untagged
+	// tx that pays none is no payout of it
+	form.isVersion = tags.OnlyBatch(id) && form.sameReceivers
+	form.isCancel = tags.OnlyCancel(id) && len(form.payouts) == 0
+
+	return form
+}
+
+// IsExpectedSettlement reports whether tx has the form of what the batcher itself produces for the
+// batch: b, cancel_b, or a tagged version or cancel of it. The other forms ClassifySettlement settles
+// (an untagged exact payout, a foreign spend) need the fee keys to have been used outside the batcher.
+// It says nothing about F: a tx that settled the batch has spent it already.
+func IsExpectedSettlement(tx *indexer.Tx, batch *wallet.Batch, id uint64) bool {
 	if tx.TxID == batch.TxHash() || (batch.Cancel != nil && tx.TxID == batch.Cancel.TxHash()) {
 		return true
 	}
 
-	tags := ReadTags(tx)
+	form := versionFormOf(tx, batch, id)
 
-	return (kind == SettledExecuted && tags.OnlyBatch(id)) || (kind == SettledCancelled && tags.OnlyCancel(id))
+	return form.isVersion || form.isCancel
+}
+
+// PreviousSettlement is the record of batch N-1 and the confirmed tx that settled it, what the choice of
+// F of batch N depends on. Never a tag alone: tags are plain data that anyone can write.
+type PreviousSettlement struct {
+	Batch *wallet.Batch
+	Tx    *indexer.Tx
+}
+
+// NextFeeChange is the fee change of the settlement of batch id that batch id+1 must spend: the
+// settling tx is b, cancel_b or a tagged version or cancel of the record (IsExpectedSettlement) and has
+// exactly one output to the fee script. ok is false for any other settling tx (an untagged payout, a
+// foreign spend, a tagged tx without a fee output or with two: none of them can be signed by the
+// batcher): the next batch then falls back to the oldest fee coin, see OldestFeeCoin.
+func NextFeeChange(prev PreviousSettlement, id uint64) (wire.OutPoint, bool) {
+	if !IsExpectedSettlement(prev.Tx, prev.Batch, id) {
+		return wire.OutPoint{}, false
+	}
+
+	i, ok := SettlementFeeChange(prev.Tx, id, prev.Batch.Fee.PkScript())
+
+	return wire.OutPoint{Hash: prev.Tx.TxID, Index: i}, ok
 }
 
 // TxLookup reads a stored tx of the indexer by txid (indexer.StorageHandler implements it).
@@ -220,20 +261,19 @@ func CompareOutPoints(a, b wire.OutPoint) int {
 
 // RequiredFeeInput tells which fee input of the record b (batch id) is F, the way the batcher chooses it:
 //   - a record with one fee input: that one, as every version spends F;
-//   - batch N > 1: the fee change of the tx that settled batch N-1 when that tx carries the SKYB or
-//     SKYC tag of N-1 and has one fee output (SettlementFeeChange): F is the fee input created by
-//     the only tx of the fee inputs that carries such a tag;
-//   - otherwise (no tagged creator, or one with two fee outputs; only when fallback is set, which is
-//     the case after the settlement of N-1 took an unexpected form) and batch 1: the oldest confirmed
-//     non-coinbase fee input of the record, see OldestFeeCoin.
+//   - batch N > 1: from the settlement of N-1 (prev): its fee change when NextFeeChange says so, otherwise
+//     the oldest non-coinbase fee input of the record, see OldestFeeCoin. F is never derived from a tag
+//     of a creator of a fee input: a tag is data anyone can write, so a coin sent by an attacker could
+//     be taken for the fee change. Without prev (the settlement of N-1 is not known) F is unknown;
+//   - batch 1: the oldest confirmed non-coinbase fee input of the record.
 //
-// It returns nil when F cannot be told (a tx is not in the indexer store, or two txs of the fee
-// inputs carry the tag of N-1). A nil F is safe: only liveness is lost. With F unknown only b and
-// cancel_b, matched by their exact txids, settle the batch. Any other tx that spends a fee input of b,
-// tagged or not, is deferred (UnknownRequired) and classified again once F is known: that input may
-// be F, and the fee inputs besides F (top-ups) may differ between versions, so a version that spends
-// only a top-up does not exclude one that spends F and pays the same receivers again.
-func RequiredFeeInput(b *wallet.Batch, id uint64, lookup TxLookup, fallback bool) (*wire.OutPoint, error) {
+// It returns nil when F cannot be told (a tx is not in the indexer store, the settlement of N-1 is not
+// known, or its fee change is not an input of the record). A nil F is safe: only liveness is lost. With F
+// unknown only b and cancel_b, matched by their exact txids, settle the batch. Any other tx that spends
+// a fee input of b, tagged or not, is deferred (UnknownRequired) and classified again once F is known:
+// that input may be F, and the fee inputs besides F (top-ups) may differ between versions, so a version
+// that spends only a top-up does not exclude one that spends F and pays the same receivers again.
+func RequiredFeeInput(b *wallet.Batch, id uint64, lookup TxLookup, prev *PreviousSettlement) (*wire.OutPoint, error) {
 	var fees []wire.OutPoint
 
 	for i, in := range b.Tx.TxIn {
@@ -250,7 +290,21 @@ func RequiredFeeInput(b *wallet.Batch, id uint64, lookup TxLookup, fallback bool
 		return nil, nil
 	}
 
-	creators := make([]*indexer.Tx, len(fees))
+	if id > 1 {
+		if prev == nil {
+			return nil, nil
+		}
+
+		if change, ok := NextFeeChange(*prev, id-1); ok {
+			if i := slices.Index(fees, change); i >= 0 {
+				return &fees[i], nil
+			}
+
+			return nil, nil
+		}
+	}
+
+	coins := make([]FeeCoin, len(fees))
 
 	for i, op := range fees {
 		tx, err := lookup.GetTx(op.Hash)
@@ -262,77 +316,14 @@ func RequiredFeeInput(b *wallet.Batch, id uint64, lookup TxLookup, fallback bool
 			return nil, fmt.Errorf("look up the tx of fee input %s: %w", op, err)
 		}
 
-		creators[i] = tx
+		coins[i] = FeeCoin{OutPoint: op, Height: tx.Height, Coinbase: tx.Coinbase}
 	}
 
-	oldest := func() *wire.OutPoint {
-		coins := make([]FeeCoin, len(fees))
-		for i, tx := range creators {
-			coins[i] = FeeCoin{OutPoint: fees[i], Height: tx.Height, Coinbase: tx.Coinbase}
-		}
-
-		if idx := OldestFeeCoin(coins); idx >= 0 {
-			return &fees[idx]
-		}
-
-		return nil
-	}
-
-	if id <= 1 {
-		return oldest(), nil
-	}
-
-	var tagged []int // indexes of the fee inputs whose creator carries a tag of id-1
-
-	for i, tx := range creators {
-		if ReadTags(tx).Has(id-1) && !tx.Coinbase {
-			tagged = append(tagged, i)
-		}
-	}
-
-	switch {
-	case len(tagged) == 0:
-		if fallback {
-			return oldest(), nil
-		}
-
-		return nil, nil
-	case len(tagged) > 1 && !allSameTx(creators, tagged):
-		return nil, nil // two candidates: not the batcher's choice
-	}
-
-	// one tagged tx; its fee change is F only when it is its only output to the fee script (the
-	// output that is the fee input is one of them)
-	first := tagged[0]
-	feeScript := b.Fee.PkScript()
-
-	var others int
-
-	for i, out := range creators[first].Outputs {
-		if bytes.Equal(out.PkScript, feeScript) && uint32(i) != fees[first].Index {
-			others++
-		}
-	}
-
-	if len(tagged) == 1 && others == 0 {
-		return &fees[first], nil
-	}
-
-	if fallback {
-		return oldest(), nil
+	if idx := OldestFeeCoin(coins); idx >= 0 {
+		return &fees[idx], nil
 	}
 
 	return nil, nil
-}
-
-func allSameTx(creators []*indexer.Tx, idxs []int) bool {
-	for _, i := range idxs[1:] {
-		if creators[i].TxID != creators[idxs[0]].TxID {
-			return false
-		}
-	}
-
-	return true
 }
 
 // FeeInputs are the fee group inputs of the record.

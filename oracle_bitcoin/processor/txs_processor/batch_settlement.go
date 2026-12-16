@@ -86,13 +86,6 @@ func (b *inFlightBatch) touchedBy(tx *indexer.Tx) bool {
 	return tx.TxID == b.expected.Hash || (b.batch != nil && spendsAnyInput(tx, b.batch.Tx.TxIn))
 }
 
-// requiredFeeInput tells which fee input of the record is F, the way the batcher chooses it, without the
-// fallback to the oldest fee input when the settlement of batch N-1 is not tagged (see
-// bitcointx.RequiredFeeInput).
-func requiredFeeInput(b *wallet.Batch, id uint64, lookup core.TxLookup) (*wire.OutPoint, error) {
-	return bitcointx.RequiredFeeInput(b, id, lookup, false)
-}
-
 // settlementOf classifies a confirmed tx against batch id, see bitcointx.ClassifySettlement.
 func settlementOf(tx *indexer.Tx, batch *wallet.Batch, id uint64, f *wire.OutPoint) settlement {
 	return bitcointx.ClassifySettlement(tx, batch, id, f)
