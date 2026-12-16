@@ -1,14 +1,13 @@
 package batcher
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 
+	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
 	"github.com/Ethernal-Tech/apex-bridge/telemetry"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/provider"
@@ -52,13 +51,20 @@ type settledCache struct {
 //
 // Runbook: fee UTXOs are never moved by hand. The batcher chains every batch through the fee change of
 // the previous one, so a transaction of the operators (or anyone) that spends a fee UTXO of the
-// bridge breaks that chain; the CRITICAL ALERT below means exactly that: a foreign spender of the
-// fee input. Stop, find the transaction, and top the fee address up with new UTXOs instead of
-// moving the ones that are there.
+// bridge breaks that chain. The CRITICAL ALERT below means exactly that: a spender of the fee input
+// that the batcher did not build. Batching recovers by itself (nextFeeInput), but both cases need a
+// quorum of the fee keys, so: investigate the compromise of the fee keys, rotate them, find the
+// transaction, and top the fee address up with new UTXOs instead of moving the ones that are there.
+//
+// The spender settles the batch when the oracle does (bitcointx.ClassifySettlement): b, cancel_b or a
+// tagged version or cancel, but also an untagged exact payout of the receivers, and a foreign spend of
+// the required fee input that pays none of them. The last two raise the CRITICAL ALERT (the fee keys
+// were used outside the batcher) and batching goes on; see nextFeeInput for the fee input then.
 //
 // It returns errBitcoinPreviousBatchNotIndexed while nothing spent the fee inputs yet (counting the
-// rounds and escalating when that lasts), and a critical alert when the spender is neither b,
-// cancel_b nor a transaction tagged with the batch id.
+// rounds and escalating when that lasts), and a hard stop with a critical alert when the spender does
+// not settle the batch for the oracle (it pays only some of the receivers, or spends no required fee
+// input): nothing is claimed for it, the batch is still in flight.
 func (bco *BitcoinChainOperations) resolvePreviousBatch(
 	ctx context.Context, chainID string, batchID uint64,
 ) (*previousBatch, error) {
@@ -112,40 +118,44 @@ func (bco *BitcoinChainOperations) resolvePreviousBatch(
 	delete(bco.unresolved, last.ID)
 	bco.mu.Unlock()
 
-	if !isSettlementOf(spender, previous, last.ID) {
-		telemetry.UpdateBatcherBitcoinSettlementUnexpected(chainID, last.ID)
-		bco.logger.Error("CRITICAL ALERT: the fee input of the previous Bitcoin batch was spent by a "+
-			"transaction that is neither its batch, its cancel nor tagged with its id",
-			"batchID", last.ID, "spender", spender.TxID.String(), "height", spender.Height)
-
-		return nil, fmt.Errorf("%w: batch %d, transaction %s", errBitcoinUnexpectedSettlement, last.ID, spender.TxID)
-	}
-
 	if spender.Height < 0 {
 		return nil, fmt.Errorf("transaction %s has height %d", spender.TxID, spender.Height)
 	}
 
-	feeScript := previous.Fee.PkScript() // the record's fee script, see isSettlementOf
-
-	var change *provider.Utxo
-
-	for i, out := range spender.Outputs {
-		if !bytes.Equal(out.PkScript, feeScript) {
-			continue
-		}
-
-		if change != nil {
-			return nil, fmt.Errorf("%w: %s has two fee outputs", errBitcoinUnexpectedSettlement, spender.TxID)
-		}
-
-		change = &provider.Utxo{
-			OutPoint: wire.OutPoint{Hash: spender.TxID, Index: uint32(i)},
-			Value:    out.Value, Confirmed: true, BlockHeight: spender.Height,
-		}
+	// the very classification the oracle settles the batch with, so that the batcher moves on exactly
+	// when the oracle sent its claim
+	required, err := bco.previousRequiredFeeInput(previous, last.ID)
+	if err != nil {
+		return nil, err
 	}
 
-	if change == nil {
-		return nil, fmt.Errorf("%w: %s has no fee output", errBitcoinUnexpectedSettlement, spender.TxID)
+	kind := bitcointx.ClassifySettlement(spender, previous, last.ID, required)
+	switch kind { //nolint:exhaustive
+	case bitcointx.SettledExecuted, bitcointx.SettledCancelled, bitcointx.SettledForeign:
+	default:
+		telemetry.UpdateBatcherBitcoinSettlementUnexpected(chainID, last.ID)
+		bco.logger.Error("CRITICAL ALERT: the fee input of the previous Bitcoin batch was spent by a "+
+			"transaction that does not settle it (it pays only some of its receivers, or it does not spend "+
+			"its required fee input): Bitcoin batching stops",
+			"batchID", last.ID, "spender", spender.TxID.String(), "height", spender.Height, "kind", kind.String())
+
+		return nil, fmt.Errorf("%w: batch %d, transaction %s: %s",
+			errBitcoinUnexpectedSettlement, last.ID, spender.TxID, kind)
+	}
+
+	if !bitcointx.IsExpectedSettlement(spender, previous, last.ID, kind) {
+		// the oracle settles it too (executed when it pays exactly the receivers, failed when it pays
+		// none of them), so batching goes on, but the fee keys were used outside the batcher
+		telemetry.UpdateBatcherBitcoinSettlementUnexpected(chainID, last.ID)
+		bco.logger.Error("CRITICAL ALERT: the previous Bitcoin batch was settled by a transaction that is neither "+
+			"its batch, its cancel nor a version of it tagged with its id; batching goes on, operators must "+
+			"investigate the compromise of the fee keys and rotate them (see the runbook)",
+			"batchID", last.ID, "spender", spender.TxID.String(), "height", spender.Height, "kind", kind.String())
+	}
+
+	change, err := bco.nextFeeInput(previous, recordFeeAddr, spender, last.ID)
+	if err != nil {
+		return nil, err
 	}
 
 	prev := &previousBatch{height: uint64(spender.Height), feeChange: change}
@@ -221,97 +231,76 @@ func (bco *BitcoinChainOperations) previousUnresolved(
 	return fmt.Errorf("%w: batch %d (%s)", errBitcoinPreviousBatchNotIndexed, prevID, prev.TxHash())
 }
 
-// isSettlementOf reports whether tx is a transaction Blade expects to settle the batch: the batch, its
-// cancel, or another version of it. A version carries the SKYB tag of the batch id and pays the same
-// receivers as the record Blade confirmed (the same scripts and amounts, in any order); a cancel
-// version carries the SKYC tag and pays no receiver. Outputs to the bridging address (change), to
-// the fee address (fee change), the anchor and the tag are not receivers. Anything else, a tag copied
-// by a transaction that pays someone else, is not a settlement.
+// previousRequiredFeeInput is F of the previous record, the fee input every version of it spends: the
+// one this batcher pinned when it built the record, else what the oracle derives from the chain (the
+// same shared function). nil when it cannot be told.
+func (bco *BitcoinChainOperations) previousRequiredFeeInput(
+	previous *btcwallet.Batch, id uint64,
+) (*wire.OutPoint, error) {
+	if pinned := bco.pinnedFeeInput(id); pinned != nil {
+		return pinned, nil
+	}
+
+	f, err := bitcointx.RequiredFeeInput(previous, id, bco.db, true)
+	if err != nil {
+		return nil, fmt.Errorf("required fee input of batch %d: %w", id, err)
+	}
+
+	return f, nil
+}
+
+// nextFeeInput is the fee input batch id+1 must spend, derived from the settling tx of batch id alone:
 //
-// This is a deliberate HARD STOP (agent/05 section 4 and 6.4): only a version with the same receivers
-// as the confirmed record is a normal settlement. A version with another receiver set (built from more
-// or fewer confirmed transactions), or a consolidation version of the same id, means Blade's accounting
-// of what was paid has diverged from the chain: the batcher raises the CRITICAL ALERT and stops, and an
-// operator must investigate. How the oracle treats such a batch belongs to the batch-failure task
-// (AD-1276).
-func isSettlementOf(tx *indexer.Tx, previous *btcwallet.Batch, id uint64) bool {
-	// the scripts of the record, not today's: the validator set may have changed since it was built
-	bridge, fee := previous.Bridge.PkScript(), previous.Fee.PkScript()
+//   - the settling tx carries the SKYB or SKYC tag of id and has exactly one output to the fee script
+//     (b, cancel_b and every version of it do): that output, the fee change;
+//   - any other settling tx (an untagged payout of the receivers, a foreign spend, or one with no fee
+//     output or two): the fee change is not trusted, and F is what batch 1 uses, the oldest confirmed
+//     non-coinbase UTXO of the fee address, as of the height H of the settling tx (never the later
+//     height of the batch being built, so every validator and every version of the batch derives the
+//     same coin from the indexer's confirmed view). The oracle looks at the creators of the fee inputs
+//     of the next record and picks the same (bitcointx.RequiredFeeInput).
+//
+// Runbook, the operator step for the second case: the fee keys were used outside the batcher. The
+// CRITICAL ALERT in resolvePreviousBatch is the signal: investigate how a quorum of fee keys signed a
+// transaction the batcher did not build, rotate the fee keys and top the fee address up with new UTXOs.
+// Recovery is automatic, the alert is not to be ignored.
+func (bco *BitcoinChainOperations) nextFeeInput(
+	previous *btcwallet.Batch, feeAddr string, spender *indexer.Tx, id uint64,
+) (*provider.Utxo, error) {
+	if i, ok := bitcointx.SettlementFeeChange(spender, id, previous.Fee.PkScript()); ok {
+		out := spender.Outputs[i]
 
-	if tx.TxID == previous.TxHash() || (previous.Cancel != nil && tx.TxID == previous.Cancel.TxHash()) {
-		return true
+		return &provider.Utxo{
+			OutPoint: wire.OutPoint{Hash: spender.TxID, Index: i},
+			Value:    out.Value, Confirmed: true, BlockHeight: spender.Height,
+		}, nil
 	}
 
-	var tagged, cancelTagged bool
+	utxos, err := bco.db.GetUTXOsByAddress(feeAddr, spender.Height)
+	if err != nil {
+		return nil, fmt.Errorf("get UTXOs of %s as of %d: %w", feeAddr, spender.Height, err)
+	}
 
-	for _, out := range tx.Outputs {
-		if tag, ok := txbuilder.ParseBatchTag(out.PkScript); ok && tag == id {
-			tagged = true
-		}
-
-		if tag, ok := txbuilder.ParseCancelTag(out.PkScript); ok && tag == id {
-			cancelTagged = true
+	coins := make([]bitcointx.FeeCoin, len(utxos))
+	for i, u := range utxos {
+		coins[i] = bitcointx.FeeCoin{
+			OutPoint: wire.OutPoint{Hash: u.TxID, Index: u.Vout}, Height: u.Height, Coinbase: u.Coinbase,
 		}
 	}
 
-	receivers := func(outputs []receiverOut) map[string]int {
-		set := map[string]int{}
-		for _, o := range outputs {
-			set[fmt.Sprintf("%x/%d", o.script, o.value)]++
-		}
-
-		return set
+	idx := bitcointx.OldestFeeCoin(coins)
+	if idx < 0 {
+		return nil, fmt.Errorf("%w: no non-coinbase fee UTXO as of %d to follow the settlement %s of batch %d",
+			txbuilder.ErrFeePoolInsufficient, spender.Height, spender.TxID, id)
 	}
 
-	got := make([]receiverOut, 0, len(tx.Outputs))
+	bco.logger.Warn("the settlement of the previous Bitcoin batch has no single tagged fee change: "+
+		"the oldest fee UTXO as of its height is the required fee input of the next batch",
+		"batchID", id, "spender", spender.TxID.String(), "feeInput", coins[idx].OutPoint.String())
 
-	for _, out := range tx.Outputs {
-		got = append(got, receiverOut{out.PkScript, out.Value})
-	}
-
-	switch {
-	case tagged:
-		recorded := make([]receiverOut, 0, len(previous.Tx.TxOut))
-		for _, out := range previous.Tx.TxOut {
-			recorded = append(recorded, receiverOut{out.PkScript, out.Value})
-		}
-
-		return maps.Equal(receivers(payoutsOf(got, bridge, fee)), receivers(payoutsOf(recorded, bridge, fee)))
-	case cancelTagged:
-		return len(payoutsOf(got, bridge, fee)) == 0
-	default:
-		return false
-	}
-}
-
-type receiverOut struct {
-	script []byte
-	value  int64
-}
-
-// payoutsOf are the outputs that are neither change to the bridge, change to the fee address, the
-// anchor nor a tag: the receivers.
-func payoutsOf(outs []receiverOut, bridge, fee []byte) []receiverOut {
-	var out []receiverOut
-
-	for _, o := range outs {
-		if bytes.Equal(o.script, bridge) || bytes.Equal(o.script, fee) ||
-			bytes.Equal(o.script, txbuilder.AnchorScript()) {
-			continue
-		}
-
-		if _, ok := txbuilder.ParseBatchTag(o.script); ok {
-			continue
-		}
-
-		if _, ok := txbuilder.ParseCancelTag(o.script); ok {
-			continue
-		}
-
-		out = append(out, o)
-	}
-
-	return out
+	return &provider.Utxo{
+		OutPoint: coins[idx].OutPoint, Value: utxos[idx].Value, Confirmed: true, BlockHeight: utxos[idx].Height,
+	}, nil
 }
 
 // findSettlement returns the confirmed transaction that spent a fee input of the batch, nil when none
@@ -481,17 +470,12 @@ func (bco *BitcoinChainOperations) requiredFeeInput(
 				errBitcoinRequiredFeeInputMissing, prev.feeChange.OutPoint)
 		}
 	} else {
-		idx = -1
-
+		coins := make([]bitcointx.FeeCoin, len(feeUtxos))
 		for i, u := range feeUtxos {
-			if coinbase[u.OutPoint] {
-				continue
-			}
-
-			if idx < 0 || oldestFirst(u, feeUtxos[idx]) < 0 {
-				idx = i
-			}
+			coins[i] = bitcointx.FeeCoin{OutPoint: u.OutPoint, Height: u.BlockHeight, Coinbase: coinbase[u.OutPoint]}
 		}
+
+		idx = bitcointx.OldestFeeCoin(coins)
 
 		if idx < 0 {
 			return provider.Utxo{}, nil, fmt.Errorf("%w: the fee address has only coinbase UTXOs",
@@ -507,28 +491,8 @@ func (bco *BitcoinChainOperations) requiredFeeInput(
 			return c
 		}
 
-		return compareOutPoints(a.OutPoint, b.OutPoint)
+		return bitcointx.CompareOutPoints(a.OutPoint, b.OutPoint)
 	})
 
 	return required, others, nil
-}
-
-func oldestFirst(a, b provider.Utxo) int {
-	if c := cmp.Compare(a.BlockHeight, b.BlockHeight); c != 0 {
-		return c
-	}
-
-	return compareOutPoints(a.OutPoint, b.OutPoint)
-}
-
-// compareOutPoints orders outpoints as the library does: by the txid as displayed (the bytes of
-// the hash, reversed), then by index.
-func compareOutPoints(a, b wire.OutPoint) int {
-	for i := len(a.Hash) - 1; i >= 0; i-- {
-		if c := cmp.Compare(a.Hash[i], b.Hash[i]); c != 0 {
-			return c
-		}
-	}
-
-	return cmp.Compare(a.Index, b.Index)
 }

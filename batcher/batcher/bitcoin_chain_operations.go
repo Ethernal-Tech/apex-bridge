@@ -391,7 +391,7 @@ func largestUtxos(utxos []provider.Utxo, n int) []provider.Utxo {
 			return c
 		}
 
-		return compareOutPoints(a.OutPoint, b.OutPoint)
+		return bitcointx.CompareOutPoints(a.OutPoint, b.OutPoint)
 	})
 
 	return sorted[:min(n, len(sorted))]
