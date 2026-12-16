@@ -123,7 +123,7 @@ func (bco *BitcoinChainOperations) resolvePreviousBatch(
 
 	// the very classification the oracle settles the batch with, so that the batcher moves on exactly
 	// when the oracle sent its claim
-	required, err := bco.previousRequiredFeeInput(previous, last.ID)
+	required, err := bco.previousRequiredFeeInput(previous, last.ID, spender)
 	if err != nil {
 		return nil, err
 	}
@@ -133,8 +133,8 @@ func (bco *BitcoinChainOperations) resolvePreviousBatch(
 	switch kind { //nolint:exhaustive
 	case bitcointx.SettledExecuted, bitcointx.SettledCancelled, bitcointx.SettledForeign:
 	case bitcointx.UnknownRequired:
-		// F of the previous record cannot be told (after a restart, with several fee inputs): the oracle
-		// defers this spend too, so the batcher waits for it with the unresolved alert, nothing is guessed
+		// not even the candidates for F of the previous record can be listed (see previousRequiredFeeInput):
+		// the batcher waits for them with the unresolved alert, nothing is guessed
 		return nil, bco.previousUnresolved(chainID, last.ID, previous, fmt.Errorf(
 			"%w: batch %d: %s spends a fee input of it but its required fee input cannot be told",
 			errBitcoinPreviousBatchNotIndexed, last.ID, spender.TxID))
@@ -249,12 +249,21 @@ func (bco *BitcoinChainOperations) previousUnresolved(
 }
 
 // previousRequiredFeeInput is F of the previous record, the fee input every version of it spends: the
-// one this batcher pinned when it built the record, else what can be derived from the record alone
-// (one fee input, or batch 1). For another batch the oracle derives it from the settlement of the batch
-// before, which this batcher does not have: after a restart it is nil, and a spend of a fee input of the
-// record other than b and cancel_b waits (UnknownRequired) until the batcher builds the next batch.
+// one this batcher pinned when it built the record, else what can be derived from the record alone (one
+// fee input, or batch 1).
+//
+// For a batch N > 1 that this batcher did not build (after a restart, or a validator that was down) F
+// depends on the settlement of the batch before, whose record the batcher cannot get (the bridge gives
+// the last batch's record only). It still has the candidates for F (bitcointx.FeeInputCandidates: the
+// oldest fee input and the fee change of a tagged settlement, F is one of them) and the spender found
+// through the fee inputs: the spender counts as spending F when it spends a candidate, else the first
+// candidate stands for F (so the spend is an input conflict). The oracle settled the batch before the
+// bridge moved on to this one, so the batcher only follows it: what it must get right is the spender
+// and the F of the next batch, and both come from the spender (nextFeeInput), not from this choice. When
+// the candidates cannot be listed (a creator is not in the indexer store yet), F is nil and the spend
+// waits (UnknownRequired) until it is.
 func (bco *BitcoinChainOperations) previousRequiredFeeInput(
-	previous *btcwallet.Batch, id uint64,
+	previous *btcwallet.Batch, id uint64, spender *indexer.Tx,
 ) (*wire.OutPoint, error) {
 	if pinned := bco.pinnedFeeInput(id); pinned != nil {
 		return pinned, nil
@@ -265,7 +274,26 @@ func (bco *BitcoinChainOperations) previousRequiredFeeInput(
 		return nil, fmt.Errorf("required fee input of batch %d: %w", id, err)
 	}
 
-	return f, nil
+	if f != nil {
+		return f, nil
+	}
+
+	candidates, err := bitcointx.FeeInputCandidates(previous, id, bco.db)
+	if err != nil {
+		return nil, fmt.Errorf("fee input candidates of batch %d: %w", id, err)
+	}
+
+	for _, c := range candidates {
+		if bitcointx.SpendsOutPoint(spender, c) {
+			return &c, nil
+		}
+	}
+
+	if len(candidates) > 0 {
+		return &candidates[0], nil
+	}
+
+	return nil, nil
 }
 
 // nextFeeInput is the fee input batch id+1 must spend, derived from the settling tx of batch id and

@@ -275,13 +275,15 @@ func (bco *BitcoinChainOperations) GenerateBatchTransaction(
 
 	required, others, err := bco.requiredFeeInput(prev, feeUtxos, feeCoinbase, bco.pinnedFeeInput(batchNonceID))
 	if errors.Is(err, errBitcoinRequiredFeeInputMissing) {
-		// F is not among the fee UTXOs as of H: spent after the settlement (by the fee keys) or at another
-		// fee address (rotation). Every round derives the same coin, so the batch is never built.
+		// F (the pinned oldest coin of batch 1, the fee change of the previous batch, or the oldest fee coin
+		// after an unexpected settlement) is not among the fee UTXOs as of H: spent after the settlement,
+		// or at another fee address (rotation). Every round derives the same coin, so the batch is never
+		// built.
 		telemetry.UpdateBatcherBitcoinRequiredFeeInputMissing(destinationChain, batchNonceID)
 		bco.alertOnce("feeInputMissing", batchNonceID, "CRITICAL ALERT: the fee input that Bitcoin batch must "+
-			"spend is not in the fee UTXO set (it was spent after the settlement of the previous batch, or "+
-			"the fee address changed): the batch cannot be built until an upgrade, see the runbook "+
-			"(nextFeeInput)", "batchID", batchNonceID, "err", err)
+			"spend is not in the fee UTXO set as of its reference height (it was spent by a transaction that is "+
+			"not the batch, or the fee address changed): the batch cannot be built until an upgrade, see the "+
+			"runbook (nextFeeInput)", "batchID", batchNonceID, "err", err)
 	}
 
 	if err != nil {

@@ -199,6 +199,7 @@ func TestBitcoinGenerate_UnexpectedSettlementIsCritical(t *testing.T) {
 		}
 
 		if tag != nil {
+			tx.AddTxOut(wire.NewTxOut(txbuilder.AnchorValue, txbuilder.AnchorScript()))
 			tx.AddTxOut(wire.NewTxOut(0, tag))
 		}
 
@@ -914,6 +915,7 @@ func TestBitcoinGenerate_RecoversAfterForeignSettlement(t *testing.T) {
 			}
 
 			if tc.tag != nil {
+				tx.AddTxOut(wire.NewTxOut(txbuilder.AnchorValue, txbuilder.AnchorScript()))
 				tx.AddTxOut(wire.NewTxOut(0, tc.tag))
 			}
 
