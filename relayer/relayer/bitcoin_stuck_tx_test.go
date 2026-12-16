@@ -912,6 +912,8 @@ func TestSubmissionStorePutKeepsTheRoutineState(t *testing.T) {
 	require.False(t, rig.get().CancelStarted)
 }
 
+// AD-1277 review round 1: regression tests for the findings fixed after the first review (retry of
+// the same height, SendTx lock, rebuild on fee growth, already-in-chain stop, checkChild guards).
 func TestStuckTxTransientErrorRetriesTheSameHeight(t *testing.T) {
 	node := newFakeStuckNode(200_000)
 	rig := newStuckRig(t, node)
