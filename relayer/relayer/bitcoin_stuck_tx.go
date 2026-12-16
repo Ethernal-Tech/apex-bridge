@@ -562,6 +562,10 @@ func (r *stuckTxRoutine) cancelPhase(
 	}
 
 	if cancelStatus.State == provider.TxStateMempool {
+		// cancel_b waits in the mempool: it gets a CPFP child like b did, and the child is sent
+		// again when the node lost it
+		r.boostCancel(ctx, sub, cancel)
+
 		return
 	}
 
@@ -599,6 +603,34 @@ func (r *stuckTxRoutine) cancelPhase(
 
 		r.incomplete = true
 	}
+}
+
+// boostCancel makes sure a cancel_b that sits in the mempool has a child at the current target
+// rate (the same rules as the boost of b: capped, rebuilt on a rate rise or growing fees).
+func (r *stuckTxRoutine) boostCancel(ctx context.Context, sub *BitcoinSubmission, cancel *wire.MsgTx) {
+	parent, err := batchParent(sub, true)
+	if err != nil {
+		r.logger.Warn("stuck tx - no boost for cancel_b", "batchID", sub.BatchID, "err", err)
+
+		return
+	}
+
+	own := ""
+	if sub.CancelBoost != nil {
+		own = sub.CancelBoost.TxID
+	}
+
+	total, foreign, _, found, err := r.childrenFees(ctx, cancel.TxHash(), own)
+	if err != nil {
+		r.logger.Warn("stuck tx - mempool entry of cancel_b not readable", "err", err)
+
+		r.incomplete = true
+
+		return
+	}
+
+	// without an entry of cancel_b the child goes as a package with it
+	r.driveChild(ctx, sub, slotCancel, parent, cancel, found, total, foreign, 0, 0)
 }
 
 func (r *stuckTxRoutine) cancelPackage(
@@ -646,8 +678,8 @@ func (r *stuckTxRoutine) driveChild(
 	}
 
 	parentRate := parent.Fee * 1000 / int64(parent.VSize)
-	if kind == slotBoost && target <= parentRate {
-		r.logger.Debug("stuck tx - the batch already pays the target rate, no boost", "batchID", sub.BatchID,
+	if (kind == slotBoost || parentInMempool) && target <= parentRate {
+		r.logger.Debug("stuck tx - the parent already pays the target rate, no child", "batchID", sub.BatchID,
 			"target", target, "batchRate", parentRate)
 
 		return

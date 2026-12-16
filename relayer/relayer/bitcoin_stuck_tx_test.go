@@ -512,6 +512,8 @@ func TestStuckTxCancelsAtCancelHeightAndStopsRebroadcastingB(t *testing.T) {
 
 	n := len(node.broadcasts)
 
+	node.estimate = 0.001 // cancel_b already pays the market rate: no child for it
+
 	rig.step(hSubmit + 7)
 	require.Len(t, node.broadcasts, n, "cancel_b is in the mempool, b is not rebroadcast")
 
@@ -1387,4 +1389,65 @@ func TestStuckTxRetriesOfOneHeightAreBounded(t *testing.T) {
 	require.Equal(t, last, rig.r.poll(ctx, last))
 	require.Len(t, node.broadcasts, maxSameHeightRetries)
 	require.Contains(t, rig.logs.String(), "giving up on this height")
+}
+
+// AD-1277 Codex round 1: a cancel_b that waits in the mempool is fee-bumped like b.
+func TestStuckTxCancelInTheMempoolIsBoostedAndRebuilt(t *testing.T) {
+	node := newFakeStuckNode(2_000_000)
+	rig := newStuckRig(t, node)
+	rig.r.cfg.MaxBoostFeeSats = 1_000_000
+	rig.put(rig.fx.submission(t, 1, true, hSubmit))
+	node.addToMempool(rig.fx.cancel, rig.fx.cancelFe)
+
+	node.estimate = 20
+
+	rig.step(hSubmit + 6)
+
+	first := rig.get().CancelBoost
+	require.NotNil(t, first, "cancel_b is in the mempool and still gets a child")
+	require.True(t, first.Accepted)
+	require.Len(t, node.broadcasts, 1)
+	require.Equal(t, wire.NewOutPoint(ptr(rig.fx.cancel.TxHash()), 1), &node.broadcasts[0].TxIn[0].PreviousOutPoint,
+		"the child spends the anchor of cancel_b")
+	require.Empty(t, node.packages, "cancel_b is known: the child goes alone")
+
+	// the child sits on cancel_b; the same rate does nothing
+	node.mempool[rig.fx.cancel.TxHash()].SpentBy = []chainhash.Hash{node.broadcasts[0].TxHash()}
+	node.mempool[node.broadcasts[0].TxHash()].ModifiedFee = first.FeeSats
+
+	rig.step(hSubmit + 7)
+	require.Len(t, node.broadcasts, 1)
+
+	// the market rises 10%: a new child replaces it and out-pays it
+	node.estimate = 22
+
+	rig.step(hSubmit + 8)
+
+	second := rig.get().CancelBoost
+	require.NotEqual(t, first.TxID, second.TxID)
+	require.Len(t, node.broadcasts, 2)
+	require.GreaterOrEqual(t, second.FeeSats, first.FeeSats+int64(vsizeOf(node.broadcasts[1])))
+
+	// the node loses the child: the same one is sent again
+	delete(node.mempool, node.broadcasts[1].TxHash())
+	node.mempool[rig.fx.cancel.TxHash()].SpentBy = nil
+
+	rig.step(hSubmit + 9)
+	require.Len(t, node.broadcasts, 3)
+	require.Equal(t, node.broadcasts[1].TxHash(), node.broadcasts[2].TxHash())
+	require.Equal(t, second.TxID, rig.get().CancelBoost.TxID)
+}
+
+func TestStuckTxCancelInTheMempoolRespectsTheCap(t *testing.T) {
+	node := newFakeStuckNode(2_000_000)
+	rig := newStuckRig(t, node)
+	rig.r.cfg.MaxBoostFeeSats = 100
+	rig.put(rig.fx.submission(t, 1, true, hSubmit))
+	node.addToMempool(rig.fx.cancel, rig.fx.cancelFe)
+
+	rig.step(hSubmit + 6)
+
+	require.Empty(t, node.broadcasts)
+	require.Nil(t, rig.get().CancelBoost)
+	require.Contains(t, rig.logs.String(), "more than the configured maximum")
 }
