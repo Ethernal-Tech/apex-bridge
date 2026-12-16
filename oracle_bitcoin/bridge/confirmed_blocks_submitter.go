@@ -29,7 +29,7 @@ type ConfirmedBlocksSubmitterImpl struct {
 	logger          hclog.Logger
 }
 
-var _ oracleCommon.ConfirmedBlocksSubmitter = (*ConfirmedBlocksSubmitterImpl)(nil)
+var _ bitcoinCore.ConfirmedBlocksSubmitter = (*ConfirmedBlocksSubmitterImpl)(nil)
 
 func NewConfirmedBlocksSubmitter(
 	bridgeSubmitter oracleCommon.BridgeBlocksSubmitter,
@@ -68,21 +68,26 @@ func NewConfirmedBlocksSubmitter(
 	}, nil
 }
 
+// Start runs the submitter on its own goroutine until ctx is done.
 func (bs *ConfirmedBlocksSubmitterImpl) Start(ctx context.Context) {
+	go bs.Run(ctx)
+}
+
+// Run submits the confirmed blocks on every tick until ctx is done. It returns after the submission
+// in progress, if any, has ended.
+func (bs *ConfirmedBlocksSubmitterImpl) Run(ctx context.Context) {
 	waitTime := time.Millisecond * time.Duration(bs.appConfig.Bridge.SubmitConfig.ConfirmedBlocksSubmitTime)
 
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(waitTime):
-				if err := bs.execute(); err != nil {
-					bs.logger.Error("error while executing", "chainID", bs.chainID, "err", err)
-				}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(waitTime):
+			if err := bs.execute(); err != nil {
+				bs.logger.Error("error while executing", "chainID", bs.chainID, "err", err)
 			}
 		}
-	}()
+	}
 }
 
 func (bs *ConfirmedBlocksSubmitterImpl) execute() error {

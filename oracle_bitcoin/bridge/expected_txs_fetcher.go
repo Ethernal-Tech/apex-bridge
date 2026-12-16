@@ -20,6 +20,8 @@ type ExpectedTxsFetcherImpl struct {
 	appConfig         *oCore.AppConfig
 	db                core.BridgeExpectedBitcoinTxsDB
 	logger            hclog.Logger
+	// after is time.After; tests replace it
+	after func(time.Duration) <-chan time.Time
 }
 
 var _ oCore.ExpectedTxsFetcher = (*ExpectedTxsFetcherImpl)(nil)
@@ -37,6 +39,7 @@ func NewExpectedTxsFetcher(
 		appConfig:         appConfig,
 		db:                db,
 		logger:            logger,
+		after:             time.After,
 	}
 }
 
@@ -47,7 +50,12 @@ func (f *ExpectedTxsFetcherImpl) Start() {
 		select {
 		case <-f.ctx.Done():
 			return
-		case <-time.After(TickTimeMs * time.Millisecond):
+		case <-f.after(TickTimeMs * time.Millisecond):
+			// both cases may be ready at once: a stopped oracle fetches nothing more
+			if f.ctx.Err() != nil {
+				return
+			}
+
 			err := f.fetchData()
 			if err != nil {
 				f.logger.Error("error while fetching data", "err", err)
