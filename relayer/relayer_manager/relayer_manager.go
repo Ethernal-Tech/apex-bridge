@@ -137,6 +137,12 @@ func (rm *RelayerManagerImpl) Start() error {
 		rm.goWorker(func() { r.Start(ctx) })
 	}
 
+	for _, ops := range rm.operations {
+		if runner, ok := ops.(core.Runner); ok {
+			rm.goWorker(func() { runner.Run(ctx) })
+		}
+	}
+
 	if rm.telemetry.IsEnabled() {
 		rm.goWorker(func() { rm.telemetryWorker.Start(ctx) })
 	}

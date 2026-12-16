@@ -28,6 +28,7 @@ var (
 	_ core.ChainOperations = (*BitcoinChainOperations)(nil)
 	_ core.BalanceReporter = (*BitcoinChainOperations)(nil)
 	_ io.Closer            = (*BitcoinChainOperations)(nil)
+	_ core.Runner          = (*BitcoinChainOperations)(nil)
 )
 
 // balanceCacheTTL is how long GetRelayerBalance reuses its last answer. bitcoind's GetUtxos is a
@@ -55,6 +56,12 @@ type BitcoinChainOperations struct {
 
 	closeMu sync.RWMutex
 	closed  bool
+
+	// stuck is the stuck-transaction routine; nil for operations built without a node client.
+	stuck *stuckTxRoutine
+	// runCancel ends the routine and runWG waits for it; both are guarded by closeMu.
+	runCancel context.CancelFunc
+	runWG     sync.WaitGroup
 
 	balanceMu  sync.Mutex
 	balance    *big.Int
@@ -100,12 +107,12 @@ func NewBitcoinChainOperations(
 		return nil, fmt.Errorf("failed to create secrets manager: %w", err)
 	}
 
-	key, err := bitcointx.LoadRelayerBitcoinKey(secretsManager, chainConfig.ChainID)
+	signer, err := bitcointx.LoadRelayerSigner(secretsManager, chainConfig.ChainID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load relayer bitcoin key: %w", err)
 	}
 
-	address, err := bitcointx.RelayerAddress(key, network)
+	address, err := bitcointx.RelayerAddress(signer.Key(), network)
 	if err != nil {
 		return nil, err
 	}
@@ -130,6 +137,8 @@ func NewBitcoinChainOperations(
 		logger:         logger,
 		balanceTTL:     balanceCacheTTL,
 		now:            time.Now,
+		stuck: newStuckTxRoutine(chainConfig.ChainID, primary, store, signer, address,
+			config.StuckTx, config.FeeRate, logger),
 	}, nil
 }
 
@@ -137,7 +146,7 @@ func NewBitcoinChainOperations(
 // the endpoint is never logged other than through NodeRPC.String.
 func newBitcoindProvider(
 	rpc bitcointx.NodeRPC, network btccommon.Network, logger hclog.Logger,
-) (provider.ITxProvider, error) {
+) (*provider.BitcoindClient, error) {
 	return provider.NewBitcoindClient(provider.BitcoindConfig{
 		URL:        rpc.URL,
 		User:       rpc.User,
@@ -186,18 +195,55 @@ func (o *BitcoinChainOperations) GetRelayerBalance(ctx context.Context) (*big.In
 	return new(big.Int).Set(wei), nil
 }
 
-// Close waits for a SendTx in flight, then releases the submission store. A later SendTx
-// returns errBitcoinRelayerClosed. The wait relies on the providers' own request timeouts (the
-// relayer manager cancels the context first, which ends the requests as well).
+// Run implements core.Runner: it runs the stuck-transaction routine (rebroadcast, boost,
+// cancel) until ctx ends or Close is called, and returns after the routine has stopped.
+func (o *BitcoinChainOperations) Run(ctx context.Context) {
+	o.closeMu.Lock()
+
+	if o.closed || o.stuck == nil || o.runCancel != nil {
+		o.closeMu.Unlock()
+
+		return
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	o.runCancel = cancel
+
+	o.runWG.Add(1)
+	o.closeMu.Unlock()
+
+	defer o.runWG.Done()
+	defer cancel()
+
+	o.stuck.run(runCtx)
+}
+
+// Close stops the stuck-transaction routine and waits for it and for a SendTx in flight, then
+// releases the submission store. A later SendTx returns errBitcoinRelayerClosed. The wait relies
+// on the providers' own request timeouts (the relayer manager cancels the context first, which
+// ends the requests as well).
 func (o *BitcoinChainOperations) Close() error {
 	o.closeMu.Lock()
-	defer o.closeMu.Unlock()
 
 	if o.closed {
+		o.closeMu.Unlock()
+
 		return nil
 	}
 
 	o.closed = true
+
+	if o.runCancel != nil {
+		o.runCancel()
+	}
+
+	o.closeMu.Unlock()
+
+	// the routine reads the store: it must be gone before the store is closed
+	o.runWG.Wait()
+
+	o.closeMu.Lock()
+	defer o.closeMu.Unlock()
 
 	return o.store.Close()
 }
@@ -233,7 +279,9 @@ func (o *BitcoinChainOperations) SendTx(
 		return fmt.Errorf("failed to assemble batch tx: %w", err)
 	}
 
-	submission := &BitcoinSubmission{BatchID: data.ID, TxID: signed.TxHash().String()}
+	submission := &BitcoinSubmission{
+		BatchID: data.ID, TxID: signed.TxHash().String(), BatchRecord: data.RawTransaction,
+	}
 
 	if submission.RawTx, err = serializeTx(signed); err != nil {
 		return err

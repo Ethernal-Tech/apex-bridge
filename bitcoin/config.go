@@ -83,6 +83,11 @@ const (
 	DefaultCancelAfterBlocks = uint32(6)
 	MaxCancelAfterBlocks     = uint32(144)
 
+	// DefaultStuckTxPollSeconds is how often the relayer asks its node for the tip (the
+	// stuck-transaction routine acts only when the height changes).
+	DefaultStuckTxPollSeconds = uint32(30)
+	MaxStuckTxPollSeconds     = uint32(600)
+
 	// FeePercentile is the fixed percentile of the block fee rates the base fee rate is built from
 	// (P75 in the library). It is not configurable.
 	FeePercentile = 75
@@ -224,7 +229,10 @@ type StuckTx struct {
 	// child. LOCAL. Default 3; must be below CancelAfterBlocks.
 	BoostAfterBlocks uint32 `json:"boostAfterBlocks"`
 	// CancelAfterBlocks: txbuilder.BatchParams.CancelAfterBlocks; it is part of the nLockTime of
-	// the cancel transaction, so it is IDENTICAL. 1..144, default 6.
+	// the cancel transaction, so it is IDENTICAL. 1..144, default 6. The batcher and the relayer
+	// read this one field, so the block at which the relayer broadcasts cancel_b
+	// (H_submit + CancelAfterBlocks) and the lock time the validators signed
+	// (H_b + CancelAfterBlocks) cannot drift apart.
 	CancelAfterBlocks uint32 `json:"cancelAfterBlocks"`
 	// MaxBoostFeeRateSatPerKvB is the highest target fee rate of a boost
 	// (txbuilder.ChildParams.TargetFeeRate). LOCAL. REQUIRED, at most 10,000,000.
@@ -232,6 +240,9 @@ type StuckTx struct {
 	// MaxBoostFeeSats is the most a boost may pay (txbuilder.ChildParams.MaxFee, required there).
 	// LOCAL. REQUIRED, above zero.
 	MaxBoostFeeSats int64 `json:"maxBoostFeeSats"`
+	// PollIntervalSeconds is how often the relayer polls its node's tip. LOCAL. 1..600,
+	// default 30.
+	PollIntervalSeconds uint32 `json:"pollIntervalSeconds"`
 }
 
 // NewBitcoinChainConfig parses the ChainSpecific JSON, fills the defaults and validates it.
@@ -307,6 +318,10 @@ func (config *BitcoinChainConfig) ApplyDefaults() {
 
 	if config.StuckTx.CancelAfterBlocks == 0 {
 		config.StuckTx.CancelAfterBlocks = DefaultCancelAfterBlocks
+	}
+
+	if config.StuckTx.PollIntervalSeconds == 0 {
+		config.StuckTx.PollIntervalSeconds = DefaultStuckTxPollSeconds
 	}
 }
 
@@ -511,6 +526,8 @@ func (s StuckTx) validate() error {
 		return errors.New("stuckTx.maxBoostFeeSats is required")
 	case s.MaxBoostFeeSats > MaxBoostFeeSatsLimit:
 		return fmt.Errorf("stuckTx.maxBoostFeeSats %d is above %d", s.MaxBoostFeeSats, MaxBoostFeeSatsLimit)
+	case s.PollIntervalSeconds < 1 || s.PollIntervalSeconds > MaxStuckTxPollSeconds:
+		return fmt.Errorf("stuckTx.pollIntervalSeconds %d is not in [1, %d]", s.PollIntervalSeconds, MaxStuckTxPollSeconds)
 	}
 
 	return nil

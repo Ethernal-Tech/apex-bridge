@@ -22,7 +22,7 @@ unit-test: check-go
 # Builds Bitcoin batches from the UTXOs a real regtest bitcoind produced and has the node check them.
 # Needs bitcoind (Bitcoin Core >= 29): set BITCOIND_BINARY or put it in PATH.
 bitcoin-regtest-test: check-go
-	go test -tags "testenv integration" -count=1 -run Integration -timeout 10m ./batcher/batcher/
+	go test -tags "testenv integration" -count=1 -run Integration -timeout 10m ./batcher/batcher/ ./relayer/relayer/
 
 .PHONY: check-lint
 check-lint:

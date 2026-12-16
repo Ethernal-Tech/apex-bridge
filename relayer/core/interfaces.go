@@ -27,6 +27,12 @@ type BalanceReporter interface {
 	GetRelayerBalance(ctx context.Context) (*big.Int, error)
 }
 
+// Runner is optionally implemented by ChainOperations that have a background routine (the
+// Bitcoin stuck-transaction routine). Run blocks until ctx ends.
+type Runner interface {
+	Run(ctx context.Context)
+}
+
 type BatchIDDB interface {
 	AddLastSubmittedBatchID(chainID string, batchID *big.Int) error
 	GetLastSubmittedBatchID(chainID string) (*big.Int, error)
