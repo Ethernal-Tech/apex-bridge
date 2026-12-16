@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 
+	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
 	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
@@ -270,7 +271,7 @@ func (c *classifier) required(b *inFlightBatch) error {
 		lookup = c.r.txLookup
 	}
 
-	f, err := requiredFeeInput(b.batch, b.id, lookup)
+	f, err := bitcointx.RequiredFeeInput(b.batch, b.id, lookup, true)
 	if err != nil {
 		return err
 	}
@@ -288,7 +289,7 @@ func (c *classifier) required(b *inFlightBatch) error {
 // kindOf classifies tx against b. A batch stored without its record is matched by txid and tag.
 func (c *classifier) kindOf(tx *indexer.Tx, b *inFlightBatch) (settlement, error) {
 	if b.batch == nil {
-		if tx.TxID == b.expected.Hash && readTags(tx).onlyBatch(b.id) {
+		if tx.TxID == b.expected.Hash && readTags(tx).OnlyBatch(b.id) {
 			return settledExecuted, nil
 		}
 
@@ -316,7 +317,7 @@ func (c *classifier) settle(
 
 	if b.batch == nil && kind != settledExecuted {
 		// an expected tx without its record: the txid is the batch's, the tag is another id
-		c.batchMismatch(txHash, readTags(tx).first(), "an expected batch has the same txid and another batch id")
+		c.batchMismatch(txHash, readTags(tx).First(), "an expected batch has the same txid and another batch id")
 
 		return btcTx, outcomeIgnored, nil
 	}
@@ -412,7 +413,7 @@ func (c *classifier) classifyControlledSpend(
 
 	tags := readTags(tx)
 
-	if !tags.any() {
+	if !tags.Any() {
 		if spendsBridge {
 			c.unknownSpend(tx, txHash, false, 0)
 
@@ -428,7 +429,7 @@ func (c *classifier) classifyControlledSpend(
 		return btcTx, outcomeIgnored, nil
 	}
 
-	batchID, isCancel, ok := tags.single()
+	batchID, isCancel, ok := tags.Single()
 	if !ok {
 		c.tagMismatch(txHash, tags, "more than one batch or cancel tag")
 
@@ -655,7 +656,7 @@ func (c *classifier) tagMismatch(txHash string, tags txTags, reason string) {
 	c.alert(true, telemetry.BitcoinAlertBatchTagMismatch,
 		"a spend of bridge or fee UTXOs carries a batch or cancel tag but settles no in-flight batch, "+
 			"nothing is claimed",
-		"txHash", txHash, "batchTags", tags.batch, "cancelTags", tags.cancel, "reason", reason)
+		"txHash", txHash, "batchTags", tags.Batch, "cancelTags", tags.Cancel, "reason", reason)
 }
 
 // doubleSettlement is the alert for a second, different settlement of one batch. On one chain the
