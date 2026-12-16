@@ -3,6 +3,7 @@ package batcher
 import (
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"testing"
 
@@ -685,5 +686,58 @@ func Test_allocateInputsForConsolidation(t *testing.T) {
 			{Address: "addr1", AddressIndex: 0, UtxoCount: 30, Utxos: getUtxos(30)},
 			{Address: "addr2", AddressIndex: 1, UtxoCount: 20, Utxos: getUtxos(20)},
 		}, alloc)
+	})
+}
+
+func Test_selectCollateralUtxo(t *testing.T) {
+	token := cardanowallet.NewToken("34", "dju")
+
+	large := cardanowallet.Utxo{Hash: "bb", Index: 1, Amount: 50_000_000}
+	dust := cardanowallet.Utxo{Hash: "aa", Index: 0, Amount: 1_000_000}
+	withTokens := cardanowallet.Utxo{
+		Hash: "cc", Index: 0, Amount: 90_000_000,
+		Tokens: []cardanowallet.TokenAmount{cardanowallet.NewTokenAmount(token, 1)},
+	}
+
+	t.Run("no utxos", func(t *testing.T) {
+		_, ok := selectCollateralUtxo(nil)
+		require.False(t, ok)
+	})
+
+	t.Run("only utxos with tokens", func(t *testing.T) {
+		_, ok := selectCollateralUtxo([]cardanowallet.Utxo{withTokens})
+		require.False(t, ok)
+	})
+
+	t.Run("dust sent after the largest utxo is not selected", func(t *testing.T) {
+		for i, utxos := range [][]cardanowallet.Utxo{
+			{large, dust, withTokens},
+			{dust, withTokens, large},
+			{withTokens, dust, large},
+		} {
+			t.Run(fmt.Sprintf("order %d", i), func(t *testing.T) {
+				selected, ok := selectCollateralUtxo(utxos)
+				require.True(t, ok)
+				require.Equal(t, large, selected)
+			})
+		}
+	})
+
+	// a and b tie with large on amount and win on the smaller hash, then b wins on the smaller index
+	t.Run("equal amounts select the same utxo in any order", func(t *testing.T) {
+		a := cardanowallet.Utxo{Hash: "aa", Index: 2, Amount: 50_000_000}
+		b := cardanowallet.Utxo{Hash: "aa", Index: 1, Amount: 50_000_000}
+
+		for i, utxos := range [][]cardanowallet.Utxo{
+			{large, a, b},
+			{b, large, a},
+			{a, b, large},
+		} {
+			t.Run(fmt.Sprintf("order %d", i), func(t *testing.T) {
+				selected, ok := selectCollateralUtxo(utxos)
+				require.True(t, ok)
+				require.Equal(t, b, selected)
+			})
+		}
 	})
 }
