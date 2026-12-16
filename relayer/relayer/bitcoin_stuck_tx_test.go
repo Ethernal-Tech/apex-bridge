@@ -1479,3 +1479,132 @@ func TestStuckTxAcceptedBatchWithUnknownHSubmitIsAdoptedEvenIfTheNodeLostIt(t *t
 	require.True(t, rig.get().CancelStarted)
 	require.Equal(t, rig.fx.cancel.TxHash(), node.broadcasts[len(node.broadcasts)-1].TxHash())
 }
+
+// AD-1277 Codex round 3: an adequate child of another relayer is not outbid.
+func foreignChildOn(node *fakeStuckNode, parent *wire.MsgTx, parentFee int64, parentVSize int, childFee int64) {
+	other := chainhash.Hash(sha256.Sum256([]byte("foreign relayer child")))
+
+	const childVSize = 150
+
+	e := node.mempool[parent.TxHash()]
+	e.SpentBy = []chainhash.Hash{other}
+	e.DescendantFee = parentFee + childFee
+	e.DescendantSize = int64(parentVSize + childVSize)
+
+	node.mempool[other] = &provider.MempoolEntry{BaseFee: childFee, ModifiedFee: childFee}
+}
+
+func TestStuckTxAdequateForeignChildIsNotReplaced(t *testing.T) {
+	for _, kind := range []string{"b", "cancel_b"} {
+		node := newFakeStuckNode(2_000_000)
+		rig := newStuckRig(t, node)
+		rig.r.cfg.MaxBoostFeeSats = 1_000_000
+		rig.put(rig.fx.submission(t, 1, true, hSubmit))
+
+		node.estimate = 50 // 50,000 sat/kvB
+
+		var (
+			parent *txbuilder.Parent
+			err    error
+			height = hSubmit + 3
+		)
+
+		if kind == "b" {
+			node.addToMempool(rig.fx.b, rig.fx.bFee)
+
+			parent, err = txbuilder.BatchParent(rig.fx.batch)
+		} else {
+			node.addToMempool(rig.fx.cancel, rig.fx.cancelFe)
+
+			parent, err = txbuilder.CancelParent(rig.fx.batch)
+			height = hSubmit + 6
+		}
+
+		require.NoError(t, err)
+
+		// the foreign child lifts the package to 60 sat/vB, above the target of 50
+		tx := rig.fx.b
+		if kind != "b" {
+			tx = rig.fx.cancel
+		}
+
+		foreignChildOn(node, tx, parent.Fee, parent.VSize, 60*int64(parent.VSize+150)-parent.Fee)
+
+		rig.step(height)
+
+		require.Empty(t, node.broadcasts, kind)
+		require.Empty(t, node.packages, kind)
+		require.Nil(t, rig.get().Boost, kind)
+		require.Nil(t, rig.get().CancelBoost, kind)
+	}
+}
+
+func TestStuckTxInadequateForeignChildIsOutbid(t *testing.T) {
+	for _, kind := range []string{"b", "cancel_b"} {
+		node := newFakeStuckNode(2_000_000)
+		rig := newStuckRig(t, node)
+		rig.r.cfg.MaxBoostFeeSats = 1_000_000
+		rig.put(rig.fx.submission(t, 1, true, hSubmit))
+
+		node.estimate = 50
+
+		var (
+			parent *txbuilder.Parent
+			err    error
+			height = hSubmit + 3
+			tx     = rig.fx.b
+		)
+
+		if kind == "b" {
+			node.addToMempool(rig.fx.b, rig.fx.bFee)
+
+			parent, err = txbuilder.BatchParent(rig.fx.batch)
+		} else {
+			node.addToMempool(rig.fx.cancel, rig.fx.cancelFe)
+
+			parent, err = txbuilder.CancelParent(rig.fx.batch)
+			height, tx = hSubmit+6, rig.fx.cancel
+		}
+
+		require.NoError(t, err)
+
+		// the foreign child only lifts the package to 10 sat/vB, below the target of 50
+		foreignFee := 10*int64(parent.VSize+150) - parent.Fee
+		foreignChildOn(node, tx, parent.Fee, parent.VSize, foreignFee)
+
+		rig.step(height)
+
+		require.Len(t, node.broadcasts, 1, kind)
+
+		boost := rig.get().Boost
+		if kind != "b" {
+			boost = rig.get().CancelBoost
+		}
+
+		require.NotNil(t, boost, kind)
+		require.GreaterOrEqual(t, boost.FeeSats, foreignFee+int64(vsizeOf(node.broadcasts[0])), "out-pays the foreign child")
+	}
+}
+
+func TestStuckTxEvictedOwnChildIsResentWhenThePackageWithoutItIsBelowTheTarget(t *testing.T) {
+	node := newFakeStuckNode(2_000_000)
+	rig := newStuckRig(t, node)
+	rig.put(rig.fx.submission(t, 1, true, hSubmit))
+	node.addToMempool(rig.fx.b, rig.fx.bFee)
+
+	rig.step(hSubmit + 3)
+	require.Len(t, node.broadcasts, 1)
+
+	// the node lost our child: b alone is below the target again
+	parent, err := txbuilder.BatchParent(rig.fx.batch)
+	require.NoError(t, err)
+
+	delete(node.mempool, node.broadcasts[0].TxHash())
+
+	e := node.mempool[rig.fx.b.TxHash()]
+	e.SpentBy, e.DescendantFee, e.DescendantSize = nil, parent.Fee, int64(parent.VSize)
+
+	rig.step(hSubmit + 4)
+	require.Len(t, node.broadcasts, 2)
+	require.Equal(t, node.broadcasts[0].TxHash(), node.broadcasts[1].TxHash())
+}

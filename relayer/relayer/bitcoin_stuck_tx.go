@@ -477,8 +477,8 @@ func (r *stuckTxRoutine) boostPhase(
 	}
 
 	var (
-		sibling, foreign int64
-		found            bool
+		sibling, foreign, pkgRate int64
+		found                     bool
 	)
 
 	if inMempool {
@@ -487,7 +487,7 @@ func (r *stuckTxRoutine) boostPhase(
 			own = sub.Boost.TxID
 		}
 
-		if sibling, foreign, _, found, err = r.childrenFees(ctx, b.TxHash(), own); err != nil {
+		if sibling, foreign, _, pkgRate, found, err = r.childrenFees(ctx, b.TxHash(), own); err != nil {
 			r.logger.Warn("stuck tx - mempool entry of the batch not readable", "err", err)
 
 			r.incomplete = true
@@ -498,24 +498,25 @@ func (r *stuckTxRoutine) boostPhase(
 
 	// the child goes alone only to a b the node really has in its mempool; otherwise it goes as a
 	// package with b, which the node refuses harmlessly when b is mined or its inputs are gone
-	r.driveChild(ctx, sub, slotBoost, parent, b, inMempool && found, sibling, foreign, 0, height)
+	r.driveChild(ctx, sub, slotBoost, parent, b, inMempool && found, sibling, foreign, 0, pkgRate, height)
 }
 
 // childrenFees returns the fee all unconfirmed children of txid pay (total: a new child has to
 // out-pay every one of them, our own earlier boost included, BIP125 rules 3 and 4), the part of it
 // that is not the child ownID (foreign: what the rebuild trigger compares), the fee of txid together
-// with all its descendants, and whether the node has txid in its mempool. Fees are the modified
+// with all its descendants, the package rate of txid and its descendants in sat/kvB (0 when the node
+// does not say), and whether the node has txid in its mempool. Fees are the modified
 // fees, the ones the replacement rules count.
 func (r *stuckTxRoutine) childrenFees(
 	ctx context.Context, txid chainhash.Hash, ownID string,
-) (total, foreign, withDescendants int64, found bool, err error) {
+) (total, foreign, withDescendants, pkgRate int64, found bool, err error) {
 	entry, err := r.node.GetMempoolEntry(ctx, txid)
 	if errors.Is(err, provider.ErrNotFound) {
-		return 0, 0, 0, false, nil
+		return 0, 0, 0, 0, false, nil
 	}
 
 	if err != nil {
-		return 0, 0, 0, false, err
+		return 0, 0, 0, 0, false, err
 	}
 
 	for _, child := range entry.SpentBy {
@@ -525,7 +526,7 @@ func (r *stuckTxRoutine) childrenFees(
 		}
 
 		if err != nil {
-			return 0, 0, 0, false, err
+			return 0, 0, 0, 0, false, err
 		}
 
 		total += ce.ModifiedFee
@@ -535,7 +536,12 @@ func (r *stuckTxRoutine) childrenFees(
 		}
 	}
 
-	return total, foreign, entry.DescendantFee, true, nil
+	// the rate of b with everything that hangs on it, whoever's children these are
+	if entry.DescendantSize > 0 {
+		pkgRate = entry.DescendantFee * 1000 / entry.DescendantSize
+	}
+
+	return total, foreign, entry.DescendantFee, pkgRate, true, nil
 }
 
 // cancelPhase broadcasts cancel_b every block until it is mined; b is not rebroadcast any more.
@@ -623,7 +629,7 @@ func (r *stuckTxRoutine) boostCancel(ctx context.Context, sub *BitcoinSubmission
 		own = sub.CancelBoost.TxID
 	}
 
-	total, foreign, _, found, err := r.childrenFees(ctx, cancel.TxHash(), own)
+	total, foreign, _, pkgRate, found, err := r.childrenFees(ctx, cancel.TxHash(), own)
 	if err != nil {
 		r.logger.Warn("stuck tx - mempool entry of cancel_b not readable", "err", err)
 
@@ -633,7 +639,7 @@ func (r *stuckTxRoutine) boostCancel(ctx context.Context, sub *BitcoinSubmission
 	}
 
 	// without an entry of cancel_b the child goes as a package with it
-	r.driveChild(ctx, sub, slotCancel, parent, cancel, found, total, foreign, 0, 0)
+	r.driveChild(ctx, sub, slotCancel, parent, cancel, found, total, foreign, 0, pkgRate, 0)
 }
 
 func (r *stuckTxRoutine) cancelPackage(
@@ -649,7 +655,7 @@ func (r *stuckTxRoutine) cancelPackage(
 	var replaced int64
 
 	if bStatus.State == provider.TxStateMempool {
-		if _, _, replaced, _, err = r.childrenFees(ctx, b.TxHash(), ""); err != nil {
+		if _, _, replaced, _, _, err = r.childrenFees(ctx, b.TxHash(), ""); err != nil {
 			r.logger.Warn("stuck tx - mempool entry of the batch not readable", "err", err)
 
 			r.incomplete = true
@@ -658,7 +664,7 @@ func (r *stuckTxRoutine) cancelPackage(
 		}
 	}
 
-	r.driveChild(ctx, sub, slotCancel, parent, cancel, false, 0, 0, replaced, 0)
+	r.driveChild(ctx, sub, slotCancel, parent, cancel, false, 0, 0, replaced, 0, 0)
 }
 
 // driveChild builds (or reuses), stores and sends the child of kind. A stored child is sent
@@ -667,7 +673,7 @@ func (r *stuckTxRoutine) cancelPackage(
 // second child for the same situation, and a changed situation is never stuck behind an old one.
 func (r *stuckTxRoutine) driveChild(
 	ctx context.Context, sub *BitcoinSubmission, kind slot, parent *txbuilder.Parent, signedParent *wire.MsgTx,
-	parentInMempool bool, siblingFee, foreignFee, replacedFee, height int64,
+	parentInMempool bool, siblingFee, foreignFee, replacedFee, pkgRate, height int64,
 ) {
 	prev := kind.get(sub)
 
@@ -676,6 +682,15 @@ func (r *stuckTxRoutine) driveChild(
 		r.logger.Warn("stuck tx - no target rate", "err", err)
 
 		r.incomplete = true
+
+		return
+	}
+
+	// the parent with what already hangs on it (a foreign relayer's child, our own) pays the target:
+	// nothing to build or replace, or the relayers would outbid each other up to the cap
+	if parentInMempool && pkgRate >= target {
+		r.logger.Debug("stuck tx - the package already pays the target rate, no child", "batchID", sub.BatchID,
+			"kind", kind.String(), "target", target, "packageRate", pkgRate)
 
 		return
 	}
