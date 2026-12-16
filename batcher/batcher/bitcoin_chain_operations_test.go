@@ -99,6 +99,23 @@ func (e *btcEnv) settle(store *fakeBtcStore, tx *wire.MsgTx, height int64) {
 	}
 
 	store.addTx(tx.TxHash(), height, spends, scripts, values)
+
+	// the node reports the output every input spends: the scripts of the fee and the bridging coins
+	added := store.txs[tx.TxHash()]
+	for i, in := range added.Inputs {
+		for _, u := range store.utxos {
+			if u.txid != in.TxID || u.vout != in.Vout {
+				continue
+			}
+
+			script := e.scripts.Bridge.PkScript()
+			if u.addr == e.feeAddr {
+				script = e.scripts.Fee.PkScript()
+			}
+
+			added.Inputs[i].Prevout = &indexer.TxOutput{Value: u.value, PkScript: script}
+		}
+	}
 }
 
 // settledPrevious builds batch 1, settles it (its b, or its cancel) at the height and returns the

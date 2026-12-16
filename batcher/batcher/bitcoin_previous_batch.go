@@ -26,9 +26,10 @@ type previousBatch struct {
 	feeChange *provider.Utxo
 }
 
-// settledCache is the settlement of batch id, kept because it is confirmed history: the lookup
-// (a binary search over UTXO sets) runs once, and later rounds only check with one GetTx that the
-// settling transaction is still confirmed at the same height (a reorg below its height drops it).
+// settledCache is the settlement of batch id, kept because it is confirmed history: the classification
+// and the choice of the next fee input run once. Later rounds check that the settling transaction is
+// still confirmed in the same block (a reorg drops it) and, with findSettlement, that no other
+// transaction has spent a fee input of the record meanwhile.
 type settledCache struct {
 	id      uint64
 	spender chainhash.Hash
@@ -40,6 +41,11 @@ type settledCache struct {
 }
 
 // resolvePreviousBatch finds the transaction that settled batch N-1 in the confirmed view.
+//
+// The bridge creates batch N only after batch N-1 was executed or failed by the claims of the oracle
+// (Claims.sol shouldCreateBatch returns false while the current batch block is set, and the block is
+// cleared by the BEC or BEFC of the batch), so the previous batch is already settled for the oracle when
+// this runs: the batcher follows that settlement, it does not decide it.
 //
 // Blade only knows the record it confirmed; the chain may have settled the batch with another
 // version of it (another H or fee rate, hence another txid, but the same required fee input, see
@@ -94,13 +100,25 @@ func (bco *BitcoinChainOperations) resolvePreviousBatch(
 		return nil, fmt.Errorf("decode the previous batch record: %w", err)
 	}
 
-	if prev := bco.cachedSettlement(last.ID); prev != nil {
-		return prev, nil
-	}
-
 	recordFeeAddr, err := previous.Fee.Address(bco.network)
 	if err != nil {
 		return nil, fmt.Errorf("fee address of the previous record: %w", err)
+	}
+
+	if prev := bco.cachedSettlement(last.ID); prev != nil {
+		// a cached spender is confirmed history, but another tx may have spent a fee input of the record
+		// since (one that was not indexed yet when the cache was filled): look again, and on any difference
+		// drop the cache and resolve from scratch, which ends in the conflict hard stop
+		again, err := bco.findSettlement(previous, recordFeeAddr)
+		if err == nil && again != nil && again.TxID == bco.cachedSpender() {
+			return prev, nil
+		}
+
+		bco.dropSettlementCache()
+
+		if errors.Is(err, errBitcoinPreviousBatchConflict) {
+			return nil, err
+		}
 	}
 
 	spender, err := bco.findSettlement(previous, recordFeeAddr)
@@ -182,6 +200,23 @@ func (bco *BitcoinChainOperations) resolvePreviousBatch(
 	bco.mu.Unlock()
 
 	return prev, nil
+}
+
+func (bco *BitcoinChainOperations) cachedSpender() chainhash.Hash {
+	bco.mu.Lock()
+	defer bco.mu.Unlock()
+
+	if bco.settled == nil {
+		return chainhash.Hash{}
+	}
+
+	return bco.settled.spender
+}
+
+func (bco *BitcoinChainOperations) dropSettlementCache() {
+	bco.mu.Lock()
+	bco.settled = nil
+	bco.mu.Unlock()
 }
 
 // cachedSettlement returns the cached settlement of batch id when its transaction is still confirmed

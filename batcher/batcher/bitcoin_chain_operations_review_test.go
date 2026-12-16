@@ -405,7 +405,10 @@ func TestBitcoinGenerate_SettlementIsCached(t *testing.T) {
 
 	_, err = btcGenerate(ops, env.simpleTxs()[1:], 2)
 	require.NoError(t, err)
-	require.Equal(t, 2, lookups()-before, "only the two UTXO reads of the selection: no search")
+	require.NotNil(t, ops.settled, "the classification and the fee input are cached")
+	// the spender is looked for again every round (a second spender of a fee input must be seen), so the
+	// reads are more than the two of the selection, but the cache is kept
+	require.Greater(t, lookups()-before, 2)
 
 	// a reorg removes the settling transaction: the cache is dropped and the lookup runs again
 	delete(store.txs, first.TxHash())

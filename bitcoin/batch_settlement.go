@@ -190,18 +190,25 @@ func IsExpectedSettlement(tx *indexer.Tx, batch *wallet.Batch, id uint64) bool {
 		}
 	}
 
-	// everything else is a receiver (payoutsOf), and a version pays exactly the receivers of the record
-	return anchors == 1 && tags == 1 && bridgeOuts <= 1 && feeOuts == 1 &&
-		len(tx.Outputs) == anchors+tags+bridgeOuts+feeOuts+len(form.payouts)
+	// every other output is a receiver (payoutsOf), and a version pays exactly the receivers of the record
+	return anchors == 1 && tags == 1 && bridgeOuts <= 1 && feeOuts == 1
+}
+
+// spendsFeeCoin reports whether tx spends a coin of the fee address: the settlement of a batch spends its
+// required fee input, so a tx that only copied a tag does not, unless the fee keys signed it.
+func spendsFeeCoin(tx *indexer.Tx, feeScript []byte) bool {
+	return slices.ContainsFunc(tx.Inputs, func(in indexer.TxInput) bool {
+		return in.Prevout != nil && bytes.Equal(in.Prevout.PkScript, feeScript)
+	})
 }
 
 // FeeInputCandidates are the fee inputs of the record b (batch id) that can be its required fee input F:
 // the oldest non-coinbase one (the batch 1 rule and the fallback after an unexpected settlement), and the
-// ones whose creator carries a tag of id-1 and has no other fee output (the fee change of a genuine
-// settlement of id-1). F is always one of them. It is for a batcher that cannot derive F (it has not
-// built the record, and the record of id-2 is not available to it): the oracle, which settled id-1,
-// decides what is a settlement, the batcher only needs to find which tx it was. nil when a creator is not
-// in the indexer store.
+// ones whose creator carries a tag of id-1, spends a coin of the fee address itself (a genuine settlement
+// spends its F) and has no other fee output (the fee change of a genuine settlement of id-1). F is always
+// one of them. It is for a batcher that cannot derive F (it has not built the record, and the record of
+// id-2 is not available to it): the oracle, which settled id-1, decides what is a settlement, the batcher
+// only needs to find which tx it was. nil when a creator is not in the indexer store.
 func FeeInputCandidates(b *wallet.Batch, id uint64, lookup TxLookup) ([]wire.OutPoint, error) {
 	var fees []wire.OutPoint
 
@@ -237,7 +244,8 @@ func FeeInputCandidates(b *wallet.Batch, id uint64, lookup TxLookup) ([]wire.Out
 	feeScript := b.Fee.PkScript()
 
 	for i, tx := range creators {
-		if id <= 1 || tx.Coinbase || !ReadTags(tx).Has(id-1) || slices.Contains(result, fees[i]) {
+		if id <= 1 || tx.Coinbase || !ReadTags(tx).Has(id-1) || slices.Contains(result, fees[i]) ||
+			!spendsFeeCoin(tx, feeScript) {
 			continue
 		}
 
