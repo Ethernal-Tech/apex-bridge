@@ -144,8 +144,16 @@ func versionFormOf(tx *indexer.Tx, batch *wallet.Batch, id uint64) versionForm {
 }
 
 // IsExpectedSettlement reports whether tx has the form of what the batcher itself produces for the
-// batch: b, cancel_b, or a tagged version or cancel of it. The other forms ClassifySettlement settles
-// (an untagged exact payout, a foreign spend) need the fee keys to have been used outside the batcher.
+// batch: b, cancel_b by txid, or an exact tagged version or cancel of it. The other forms
+// ClassifySettlement settles (an untagged exact payout, a foreign spend) need the fee keys to have been
+// used outside the batcher, and so does a tx that carries the right tag but not the shape the library
+// builds, so it is not "expected" either (an oversized anchor that anyone can sweep, one more output):
+//
+//   - exactly one tag, SKYB of id with the receivers of the record, or SKYC of id and no receiver;
+//   - exactly one anchor output, of AnchorValue;
+//   - at most one output to the bridge script (change), exactly one to the fee script (fee change);
+//   - no other output than those and the receivers.
+//
 // It says nothing about F: a tx that settled the batch has spent it already.
 func IsExpectedSettlement(tx *indexer.Tx, batch *wallet.Batch, id uint64) bool {
 	if tx.TxID == batch.TxHash() || (batch.Cancel != nil && tx.TxID == batch.Cancel.TxHash()) {
@@ -153,8 +161,100 @@ func IsExpectedSettlement(tx *indexer.Tx, batch *wallet.Batch, id uint64) bool {
 	}
 
 	form := versionFormOf(tx, batch, id)
+	if !form.isVersion && !form.isCancel {
+		return false
+	}
 
-	return form.isVersion || form.isCancel
+	bridge, fee := batch.Bridge.PkScript(), batch.Fee.PkScript()
+
+	var anchors, bridgeOuts, feeOuts, tags int
+
+	for _, out := range tx.Outputs {
+		switch {
+		case txbuilder.IsAnchorScript(out.PkScript):
+			if out.Value != txbuilder.AnchorValue {
+				return false
+			}
+
+			anchors++
+		case bytes.Equal(out.PkScript, bridge):
+			bridgeOuts++
+		case bytes.Equal(out.PkScript, fee):
+			feeOuts++
+		default:
+			if _, ok := txbuilder.ParseBatchTag(out.PkScript); ok {
+				tags++
+			} else if _, ok := txbuilder.ParseCancelTag(out.PkScript); ok {
+				tags++
+			}
+		}
+	}
+
+	// everything else is a receiver (payoutsOf), and a version pays exactly the receivers of the record
+	return anchors == 1 && tags == 1 && bridgeOuts <= 1 && feeOuts == 1 &&
+		len(tx.Outputs) == anchors+tags+bridgeOuts+feeOuts+len(form.payouts)
+}
+
+// FeeInputCandidates are the fee inputs of the record b (batch id) that can be its required fee input F:
+// the oldest non-coinbase one (the batch 1 rule and the fallback after an unexpected settlement), and the
+// ones whose creator carries a tag of id-1 and has no other fee output (the fee change of a genuine
+// settlement of id-1). F is always one of them. It is for a batcher that cannot derive F (it has not
+// built the record, and the record of id-2 is not available to it): the oracle, which settled id-1,
+// decides what is a settlement, the batcher only needs to find which tx it was. nil when a creator is not
+// in the indexer store.
+func FeeInputCandidates(b *wallet.Batch, id uint64, lookup TxLookup) ([]wire.OutPoint, error) {
+	var fees []wire.OutPoint
+
+	for i, in := range b.Tx.TxIn {
+		if b.Groups[i] == wallet.GroupFee {
+			fees = append(fees, in.PreviousOutPoint)
+		}
+	}
+
+	coins := make([]FeeCoin, len(fees))
+	creators := make([]*indexer.Tx, len(fees))
+
+	for i, op := range fees {
+		tx, err := lookup.GetTx(op.Hash)
+		if errors.Is(err, indexer.ErrNotFound) {
+			return nil, nil
+		}
+
+		if err != nil {
+			return nil, fmt.Errorf("look up the tx of fee input %s: %w", op, err)
+		}
+
+		creators[i] = tx
+		coins[i] = FeeCoin{OutPoint: op, Height: tx.Height, Coinbase: tx.Coinbase}
+	}
+
+	var result []wire.OutPoint
+
+	if idx := OldestFeeCoin(coins); idx >= 0 {
+		result = append(result, fees[idx])
+	}
+
+	feeScript := b.Fee.PkScript()
+
+	for i, tx := range creators {
+		if id <= 1 || tx.Coinbase || !ReadTags(tx).Has(id-1) || slices.Contains(result, fees[i]) {
+			continue
+		}
+
+		var others int
+
+		for j, out := range tx.Outputs {
+			if bytes.Equal(out.PkScript, feeScript) && uint32(j) != fees[i].Index {
+				others++
+			}
+		}
+
+		if others == 0 {
+			result = append(result, fees[i])
+		}
+	}
+
+	return result, nil
 }
 
 // PreviousSettlement is the record of batch N-1 and the confirmed tx that settled it, what the choice of
