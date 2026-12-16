@@ -57,6 +57,11 @@ type BitcoinChainOperations struct {
 	closeMu sync.RWMutex
 	closed  bool
 
+	// submitMu is held by SendTx from the moment it reads the previous record until the
+	// broadcast is recorded, and by the stuck-tx routine around its re-check of the record and
+	// its send: a batch cannot be replaced between the routine's check and its broadcast.
+	submitMu sync.Mutex
+
 	// stuck is the stuck-transaction routine; nil for operations built without a node client.
 	stuck *stuckTxRoutine
 	// runCancel ends the routine and runWG waits for it; both are guarded by closeMu.
@@ -112,7 +117,7 @@ func NewBitcoinChainOperations(
 		return nil, fmt.Errorf("failed to load relayer bitcoin key: %w", err)
 	}
 
-	address, err := bitcointx.RelayerAddress(signer.Key(), network)
+	address, err := signer.Address(network)
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +132,7 @@ func NewBitcoinChainOperations(
 		return nil, err
 	}
 
-	return &BitcoinChainOperations{
+	ops := &BitcoinChainOperations{
 		chainID:        chainConfig.ChainID,
 		provider:       primary,
 		fallbacks:      fallbacks,
@@ -137,9 +142,11 @@ func NewBitcoinChainOperations(
 		logger:         logger,
 		balanceTTL:     balanceCacheTTL,
 		now:            time.Now,
-		stuck: newStuckTxRoutine(chainConfig.ChainID, primary, store, signer, address,
-			config.StuckTx, config.FeeRate, logger),
-	}, nil
+	}
+	ops.stuck = newStuckTxRoutine(chainConfig.ChainID, primary, store, signer, address,
+		config.StuckTx, config.FeeRate, logger, &ops.submitMu)
+
+	return ops, nil
 }
 
 // newBitcoindProvider creates a JSON-RPC client. Errors of the provider are already redacted;
@@ -200,8 +207,15 @@ func (o *BitcoinChainOperations) GetRelayerBalance(ctx context.Context) (*big.In
 func (o *BitcoinChainOperations) Run(ctx context.Context) {
 	o.closeMu.Lock()
 
-	if o.closed || o.stuck == nil || o.runCancel != nil {
+	if o.closed || o.stuck == nil {
 		o.closeMu.Unlock()
+
+		return
+	}
+
+	if o.runCancel != nil {
+		o.closeMu.Unlock()
+		o.logger.Warn("stuck tx - the routine is already running, second start refused")
 
 		return
 	}
@@ -213,9 +227,14 @@ func (o *BitcoinChainOperations) Run(ctx context.Context) {
 	o.closeMu.Unlock()
 
 	defer o.runWG.Done()
-	defer cancel()
 
 	o.stuck.run(runCtx)
+	cancel()
+
+	// a later Run may start the routine again
+	o.closeMu.Lock()
+	o.runCancel = nil
+	o.closeMu.Unlock()
 }
 
 // Close stops the stuck-transaction routine and waits for it and for a SendTx in flight, then
@@ -312,6 +331,10 @@ func (o *BitcoinChainOperations) SendTx(
 	// The record is written before the broadcast, so a crash after a successful broadcast
 	// leaves the signed transactions for the stuck-tx routine. It is not accepted yet and
 	// carries no H_submit; an earlier acceptance of the same batch tx is kept by the store.
+	// no routine check-and-send may run between the record and the broadcast below
+	o.submitMu.Lock()
+	defer o.submitMu.Unlock()
+
 	prev, err := o.store.Get()
 	if err != nil {
 		return fmt.Errorf("failed to read previous submission: %w", err)

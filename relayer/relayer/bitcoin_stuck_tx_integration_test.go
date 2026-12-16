@@ -125,7 +125,7 @@ func newStuckIntegration(t *testing.T, minBlockFee string) *stuckIntegrationEnv 
 	signer, err := bitcointx.NewRelayerSigner(raw[:])
 	require.NoError(t, err)
 
-	address, err := bitcointx.RelayerAddress(signer.Key(), btccommon.NetworkRegtest)
+	address, err := signer.Address(btccommon.NetworkRegtest)
 	require.NoError(t, err)
 
 	node.Fund(t, address, 300_000)
@@ -144,7 +144,7 @@ func newStuckIntegration(t *testing.T, minBlockFee string) *stuckIntegrationEnv 
 
 	return &stuckIntegrationEnv{
 		node: node, client: client, ops: ops, r: r,
-		routine: newStuckTxRoutine("btc", client, ops.store, signer, address, cfg, feeCfg, hclog.NewNullLogger()),
+		routine: newStuckTxRoutine("btc", client, ops.store, signer, address, cfg, feeCfg, hclog.NewNullLogger(), nil),
 	}
 }
 
@@ -239,4 +239,10 @@ func TestIntegrationBitcoinStuckTxBoostThenCancel(t *testing.T) {
 
 	require.Equal(t, provider.TxStateConfirmed, e.status(t, cancel))
 	require.Equal(t, provider.TxStateNotFound, e.status(t, b))
+}
+
+func mustHash(s string) chainhash.Hash {
+	h, _ := chainhash.NewHashFromStr(s)
+
+	return *h
 }

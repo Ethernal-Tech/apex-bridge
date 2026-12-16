@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
@@ -56,6 +57,13 @@ type stuckTxRoutine struct {
 	cfg            bitcointx.StuckTx
 	feeCfg         bitcointx.FeeRate
 	logger         hclog.Logger
+	// mu is shared with SendTx: it is held around SendTx's store write and broadcast and around
+	// this routine's re-check of the record and its send, so a batch cannot be replaced between
+	// the check and the broadcast of the old one.
+	mu *sync.Mutex
+	// incomplete is set during a step when something did not finish for a reason that may pass
+	// (the node did not answer): the step then fails and the same height is tried again.
+	incomplete bool
 
 	doneBatch    uint64
 	doneLogged   bool
@@ -64,11 +72,15 @@ type stuckTxRoutine struct {
 
 func newStuckTxRoutine(
 	chainID string, node stuckTxNode, store *BitcoinSubmissionStore, signer childSigner, address string,
-	cfg bitcointx.StuckTx, feeCfg bitcointx.FeeRate, logger hclog.Logger,
+	cfg bitcointx.StuckTx, feeCfg bitcointx.FeeRate, logger hclog.Logger, mu *sync.Mutex,
 ) *stuckTxRoutine {
+	if mu == nil {
+		mu = new(sync.Mutex)
+	}
+
 	return &stuckTxRoutine{
 		chainID: chainID, node: node, store: store, signer: signer, relayerAddress: address,
-		cfg: cfg, feeCfg: feeCfg, logger: logger.Named("stuck_tx"),
+		cfg: cfg, feeCfg: feeCfg, logger: logger.Named("stuck_tx"), mu: mu,
 	}
 }
 
@@ -115,7 +127,7 @@ func (r *stuckTxRoutine) poll(ctx context.Context, last int64) int64 {
 	}
 
 	if err := r.step(ctx, tip.Height); err != nil {
-		r.logger.Warn("stuck tx - step failed, retrying", "height", tip.Height, "err", err)
+		r.logger.Warn("stuck tx - step incomplete, the same height is tried again", "height", tip.Height, "err", err)
 
 		return last
 	}
@@ -123,9 +135,26 @@ func (r *stuckTxRoutine) poll(ctx context.Context, last int64) int64 {
 	return tip.Height
 }
 
-// step is one pass at a new height. It returns an error only when the node or the store did not
-// answer; what the node refuses is logged and handled at the next block.
+// step is one pass at a new height. It returns an error when the node or the store did not answer
+// or an action hit a failure that may pass; the same height is then tried again. What the node
+// refuses for good is logged and handled at the next block.
 func (r *stuckTxRoutine) step(ctx context.Context, height int64) error {
+	r.incomplete = false
+
+	if err := r.stepOnce(ctx, height); err != nil {
+		return err
+	}
+
+	if r.incomplete {
+		return errStepIncomplete
+	}
+
+	return nil
+}
+
+var errStepIncomplete = errors.New("an action did not complete, retrying")
+
+func (r *stuckTxRoutine) stepOnce(ctx context.Context, height int64) error {
 	sub, err := r.store.Get()
 	if err != nil {
 		return err
@@ -219,8 +248,15 @@ func (r *stuckTxRoutine) act(
 	}
 
 	inMempool := bStatus.State == provider.TxStateMempool
+
 	if !inMempool {
-		inMempool = r.rebroadcastBatch(ctx, sub, b)
+		switch r.rebroadcastBatch(ctx, sub, b) {
+		case rebroadcastMined:
+			return
+		case rebroadcastAccepted:
+			inMempool = true
+		case rebroadcastFailed:
+		}
 	}
 
 	if height >= boostAt {
@@ -232,10 +268,20 @@ func (r *stuckTxRoutine) act(
 // crashed, or the tip was unknown): H_submit becomes the current height, never lower than the
 // real one.
 func (r *stuckTxRoutine) adopt(sub *BitcoinSubmission, height int64) (*BitcoinSubmission, error) {
-	var out BitcoinSubmission
+	var (
+		out      BitcoinSubmission
+		conflict bool
+	)
 
 	ok, err := r.store.Update(sub.BatchID, sub.TxID, func(s *BitcoinSubmission) {
-		s.Accepted, s.AcceptedBy, s.Conflict = true, 0, false
+		if s.Conflict {
+			// a conflict is cleared only by an acceptance through SendTx
+			conflict = true
+
+			return
+		}
+
+		s.Accepted, s.AcceptedBy = true, 0
 
 		if s.HSubmit == 0 {
 			s.HSubmit = height
@@ -243,7 +289,7 @@ func (r *stuckTxRoutine) adopt(sub *BitcoinSubmission, height int64) (*BitcoinSu
 
 		out = *s
 	})
-	if err != nil || !ok {
+	if err != nil || !ok || conflict {
 		return nil, err
 	}
 
@@ -276,30 +322,68 @@ func (r *stuckTxRoutine) current(sub *BitcoinSubmission) bool {
 	return now != nil && now.BatchID == sub.BatchID && now.TxID == sub.TxID && !now.Conflict
 }
 
-// rebroadcastBatch sends b again. It returns whether the node has it afterwards.
-func (r *stuckTxRoutine) rebroadcastBatch(ctx context.Context, sub *BitcoinSubmission, b *wire.MsgTx) bool {
+// locked runs fn while the record still holds sub's batch without a conflict, with SendTx's
+// lock held, so SendTx cannot store another batch in between.
+func (r *stuckTxRoutine) locked(sub *BitcoinSubmission, fn func()) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	if !r.current(sub) {
 		return false
 	}
 
-	_, err := r.node.Broadcast(ctx, b)
+	fn()
 
-	switch classifySendError(err) {
-	case sendOK:
-		r.logger.Info("stuck tx - batch was not in the mempool, rebroadcast", "batchID", sub.BatchID,
-			"txid", sub.TxID)
-		telemetry.UpdateRelayerBitcoinStuckTx(r.chainID, "rebroadcast")
+	return true
+}
 
-		return true
-	case sendMissingInputs:
-		r.logger.Error("stuck tx - rebroadcast: inputs missing or spent", "batchID", sub.BatchID,
-			"txid", sub.TxID, "err", err)
-	default:
-		r.logger.Warn("stuck tx - rebroadcast failed", "batchID", sub.BatchID, "txid", sub.TxID,
-			"reason", rejectionReason(err), "err", err)
-	}
+type rebroadcastResult int
 
-	return false
+const (
+	rebroadcastFailed rebroadcastResult = iota
+	rebroadcastAccepted
+	// rebroadcastMined: the node says b is in a chain block although its status did not.
+	rebroadcastMined
+)
+
+// rebroadcastBatch sends b again.
+func (r *stuckTxRoutine) rebroadcastBatch(
+	ctx context.Context, sub *BitcoinSubmission, b *wire.MsgTx,
+) rebroadcastResult {
+	result := rebroadcastFailed
+
+	r.locked(sub, func() {
+		_, err := r.node.Broadcast(ctx, b)
+
+		switch {
+		case errors.Is(err, provider.ErrAlreadyInChain):
+			// the status lookup missed it (a node still building its tx index): b is mined, and a
+			// boost of it would only waste fees
+			r.logger.Warn("stuck tx - the node says the batch is already in a block although its status "+
+				"does not (is the tx index still being built?), nothing to do", "batchID", sub.BatchID)
+			r.logDone(sub, "batch mined", 0)
+
+			result = rebroadcastMined
+		case classifySendError(err) == sendOK:
+			r.logger.Info("stuck tx - batch was not in the mempool, rebroadcast", "batchID", sub.BatchID,
+				"txid", sub.TxID)
+			telemetry.UpdateRelayerBitcoinStuckTx(r.chainID, "rebroadcast")
+
+			result = rebroadcastAccepted
+		case errors.Is(err, provider.ErrMissingInputs):
+			r.logger.Error("stuck tx - rebroadcast: inputs missing or spent", "batchID", sub.BatchID,
+				"txid", sub.TxID, "err", err)
+		default:
+			r.logger.Warn("stuck tx - rebroadcast failed", "batchID", sub.BatchID, "txid", sub.TxID,
+				"reason", rejectionReason(err), "err", err)
+
+			if classifySendError(err) == sendTransient {
+				r.incomplete = true
+			}
+		}
+	})
+
+	return result
 }
 
 // slot says which child of a submission a step works on.
@@ -345,47 +429,65 @@ func (r *stuckTxRoutine) boostPhase(
 		return
 	}
 
-	var sibling int64
+	var (
+		sibling int64
+		found   bool
+	)
 
 	if inMempool {
-		if sibling, _, err = r.childrenFees(ctx, b.TxHash()); err != nil {
+		own := ""
+		if sub.Boost != nil {
+			own = sub.Boost.TxID
+		}
+
+		if sibling, _, found, err = r.childrenFees(ctx, b.TxHash(), own); err != nil {
 			r.logger.Warn("stuck tx - mempool entry of the batch not readable", "err", err)
+
+			r.incomplete = true
 
 			return
 		}
 	}
 
-	r.driveChild(ctx, sub, slotBoost, parent, b, inMempool, sibling, 0, height)
+	// the child goes alone only to a b the node really has in its mempool; otherwise it goes as a
+	// package with b, which the node refuses harmlessly when b is mined or its inputs are gone
+	r.driveChild(ctx, sub, slotBoost, parent, b, inMempool && found, sibling, 0, height)
 }
 
-// childrenFees returns the fees the unconfirmed children of txid pay, and the fee of txid with
-// all its descendants (zero when the node does not have txid).
+// childrenFees returns the fee the unconfirmed children of txid pay, without the child ownID (our
+// own boost, which a new one replaces and pays for anyway), the fee of txid together with all its
+// descendants, and whether the node has txid in its mempool. Fees are the modified fees, the ones
+// the replacement rules count.
 func (r *stuckTxRoutine) childrenFees(
-	ctx context.Context, txid chainhash.Hash,
-) (children, withDescendants int64, err error) {
+	ctx context.Context, txid chainhash.Hash, ownID string,
+) (foreign, withDescendants int64, found bool, err error) {
 	entry, err := r.node.GetMempoolEntry(ctx, txid)
 	if errors.Is(err, provider.ErrNotFound) {
-		return 0, 0, nil
+		return 0, 0, false, nil
 	}
 
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, false, err
 	}
 
 	for _, child := range entry.SpentBy {
+		if child.String() == ownID {
+			continue
+		}
+
 		ce, err := r.node.GetMempoolEntry(ctx, child)
 		if errors.Is(err, provider.ErrNotFound) {
 			continue
 		}
 
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, false, err
 		}
 
-		children += ce.BaseFee
+		foreign += ce.ModifiedFee
 	}
 
-	return children, entry.DescendantFee, nil
+	return foreign, entry.DescendantFee, true, nil
 }
 
 // cancelPhase broadcasts cancel_b every block until it is mined; b is not rebroadcast any more.
@@ -397,9 +499,15 @@ func (r *stuckTxRoutine) cancelPhase(
 ) {
 	if !sub.CancelStarted {
 		ok, err := r.store.Update(sub.BatchID, sub.TxID, func(s *BitcoinSubmission) { s.CancelStarted = true })
-		if err != nil || !ok {
+		if err != nil {
 			r.logger.Warn("stuck tx - could not record the cancel", "err", err)
 
+			r.incomplete = true
+
+			return
+		}
+
+		if !ok {
 			return
 		}
 
@@ -408,16 +516,29 @@ func (r *stuckTxRoutine) cancelPhase(
 		r.logger.Warn("stuck tx - batch is stuck, cancelling it", "batchID", sub.BatchID, "txid", sub.TxID)
 	}
 
-	if cancelStatus.State == provider.TxStateMempool || !r.current(sub) {
+	if cancelStatus.State == provider.TxStateMempool {
 		return
 	}
 
-	_, err := r.node.Broadcast(ctx, cancel)
+	var (
+		err   error
+		class sendClass
+	)
 
-	switch class := classifySendError(err); class {
+	if !r.locked(sub, func() {
+		_, err = r.node.Broadcast(ctx, cancel)
+		class = classifySendError(err)
+
+		if class == sendOK {
+			r.logger.Info("stuck tx - cancel_b broadcast", "batchID", sub.BatchID, "txid", cancel.TxHash())
+			telemetry.UpdateRelayerBitcoinStuckTx(r.chainID, "cancel")
+		}
+	}) {
+		return
+	}
+
+	switch class {
 	case sendOK:
-		r.logger.Info("stuck tx - cancel_b broadcast", "batchID", sub.BatchID, "txid", cancel.TxHash())
-		telemetry.UpdateRelayerBitcoinStuckTx(r.chainID, "cancel")
 	case sendNonFinal:
 		r.logger.Warn("stuck tx - cancel_b is not final yet, check that stuckTx.cancelAfterBlocks is the "+
 			"value the batcher used", "batchID", sub.BatchID, "err", err)
@@ -428,8 +549,10 @@ func (r *stuckTxRoutine) cancelPhase(
 			"batchID", sub.BatchID, "reason", rejectionReason(err), "err", err)
 
 		r.cancelPackage(ctx, sub, bStatus, cancel, b)
-	default:
-		r.logger.Warn("stuck tx - cancel_b broadcast failed", "batchID", sub.BatchID, "err", err)
+	case sendTransient:
+		r.logger.Warn("stuck tx - cancel_b broadcast failed, retrying", "batchID", sub.BatchID, "err", err)
+
+		r.incomplete = true
 	}
 }
 
@@ -446,8 +569,10 @@ func (r *stuckTxRoutine) cancelPackage(
 	var replaced int64
 
 	if bStatus.State == provider.TxStateMempool {
-		if _, replaced, err = r.childrenFees(ctx, b.TxHash()); err != nil {
+		if _, replaced, _, err = r.childrenFees(ctx, b.TxHash(), ""); err != nil {
 			r.logger.Warn("stuck tx - mempool entry of the batch not readable", "err", err)
+
+			r.incomplete = true
 
 			return
 		}
@@ -456,8 +581,10 @@ func (r *stuckTxRoutine) cancelPackage(
 	r.driveChild(ctx, sub, slotCancel, parent, cancel, false, 0, replaced, 0)
 }
 
-// driveChild builds (or reuses), stores and sends the child of kind. A child already stored for
-// a similar target rate is sent again, never rebuilt, so a restart cannot make a second one.
+// driveChild builds (or reuses), stores and sends the child of kind. A stored child is sent
+// again, not rebuilt, unless the target rate rose by rebumpPct or the fees it has to pay for
+// (a sibling of b, what cancel_b replaces) grew since it was built: so a restart cannot make a
+// second child for the same situation, and a changed situation is never stuck behind an old one.
 func (r *stuckTxRoutine) driveChild(
 	ctx context.Context, sub *BitcoinSubmission, kind slot, parent *txbuilder.Parent, signedParent *wire.MsgTx,
 	parentInMempool bool, siblingFee, replacedFee, height int64,
@@ -467,6 +594,8 @@ func (r *stuckTxRoutine) driveChild(
 	target, err := r.targetRate(ctx, parent)
 	if err != nil {
 		r.logger.Warn("stuck tx - no target rate", "err", err)
+
+		r.incomplete = true
 
 		return
 	}
@@ -479,9 +608,12 @@ func (r *stuckTxRoutine) driveChild(
 		return
 	}
 
+	rebuild := prev == nil || target*100 >= prev.FeeRateSatPerKvB*rebumpPct ||
+		siblingFee > prev.SiblingFee || replacedFee > prev.ReplacedFee
+
 	cur := prev
 
-	if prev == nil || target*100 >= prev.FeeRateSatPerKvB*rebumpPct {
+	if rebuild {
 		cur, err = r.buildChild(ctx, parent, target, siblingFee, replacedFee, height)
 		if err != nil {
 			r.reportBuildError(sub, kind, err)
@@ -491,21 +623,41 @@ func (r *stuckTxRoutine) driveChild(
 
 		// stored before it is sent: after a crash the same child is sent, no other is built
 		ok, err := r.store.Update(sub.BatchID, sub.TxID, func(s *BitcoinSubmission) { kind.set(s, cur) })
-		if err != nil || !ok {
+		if err != nil {
 			r.logger.Warn("stuck tx - could not store the child", "kind", kind.String(), "err", err)
+
+			r.incomplete = true
 
 			return
 		}
+
+		if !ok {
+			return
+		}
 	} else if prev.Rejected != "" {
-		r.logger.Debug("stuck tx - the last child was refused, waiting for a higher target rate",
+		r.logger.Debug("stuck tx - the last child was refused, waiting for a higher target rate or fees",
 			"kind", kind.String(), "reason", prev.Rejected)
 
 		return
 	}
 
-	if cur == prev && prev.Accepted {
-		if st, err := r.node.GetTxStatus(ctx, mustHash(prev.TxID)); err != nil || st.State != provider.TxStateNotFound {
-			return // known to the node, or the node did not answer
+	if !rebuild && prev.Accepted {
+		id, err := chainhash.NewHashFromStr(prev.TxID)
+		if err != nil {
+			r.logger.Error("stuck tx - the stored child has no valid txid", "kind", kind.String(), "txid", prev.TxID)
+
+			return
+		}
+
+		st, err := r.node.GetTxStatus(ctx, *id)
+		if err != nil {
+			r.incomplete = true
+
+			return
+		}
+
+		if st.State != provider.TxStateNotFound {
+			return // known to the node
 		}
 	}
 
@@ -522,6 +674,10 @@ func (r *stuckTxRoutine) reportBuildError(sub *BitcoinSubmission, kind slot, err
 		r.logger.Error("stuck tx - the "+kind.String()+" would pay more than the configured maximum, "+
 			"the batch stays stuck until the cap is raised", "batchID", sub.BatchID, "err", err)
 		telemetry.UpdateRelayerBitcoinStuckTx(r.chainID, "fee_cap")
+	case errors.Is(err, errNodeDidNotAnswer):
+		r.logger.Warn("stuck tx - could not build the "+kind.String()+", retrying", "batchID", sub.BatchID, "err", err)
+
+		r.incomplete = true
 	default:
 		r.logger.Error("stuck tx - could not build the "+kind.String(), "batchID", sub.BatchID, "err", err)
 	}
@@ -531,10 +687,6 @@ func (r *stuckTxRoutine) sendChild(
 	ctx context.Context, sub *BitcoinSubmission, kind slot, boost *BitcoinBoost, parent *wire.MsgTx,
 	parentInMempool bool,
 ) {
-	if !r.current(sub) {
-		return
-	}
-
 	child, err := decodeTx(boost.RawTx)
 	if err != nil {
 		r.logger.Error("stuck tx - stored child is unreadable", "kind", kind.String(), "err", err)
@@ -542,31 +694,57 @@ func (r *stuckTxRoutine) sendChild(
 		return
 	}
 
-	if parentInMempool {
-		_, err = r.node.Broadcast(ctx, child)
-	} else {
-		err = r.submitPackage(ctx, parent, child)
-	}
+	r.locked(sub, func() {
+		if parentInMempool {
+			_, err = r.node.Broadcast(ctx, child)
+		} else {
+			err = r.submitPackage(ctx, parent, child)
+		}
 
-	class := classifySendError(err)
+		r.handleChildResult(sub, kind, boost, err, !parentInMempool)
+	})
+}
 
-	switch class {
+// handleChildResult records what the node said about a child; the lock is held.
+func (r *stuckTxRoutine) handleChildResult(
+	sub *BitcoinSubmission, kind slot, boost *BitcoinBoost, err error, asPackage bool,
+) {
+	switch class := classifySendError(err); class {
 	case sendOK:
 		r.logger.Info("stuck tx - "+kind.String()+" accepted", "batchID", sub.BatchID, "child", boost.TxID,
-			"feeRate", boost.FeeRateSatPerKvB, "fee", boost.FeeSats, "package", !parentInMempool)
-		telemetry.UpdateRelayerBitcoinStuckTx(r.chainID, "boost")
+			"feeRate", boost.FeeRateSatPerKvB, "fee", boost.FeeSats, "package", asPackage)
+
+		if kind == slotCancel {
+			telemetry.UpdateRelayerBitcoinStuckTx(r.chainID, "cancel")
+		} else {
+			telemetry.UpdateRelayerBitcoinStuckTx(r.chainID, "boost")
+		}
 
 		r.markChild(sub, kind, boost, func(b *BitcoinBoost) { b.Accepted, b.Rejected = true, "" })
 	case sendReplacement, sendRejected:
-		// the node will not take this child; a higher target rate builds another one
-		r.logger.Error("stuck tx - "+kind.String()+" refused as a replacement, not retried at this rate",
+		r.logger.Error("stuck tx - "+kind.String()+" refused as a replacement",
 			"batchID", sub.BatchID, "child", boost.TxID, "reason", rejectionReason(err), "err", err)
 		telemetry.UpdateRelayerBitcoinStuckTx(r.chainID, "replacement_rejected")
 
-		r.markChild(sub, kind, boost, func(b *BitcoinBoost) { b.Rejected = rejectionReason(err) })
+		if kind == slotCancel {
+			// cancel_b must go out: the next block builds a new child from fresh fees
+			r.dropChild(sub, kind, boost)
+		} else {
+			// not retried at this rate; a higher rate or more fees to pay for builds another
+			r.markChild(sub, kind, boost, func(b *BitcoinBoost) { b.Rejected = rejectionReason(err) })
+		}
+	case sendMissingInputs, sendFeeTooLow:
+		// its relayer UTXO was spent, the anchor is gone, or the mempool minimum moved: this child
+		// is dead, the next block builds a new one from fresh UTXOs
+		r.logger.Warn("stuck tx - "+kind.String()+" dropped, a new one is built at the next block",
+			"batchID", sub.BatchID, "child", boost.TxID, "reason", rejectionReason(err), "err", err)
+
+		r.dropChild(sub, kind, boost)
 	default:
-		r.logger.Warn("stuck tx - "+kind.String()+" not accepted, will be sent again", "batchID", sub.BatchID,
-			"child", boost.TxID, "reason", rejectionReason(err), "err", err)
+		r.logger.Warn("stuck tx - "+kind.String()+" not accepted, sent again at the next attempt",
+			"batchID", sub.BatchID, "child", boost.TxID, "reason", rejectionReason(err), "err", err)
+
+		r.incomplete = true
 	}
 }
 
@@ -579,6 +757,19 @@ func (r *stuckTxRoutine) markChild(sub *BitcoinSubmission, kind slot, boost *Bit
 	})
 	if err != nil {
 		r.logger.Warn("stuck tx - could not store the child's state", "err", err)
+	}
+}
+
+func (r *stuckTxRoutine) dropChild(sub *BitcoinSubmission, kind slot, boost *BitcoinBoost) {
+	_, err := r.store.Update(sub.BatchID, sub.TxID, func(s *BitcoinSubmission) {
+		if cur := kind.get(s); cur != nil && cur.TxID == boost.TxID {
+			kind.set(s, nil)
+		}
+	})
+	if err != nil {
+		r.logger.Warn("stuck tx - could not drop the child", "err", err)
+
+		r.incomplete = true
 	}
 }
 
@@ -596,6 +787,7 @@ func (r *stuckTxRoutine) submitPackage(ctx context.Context, parent, child *wire.
 var (
 	errRelayerWalletEmpty = errors.New("the relayer wallet has no confirmed UTXO")
 	errBoostAboveCap      = errors.New("the child pays more than the configured maximum")
+	errNodeDidNotAnswer   = errors.New("the node did not answer")
 )
 
 // targetRate is the node's fee estimate for the next block, capped by MaxBoostFeeRate. Without
@@ -626,7 +818,7 @@ func (r *stuckTxRoutine) buildChild(
 ) (*BitcoinBoost, error) {
 	utxos, err := r.node.GetUtxos(ctx, r.relayerAddress)
 	if err != nil {
-		return nil, fmt.Errorf("relayer utxos: %w", err)
+		return nil, fmt.Errorf("%w: relayer utxos: %w", errNodeDidNotAnswer, err)
 	}
 
 	if len(utxos) == 0 {
@@ -672,6 +864,7 @@ func (r *stuckTxRoutine) buildChild(
 
 	return &BitcoinBoost{
 		TxID: child.Tx.TxHash().String(), RawTx: raw, FeeRateSatPerKvB: target, FeeSats: child.Fee, Height: height,
+		SiblingFee: siblingFee, ReplacedFee: replacedFee,
 	}, nil
 }
 
@@ -745,15 +938,6 @@ func decodeTx(raw []byte) (*wire.MsgTx, error) {
 	}
 
 	return &tx, nil
-}
-
-func mustHash(s string) chainhash.Hash {
-	h, err := chainhash.NewHashFromStr(s)
-	if err != nil {
-		return chainhash.Hash{}
-	}
-
-	return *h
 }
 
 // sendClass is what a node's answer to a broadcast means for the routine.

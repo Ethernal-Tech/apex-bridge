@@ -73,6 +73,10 @@ type BitcoinBoost struct {
 	FeeSats          int64 `json:"fee"`
 	// Height is the chain height at which it was built.
 	Height int64 `json:"height"`
+	// SiblingFee and ReplacedFee are what the child was built to pay for (foreign children of b,
+	// what cancel_b replaces); a child is rebuilt when they have grown.
+	SiblingFee  int64 `json:"siblingFee,omitempty"`
+	ReplacedFee int64 `json:"replacedFee,omitempty"`
 	// Accepted is set when the node took the child. Rejected holds the node's reason when it
 	// refused it for good (a replacement the node will not take); it is cleared by a new boost.
 	Accepted bool   `json:"accepted,omitempty"`

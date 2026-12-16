@@ -136,6 +136,8 @@ type fakeStuckNode struct {
 	broadcastFn func(tx *wire.MsgTx) error
 	packageFn   func(txs []*wire.MsgTx) error
 	onStatus    func()
+	// hideEntry lists txids getmempoolentry does not find although the status says mempool
+	hideEntry map[chainhash.Hash]bool
 
 	broadcasts []*wire.MsgTx
 	packages   [][]*wire.MsgTx
@@ -186,7 +188,7 @@ func (n *fakeStuckNode) GetMempoolEntry(_ context.Context, id chainhash.Hash) (*
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	if e, ok := n.mempool[id]; ok {
+	if e, ok := n.mempool[id]; ok && !n.hideEntry[id] {
 		return e, nil
 	}
 
@@ -202,7 +204,7 @@ func (n *fakeStuckNode) GetUtxos(context.Context, string) ([]provider.Utxo, erro
 }
 
 func (n *fakeStuckNode) addToMempool(tx *wire.MsgTx, fee int64) {
-	n.mempool[tx.TxHash()] = &provider.MempoolEntry{BaseFee: fee, DescendantFee: fee}
+	n.mempool[tx.TxHash()] = &provider.MempoolEntry{BaseFee: fee, ModifiedFee: fee, DescendantFee: fee}
 }
 
 func (n *fakeStuckNode) Broadcast(_ context.Context, tx *wire.MsgTx) (chainhash.Hash, error) {
@@ -279,7 +281,7 @@ func newStuckRig(t *testing.T, node *fakeStuckNode) *stuckRig {
 	signer, err := bitcointx.NewRelayerSigner(raw[:])
 	require.NoError(t, err)
 
-	address, err := bitcointx.RelayerAddress(signer.Key(), btccommon.NetworkRegtest)
+	address, err := signer.Address(btccommon.NetworkRegtest)
 	require.NoError(t, err)
 
 	store, err := NewBitcoinSubmissionStore(filepath.Join(t.TempDir(), "relayer.db"), "btc")
@@ -294,7 +296,7 @@ func newStuckRig(t *testing.T, node *fakeStuckNode) *stuckRig {
 	rig := &stuckRig{
 		t: t, node: node, store: store, fx: newStuckFixture(t, 1), signer: signer, logs: logs, address: address,
 	}
-	rig.r = newStuckTxRoutine("btc", node, store, signer, address, testStuckCfg(), feeCfg, logger)
+	rig.r = newStuckTxRoutine("btc", node, store, signer, address, testStuckCfg(), feeCfg, logger, nil)
 
 	return rig
 }
@@ -302,7 +304,7 @@ func newStuckRig(t *testing.T, node *fakeStuckNode) *stuckRig {
 // restart is a new routine on the same store, as after a restart of the relayer.
 func (s *stuckRig) restart() {
 	s.r = newStuckTxRoutine("btc", s.node, s.store, s.signer, s.address, s.r.cfg, s.r.feeCfg, hclog.New(
-		&hclog.LoggerOptions{Output: s.logs, Level: hclog.Trace}))
+		&hclog.LoggerOptions{Output: s.logs, Level: hclog.Trace}), s.r.mu)
 }
 
 func (s *stuckRig) put(sub *BitcoinSubmission) {
@@ -439,7 +441,7 @@ func TestStuckTxNoDoubleBoostAfterRestart(t *testing.T) {
 		return nil
 	}
 
-	rig.step(hSubmit + 3)
+	require.ErrorIs(t, rig.r.step(context.Background(), hSubmit+3), errStepIncomplete)
 	require.Len(t, node.broadcasts, 1)
 
 	first := rig.get().Boost
@@ -480,7 +482,7 @@ func TestStuckTxBoostsAgainOnlyForAHigherRate(t *testing.T) {
 	// the boost child of the first one is in the mempool; the second replaces it
 	first := node.broadcasts[0]
 	node.mempool[rig.fx.b.TxHash()].SpentBy = []chainhash.Hash{first.TxHash()}
-	node.mempool[first.TxHash()].BaseFee = rig.get().Boost.FeeSats
+	node.mempool[first.TxHash()].ModifiedFee = rig.get().Boost.FeeSats
 
 	node.estimate = 70
 
@@ -633,7 +635,7 @@ func TestStuckTxReplacementRejectedIsClassifiedAndNotRetried(t *testing.T) {
 	// a receiver attached its own child to b
 	other := chainhash.Hash(sha256.Sum256([]byte("receiver child")))
 	node.mempool[rig.fx.b.TxHash()].SpentBy = []chainhash.Hash{other}
-	node.mempool[other] = &provider.MempoolEntry{BaseFee: 7_000}
+	node.mempool[other] = &provider.MempoolEntry{BaseFee: 7_000, ModifiedFee: 7_000}
 	node.estimate = 3 // the package alone would need about 1,500 sat; evicting the sibling costs more
 	node.broadcastFn = func(*wire.MsgTx) error {
 		return &provider.RPCError{Code: -26, Message: "TRUC-violation, tx would exceed descendant count limit"}
@@ -908,4 +910,367 @@ func TestSubmissionStorePutKeepsTheRoutineState(t *testing.T) {
 	rig.put(next.submission(t, 2, true, hSubmit+9))
 	require.Nil(t, rig.get().Boost)
 	require.False(t, rig.get().CancelStarted)
+}
+
+func TestStuckTxTransientErrorRetriesTheSameHeight(t *testing.T) {
+	node := newFakeStuckNode(200_000)
+	rig := newStuckRig(t, node)
+	rig.put(rig.fx.submission(t, 1, true, hSubmit))
+	node.addToMempool(rig.fx.b, rig.fx.bFee)
+
+	down := true
+	node.broadcastFn = func(*wire.MsgTx) error {
+		if down {
+			return errors.New("connection reset")
+		}
+
+		return nil
+	}
+
+	ctx := context.Background()
+	node.tip = hSubmit + 6
+
+	// cancel_b at H+6 fails with a node error: the height is not consumed
+	last := rig.r.poll(ctx, hSubmit+5)
+	require.Equal(t, hSubmit+5, last)
+	require.Len(t, node.broadcasts, 1)
+
+	down = false
+
+	last = rig.r.poll(ctx, last)
+	require.Equal(t, hSubmit+6, last, "the retry did not wait for the next block")
+	require.Len(t, node.broadcasts, 2)
+	require.Equal(t, rig.fx.cancel.TxHash(), node.broadcasts[1].TxHash())
+}
+
+func TestStuckTxBatchAlreadyInChainIsNeverBoosted(t *testing.T) {
+	// the status lookup says "not found" (a node still building its tx index), the broadcast says
+	// the batch is in a block
+	node := newFakeStuckNode(200_000)
+	node.broadcastFn = func(*wire.MsgTx) error { return provider.ErrAlreadyInChain }
+	rig := newStuckRig(t, node)
+	rig.put(rig.fx.submission(t, 1, true, hSubmit))
+
+	rig.step(hSubmit + 3)
+	rig.step(hSubmit + 4)
+
+	require.Equal(t, []chainhash.Hash{rig.fx.b.TxHash(), rig.fx.b.TxHash()}, node.broadcastIDs(),
+		"only b was sent, no child")
+	require.Empty(t, node.packages)
+	require.Nil(t, rig.get().Boost)
+	require.Contains(t, rig.logs.String(), "already in a block")
+}
+
+func TestStuckTxBoostGoesAsPackageWhenTheNodeHasNoEntryOfB(t *testing.T) {
+	node := newFakeStuckNode(200_000)
+	rig := newStuckRig(t, node)
+	rig.put(rig.fx.submission(t, 1, true, hSubmit))
+	node.addToMempool(rig.fx.b, rig.fx.bFee)
+	node.hideEntry = map[chainhash.Hash]bool{rig.fx.b.TxHash(): true}
+
+	rig.step(hSubmit + 3)
+
+	require.Len(t, node.packages, 1, "no lone child for a b the mempool does not show")
+	require.Len(t, node.packages[0], 2)
+	require.Equal(t, rig.fx.b.TxHash(), node.packages[0][0].TxHash())
+	require.Empty(t, node.broadcasts)
+}
+
+func TestStuckTxCheckChildRejectsTamperedChildren(t *testing.T) {
+	node := newFakeStuckNode(200_000)
+	rig := newStuckRig(t, node)
+
+	parent, err := txbuilder.BatchParent(rig.fx.batch)
+	require.NoError(t, err)
+
+	script := rig.signer.PkScript()
+	owned := map[wire.OutPoint]bool{node.utxos[0].OutPoint: true}
+
+	build := func() *txbuilder.Child {
+		child, err := txbuilder.BuildChild(txbuilder.ChildParams{
+			Parent: *parent, TargetFeeRate: 20_000, MaxFee: 50_000, ChangeScript: script,
+			Candidates: []txbuilder.Input{{Utxo: node.utxos[0], PkScript: script}},
+		})
+		require.NoError(t, err)
+
+		return child
+	}
+
+	require.NoError(t, rig.r.checkChild(build(), parent, owned, script))
+
+	other := chainhash.Hash(sha256.Sum256([]byte("foreign")))
+
+	for name, tc := range map[string]struct {
+		mutate func(c *txbuilder.Child)
+		want   error
+	}{
+		"foreign outpoint": {func(c *txbuilder.Child) {
+			c.Tx.TxIn[1].PreviousOutPoint = *wire.NewOutPoint(&other, 0)
+		}, nil},
+		"first input is not the anchor": {func(c *txbuilder.Child) {
+			c.Tx.TxIn[0].PreviousOutPoint = *wire.NewOutPoint(&other, 1)
+		}, nil},
+		"two outputs": {func(c *txbuilder.Child) {
+			c.Tx.AddTxOut(wire.NewTxOut(300, script))
+		}, nil},
+		"foreign change script": {func(c *txbuilder.Child) {
+			c.Tx.TxOut[0].PkScript = []byte{txscript.OP_TRUE}
+		}, nil},
+		"fee mismatch": {func(c *txbuilder.Child) {
+			c.Tx.TxOut[0].Value -= 1000 // more goes to fees than the child says
+		}, errBoostAboveCap},
+		"fee above the cap": {func(c *txbuilder.Child) {
+			c.Fee = rig.r.cfg.MaxBoostFeeSats + 1
+		}, errBoostAboveCap},
+	} {
+		child := build()
+		tc.mutate(child)
+
+		err := rig.r.checkChild(child, parent, owned, script)
+		require.Error(t, err, name)
+
+		if tc.want != nil {
+			require.ErrorIs(t, err, tc.want, name)
+		}
+	}
+}
+
+func TestStuckTxCancelPackageRespectsTheFeeCap(t *testing.T) {
+	node := newFakeStuckNode(200_000)
+	rig := newStuckRig(t, node)
+	rig.put(rig.fx.submission(t, 1, true, hSubmit))
+	node.addToMempool(rig.fx.b, rig.fx.bFee)
+
+	// b with a boost that cost 5,000 sat sits in the mempool; replacing it costs more than the cap
+	node.mempool[rig.fx.b.TxHash()].DescendantFee = rig.fx.bFee + 5_000
+	rig.r.cfg.MaxBoostFeeSats = 1_000
+	node.broadcastFn = func(tx *wire.MsgTx) error {
+		if tx.TxHash() == rig.fx.cancel.TxHash() {
+			return &provider.RPCError{Code: -26, Message: "insufficient fee, rejecting replacement"}
+		}
+
+		return nil
+	}
+
+	rig.step(hSubmit + 6)
+
+	require.Empty(t, node.packages)
+	require.Nil(t, rig.get().CancelBoost)
+	require.Contains(t, rig.logs.String(), "more than the configured maximum")
+}
+
+func TestStuckTxCancelChildIsRebuiltWhenWhatItReplacesGrows(t *testing.T) {
+	node := newFakeStuckNode(2_000_000)
+	rig := newStuckRig(t, node)
+	rig.r.cfg.MaxBoostFeeSats = 1_000_000
+	rig.put(rig.fx.submission(t, 1, true, hSubmit))
+	node.addToMempool(rig.fx.b, rig.fx.bFee)
+
+	node.broadcastFn = func(tx *wire.MsgTx) error {
+		if tx.TxHash() == rig.fx.cancel.TxHash() {
+			return &provider.RPCError{Code: -26, Message: "insufficient fee, rejecting replacement"}
+		}
+
+		return nil
+	}
+
+	// the first package attempt does not reach the node
+	failing := true
+	node.packageFn = func([]*wire.MsgTx) error {
+		if failing {
+			return errors.New("connection reset")
+		}
+
+		return nil
+	}
+
+	require.ErrorIs(t, rig.r.step(context.Background(), hSubmit+6), errStepIncomplete)
+
+	first := rig.get().CancelBoost
+	require.NotNil(t, first)
+	require.False(t, first.Accepted)
+
+	// a receiver attaches a child to b: replacing b now costs more than the stored child pays for
+	failing = false
+	node.mempool[rig.fx.b.TxHash()].DescendantFee = rig.fx.bFee + 30_000
+
+	rig.step(hSubmit + 7)
+
+	second := rig.get().CancelBoost
+	require.NotNil(t, second)
+	require.NotEqual(t, first.TxID, second.TxID)
+	require.True(t, second.Accepted)
+	require.Greater(t, second.ReplacedFee, first.ReplacedFee)
+	require.Greater(t, second.FeeSats, first.FeeSats)
+	require.Len(t, node.packages, 2)
+}
+
+func TestStuckTxChildIsDroppedWhenItsInputsAreGone(t *testing.T) {
+	node := newFakeStuckNode(200_000)
+	rig := newStuckRig(t, node)
+	rig.put(rig.fx.submission(t, 1, true, hSubmit))
+	node.addToMempool(rig.fx.b, rig.fx.bFee)
+
+	spent := true
+	node.broadcastFn = func(tx *wire.MsgTx) error {
+		if spent && tx.TxHash() != rig.fx.b.TxHash() {
+			return provider.ErrMissingInputs
+		}
+
+		return nil
+	}
+
+	rig.step(hSubmit + 3)
+	require.Nil(t, rig.get().Boost, "a dead child is not kept")
+
+	spent = false
+
+	rig.step(hSubmit + 4)
+	require.Len(t, node.broadcasts, 2)
+	require.NotNil(t, rig.get().Boost)
+	require.True(t, rig.get().Boost.Accepted)
+}
+
+func TestStuckTxBoostIsRebuiltWhenASiblingAppears(t *testing.T) {
+	node := newFakeStuckNode(2_000_000)
+	rig := newStuckRig(t, node)
+	rig.r.cfg.MaxBoostFeeSats = 1_000_000
+	rig.put(rig.fx.submission(t, 1, true, hSubmit))
+	node.addToMempool(rig.fx.b, rig.fx.bFee)
+
+	node.broadcastFn = func(tx *wire.MsgTx) error {
+		if tx.TxHash() != rig.fx.b.TxHash() && rig.get().Boost != nil && !rig.get().Boost.Accepted &&
+			rig.get().Boost.Rejected == "" && node.estimate == 50 {
+			return &provider.RPCError{Code: -26, Message: "TRUC-violation"}
+		}
+
+		return nil
+	}
+
+	rig.step(hSubmit + 3)
+	require.NotEmpty(t, rig.get().Boost.Rejected)
+
+	// the rate did not move, but a receiver's child now sits on b: the refusal is not final
+	other := chainhash.Hash(sha256.Sum256([]byte("receiver child")))
+	node.mempool[rig.fx.b.TxHash()].SpentBy = []chainhash.Hash{other}
+	node.mempool[other] = &provider.MempoolEntry{BaseFee: 9_000, ModifiedFee: 9_000}
+	node.estimate = 50
+	node.broadcastFn = nil
+
+	rig.step(hSubmit + 4)
+
+	boost := rig.get().Boost
+	require.True(t, boost.Accepted)
+	require.Empty(t, boost.Rejected)
+	require.Equal(t, int64(9_000), boost.SiblingFee)
+	require.Greater(t, boost.FeeSats, int64(9_000))
+}
+
+func TestStuckTxSendTxCannotInterleaveWithARoutineBroadcast(t *testing.T) {
+	node := newFakeStuckNode(200_000)
+	rig := newStuckRig(t, node)
+	rig.put(rig.fx.submission(t, 1, true, hSubmit))
+
+	next := newStuckFixture(t, 2)
+	putDone := make(chan struct{})
+	finishedMidBroadcast := false
+
+	// while the routine's broadcast of b is in flight, SendTx (same lock) stores the next batch
+	node.broadcastFn = func(*wire.MsgTx) error {
+		go func() {
+			rig.r.mu.Lock()
+			defer rig.r.mu.Unlock()
+
+			_ = rig.store.Put(next.submission(t, 2, true, hSubmit+1))
+
+			close(putDone)
+		}()
+
+		select {
+		case <-putDone:
+			finishedMidBroadcast = true
+		case <-time.After(200 * time.Millisecond):
+		}
+
+		return nil
+	}
+
+	rig.step(hSubmit + 1)
+
+	<-putDone
+
+	require.False(t, finishedMidBroadcast, "the record changed in the middle of the routine's send")
+	require.Equal(t, []chainhash.Hash{rig.fx.b.TxHash()}, node.broadcastIDs())
+	require.Equal(t, uint64(2), rig.get().BatchID)
+}
+
+func TestStuckTxAdoptDoesNotClearAConflict(t *testing.T) {
+	node := newFakeStuckNode(200_000)
+	rig := newStuckRig(t, node)
+	rig.put(rig.fx.submission(t, 1, false, 0))
+
+	stale := rig.get()
+
+	ok, err := rig.store.Update(1, stale.TxID, func(s *BitcoinSubmission) { s.Conflict = true })
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	got, err := rig.r.adopt(stale, hSubmit)
+	require.NoError(t, err)
+	require.Nil(t, got)
+	require.True(t, rig.get().Conflict)
+	require.False(t, rig.get().Accepted)
+}
+
+func TestStuckTxMalformedStoredChildTxIDIsNotActedOn(t *testing.T) {
+	node := newFakeStuckNode(200_000)
+	rig := newStuckRig(t, node)
+	rig.put(rig.fx.submission(t, 1, true, hSubmit))
+	node.addToMempool(rig.fx.b, rig.fx.bFee)
+
+	ok, err := rig.store.Update(1, rig.fx.b.TxHash().String(), func(s *BitcoinSubmission) {
+		s.Boost = &BitcoinBoost{TxID: "not-a-txid", Accepted: true, FeeRateSatPerKvB: 50_000}
+	})
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	rig.step(hSubmit + 3)
+
+	require.Empty(t, node.broadcasts)
+	require.Contains(t, rig.logs.String(), "no valid txid")
+}
+
+func TestStuckTxRunRefusesASecondStartAndCanRestart(t *testing.T) {
+	node := newFakeStuckNode(200_000)
+	rig := newStuckRig(t, node)
+	node.tip = hSubmit
+
+	logs := &bytes.Buffer{}
+	ops := &BitcoinChainOperations{
+		chainID: "btc", store: rig.store, stuck: rig.r,
+		logger: hclog.New(&hclog.LoggerOptions{Output: logs, Level: hclog.Trace}),
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+
+	go func() { ops.Run(ctx); close(done) }()
+
+	require.Eventually(t, func() bool {
+		ops.closeMu.RLock()
+		defer ops.closeMu.RUnlock()
+
+		return ops.runCancel != nil
+	}, time.Second, 5*time.Millisecond)
+
+	ops.Run(context.Background()) // refused, returns at once
+	require.Contains(t, logs.String(), "second start refused")
+
+	cancel()
+	<-done
+
+	ops.closeMu.RLock()
+	require.Nil(t, ops.runCancel, "a finished Run can be started again")
+	ops.closeMu.RUnlock()
+	require.NoError(t, ops.Close())
 }
