@@ -76,6 +76,12 @@ func UpdateBatcherBitcoinSettlementUnexpected(chain string, id uint64) {
 	metrics.SetGauge([]string{batcherMetricsPrefix, "bitcoin_settlement_unexpected", chain}, float32(id))
 }
 
+// UpdateBatcherBitcoinRequiredFeeInputMissing records the id of a Bitcoin batch that cannot be built because
+// the fee input it must spend is not in the fee UTXO set (critical).
+func UpdateBatcherBitcoinRequiredFeeInputMissing(chain string, id uint64) {
+	metrics.SetGauge([]string{batcherMetricsPrefix, "bitcoin_required_fee_input_missing", chain}, float32(id))
+}
+
 func UpdateIndexersBlockCounter(chain string, cnt int) {
 	metrics.IncrCounter([]string{indexersMetricsPrefix, "block_counter", chain}, float32(cnt))
 }

@@ -844,18 +844,22 @@ func TestBitcoinGenerate_RecoversAfterForeignSettlement(t *testing.T) {
 		feeOuts   int  // outputs to the fee script
 		alert     bool
 		change    bool // the next batch spends the fee change of the settling tx
+		onlyF     bool // the settling tx spends only the required fee input, not the top-up
 	}
 
 	for name, tc := range map[string]form{
-		"tagged version, one fee change (control)":     {txbuilder.BatchTagScript(1), true, 1, false, true},
-		"exact untagged payout with fee change":        {nil, true, 1, true, false},
-		"foreign spend with fee change":                {nil, false, 1, true, false},
-		"foreign spend without fee change":             {nil, false, 0, true, false},
-		"tagged foreign spend with fee change":         {txbuilder.CancelTagScript(1), false, 1, true, true},
-		"tagged version with two fee outputs":          {txbuilder.BatchTagScript(1), true, 2, false, false},
-		"tagged foreign spend without a fee output":    {txbuilder.BatchTagScript(1), false, 0, true, false},
-		"exact untagged payout with two fee outputs":   {nil, true, 2, true, false},
-		"foreign spend with two fee outputs, untagged": {nil, false, 2, true, false},
+		"tagged version, one fee change (control)":           {txbuilder.BatchTagScript(1), true, 1, false, true, false},
+		"exact untagged payout with fee change":              {nil, true, 1, true, false, false},
+		"foreign spend with fee change":                      {nil, false, 1, true, false, false},
+		"foreign spend without fee change":                   {nil, false, 0, true, false, false},
+		"tagged foreign spend with fee change (not trusted)": {txbuilder.CancelTagScript(1), false, 1, true, false, false},
+		"tagged version with two fee outputs":                {txbuilder.BatchTagScript(1), true, 2, true, false, false},
+		"tagged foreign spend without a fee output":          {txbuilder.BatchTagScript(1), false, 0, true, false, false},
+		"exact untagged payout with two fee outputs":         {nil, true, 2, true, false, false},
+		"foreign spend with two fee outputs, untagged":       {nil, false, 2, true, false, false},
+		"foreign spend of F only, with fee change":           {nil, false, 1, true, false, true},
+		"exact payout spending F only, no fee change":        {nil, true, 0, true, false, true},
+		"tagged version spending F only, one change":         {txbuilder.BatchTagScript(1), true, 1, false, true, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -879,9 +883,15 @@ func TestBitcoinGenerate_RecoversAfterForeignSettlement(t *testing.T) {
 			record, err := btcwallet.EncodeBatch(first)
 			require.NoError(t, err)
 
-			// the settling tx spends both fee inputs of the record
+			// the settling tx spends both fee inputs of the record, or only the required one (the oldest)
 			tx := wire.NewMsgTx(2)
+			oldestFee := env.utxo(env.feeAddr, 1, 0, 0)
+
 			for _, in := range first.Tx.TxIn[len(first.Tx.TxIn)-2:] {
+				if tc.onlyF && in.PreviousOutPoint != (wire.OutPoint{Hash: oldestFee.txid, Index: oldestFee.vout}) {
+					continue
+				}
+
 				tx.AddTxIn(wire.NewTxIn(&in.PreviousOutPoint, nil, nil))
 			}
 
@@ -909,8 +919,13 @@ func TestBitcoinGenerate_RecoversAfterForeignSettlement(t *testing.T) {
 
 			env.settle(store, tx, settleAt)
 
-			// the oldest fee coin as of the settlement is the one that was not spent: height 20
+			// the oldest fee coin as of the settlement is the one that was not spent: height 20, or the top-up
+			// (height 10) when the settling tx spent only F
 			expected := env.utxo(env.feeAddr, 3, 0, 0)
+			if tc.onlyF {
+				expected = env.utxo(env.feeAddr, 2, 0, 0)
+			}
+
 			required := wire.OutPoint{Hash: expected.txid, Index: expected.vout}
 
 			if tc.change {
@@ -930,7 +945,7 @@ func TestBitcoinGenerate_RecoversAfterForeignSettlement(t *testing.T) {
 			next, err := btcGenerate(ops, env.simpleTxs()[1:], 2)
 			require.NoError(t, err)
 			require.True(t, spendsOutpoint(next, required), "the next batch spends the expected fee input")
-			require.Equal(t, 2, countGroup(next, btcwallet.GroupFee))
+			require.GreaterOrEqual(t, countGroup(next, btcwallet.GroupFee), 1)
 			require.Equal(t, uint32(settleAt), next.Tx.LockTime, "H is not below the block of the settlement")
 
 			if tc.alert {
@@ -940,7 +955,11 @@ func TestBitcoinGenerate_RecoversAfterForeignSettlement(t *testing.T) {
 			}
 
 			// the oracle derives the same F from the next record and the indexer's view
-			f, err := bitcointx.RequiredFeeInput(next, 2, store, true)
+			settling, err := store.GetTx(tx.TxHash())
+			require.NoError(t, err)
+
+			f, err := bitcointx.RequiredFeeInput(next, 2, store,
+				&bitcointx.PreviousSettlement{Batch: first, Tx: settling})
 			require.NoError(t, err)
 			require.NotNil(t, f)
 			require.Equal(t, required, *f)
