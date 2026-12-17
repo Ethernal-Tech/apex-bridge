@@ -3340,6 +3340,68 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			require.NoError(t, proc.ValidateAndAddClaim(claims, newTx(validTestAddress), appConfig))
 			require.Len(t, claims.BridgingRequestClaims, 1)
 		})
+
+		// The bridge contract adds a bridging request's amount to the source chain only when the
+		// claim's retry counter is zero, a refund claim with ShouldDecrementHotWallet and retry
+		// counter zero subtracts it again, and a failed refund batch gives nothing back. Once a
+		// refund was claimed, a later bridging claim would leave the source chain undercounted, so
+		// the request has to stay a refund even if its receiver is allowed again.
+		t.Run("request stays a refund after its refund batch failed and the receiver is allowed again", func(t *testing.T) {
+			appConfig := getAppConfig(true)
+			appConfig.TryCountLimits = cCore.TryCountLimits{
+				MaxBatchTryCount:  70,
+				MaxSubmitTryCount: 50,
+				MaxRefundTryCount: 50,
+			}
+			tx := newTx(validTestAddress)
+
+			// the bridging batch failed, and the receiver is now blocked
+			tx.BatchTryCount = 1
+
+			claims := &cCore.BridgeClaims{}
+			proc := newProc(NewRefundRequestProcessorSkyline(hclog.NewNullLogger(), chainInfos), newGateway(false, nil))
+
+			require.NoError(t, proc.ValidateAndAddClaim(claims, tx, appConfig))
+			require.Empty(t, claims.BridgingRequestClaims)
+			require.Len(t, claims.RefundRequestClaims, 1)
+			// the contract subtracts the amount from the source chain for this claim
+			require.True(t, claims.RefundRequestClaims[0].ShouldDecrementHotWallet)
+			require.Zero(t, claims.RefundRequestClaims[0].RetryCounter)
+
+			// the refund batch failed, and the receiver is allowed again
+			tx.BatchTryCount = 2
+			tx.RefundTryCount = 1
+
+			claims = &cCore.BridgeClaims{}
+			proc = newProc(NewRefundRequestProcessorSkyline(hclog.NewNullLogger(), chainInfos), newGateway(true, nil))
+
+			require.NoError(t, proc.ValidateAndAddClaim(claims, tx, appConfig))
+			require.Empty(t, claims.BridgingRequestClaims,
+				"a bridging claim with a non-zero retry counter does not add the amount back to the source chain")
+			require.Len(t, claims.RefundRequestClaims, 1)
+			// a refund retry: the contract does not subtract the amount a second time
+			require.True(t, claims.RefundRequestClaims[0].ShouldDecrementHotWallet)
+			require.Equal(t, uint64(1), claims.RefundRequestClaims[0].RetryCounter)
+		})
+
+		t.Run("request is dropped, not bridged, after its refund tries are used up", func(t *testing.T) {
+			appConfig := getAppConfig(true)
+			appConfig.TryCountLimits = cCore.TryCountLimits{
+				MaxBatchTryCount:  70,
+				MaxSubmitTryCount: 50,
+				MaxRefundTryCount: 50,
+			}
+			tx := newTx(validTestAddress)
+			tx.BatchTryCount = 51
+			tx.RefundTryCount = 51
+
+			claims := &cCore.BridgeClaims{}
+			proc := newProc(NewRefundRequestProcessorSkyline(hclog.NewNullLogger(), chainInfos), newGateway(true, nil))
+
+			require.ErrorContains(t, proc.ValidateAndAddClaim(claims, tx, appConfig), "try count exceeded")
+			require.Empty(t, claims.BridgingRequestClaims)
+			require.Empty(t, claims.RefundRequestClaims)
+		})
 	})
 
 	t.Run("ValidateAndAddClaim - native token - not first bridging address", func(t *testing.T) {

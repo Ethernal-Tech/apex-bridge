@@ -1842,6 +1842,27 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			require.Zero(t, claims.Count())
 			refundProcessor.AssertNotCalled(t, "HandleBridgingProcessorError", mock.Anything, mock.Anything, mock.Anything)
 		})
+
+		// The refund claim already took the amount off the source chain, and the bridge contract
+		// adds it back only for a bridging claim with a zero retry counter, so after a failed
+		// refund batch the request stays a refund even if its receiver is allowed again.
+		t.Run("request stays a refund after its refund batch failed and the receiver is allowed again", func(t *testing.T) {
+			ethTx := newEvmDestTx(common.DfmToWei(big.NewInt(utxoMinValue)))
+			ethTx.BatchTryCount = 2
+			ethTx.RefundTryCount = 1
+			appConfig := getAppConfig(true)
+			claims := &oCore.BridgeClaims{}
+
+			refundProcessor := &core.EthTxSuccessRefundProcessorMock{}
+			refundProcessor.On("HandleBridgingProcessorError", claims, ethTx, appConfig).Return(nil)
+
+			proc, gateway := newProc(refundProcessor, true, nil)
+
+			require.NoError(t, proc.ValidateAndAddClaim(claims, ethTx, appConfig))
+			require.Empty(t, claims.BridgingRequestClaims)
+			refundProcessor.AssertCalled(t, "HandleBridgingProcessorError", claims, ethTx, appConfig)
+			gateway.AssertNotCalled(t, "IsReceiverAllowed", mock.Anything, mock.Anything, mock.Anything)
+		})
 	})
 
 	t.Run("ValidateAndAddClaim valid - evm receiver and usdt", func(t *testing.T) {

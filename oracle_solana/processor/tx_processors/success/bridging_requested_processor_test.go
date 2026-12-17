@@ -670,6 +670,52 @@ func TestBridgingRequestedProcessor(t *testing.T) {
 		require.Zero(t, claims.Count())
 	})
 
+	// The refund claim already took the amount off the source chain, and the bridge contract adds
+	// it back only for a bridging claim with a zero retry counter, so after a failed refund batch
+	// the request goes to the refund processor even if its receiver is allowed again.
+	t.Run("ValidateAndAddClaim request stays a refund after its refund batch failed", func(t *testing.T) {
+		amount := common.LamportToWei(new(big.Int).SetUint64(utxoMinValue))
+
+		metadata, err := core.MarshalSolMetadata(core.BridgingRequestSolMetadata{
+			BridgingTxType:     common.BridgingTxTypeBridgingRequest,
+			DestinationChainID: common.ChainIDStrNexus,
+			SenderAddr:         "addr1",
+			Transactions: []core.BridgingRequestSolMetadataTransaction{
+				{Address: validEthTestAddr, Amount: amount, TokenID: solanaCurrencyID},
+			},
+			OperationFee: minOperationFee,
+			BridgingFee:  minFeeForBridging,
+		})
+		require.NoError(t, err)
+
+		// no expectations: a receiver check fails the test
+		gateway := &eth.EVMGatewaySmartContractMock{}
+
+		checkingProc := NewSolanaBridgingRequestedProcessor(NewRefundDisabledProcessor(), hclog.NewNullLogger(), nil,
+			oUtils.ReceiverCheckers{
+				common.ChainIDStrNexus: oUtils.NewReceiverChecker(common.ChainIDStrNexus, gateway, hclog.NewNullLogger()),
+			})
+
+		var txSig solana.Signature
+
+		copy(txSig[:], []byte("test_tx_sig_refund_retry_05"))
+
+		claims := &oCore.BridgeClaims{}
+		err = checkingProc.ValidateAndAddClaim(claims, &core.SolanaTx{
+			Metadata:       metadata,
+			OriginChainID:  common.ChainIDStrSolana,
+			TxSignature:    txSig,
+			Value:          new(big.Int).Add(amount, minFeeForBridging),
+			BatchTryCount:  2,
+			RefundTryCount: 1,
+		}, getAppConfig())
+
+		// refund is disabled here, so the refund processor returns its context as an error
+		require.ErrorContains(t, err, "refund already claimed")
+		require.Zero(t, claims.Count())
+		gateway.AssertNotCalled(t, "IsReceiverAllowed", mock.Anything, mock.Anything, mock.Anything)
+	})
+
 	t.Run("ValidateAndAddClaim multiple receivers valid", func(t *testing.T) {
 		amount := common.DfmToWei(new(big.Int).SetUint64(utxoMinValue))
 

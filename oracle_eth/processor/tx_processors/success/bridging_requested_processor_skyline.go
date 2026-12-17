@@ -56,6 +56,13 @@ func (*BridgingRequestedProcessorSkylineImpl) PreValidate(tx *core.EthTx, appCon
 func (p *BridgingRequestedProcessorSkylineImpl) ValidateAndAddClaim(
 	claims *oCore.BridgeClaims, tx *core.EthTx, appConfig *oCore.AppConfig,
 ) error {
+	// A bridging claim retried after a refund claim would never add the amount to the source chain,
+	// so a request that was refunded once stays a refund.
+	if tx.RefundTryCount > 0 {
+		return p.refundRequestProcessor.HandleBridgingProcessorError(
+			claims, tx, appConfig, nil, "refund already claimed for tx")
+	}
+
 	metadata, err := core.UnmarshalEthMetadata[core.BridgingRequestEthMetadata](
 		tx.Metadata)
 	if err != nil {

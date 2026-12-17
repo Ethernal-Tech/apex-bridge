@@ -58,6 +58,13 @@ func (*BridgingRequestedProcessorImpl) PreValidate(tx *core.SolanaTx, appConfig 
 func (p *BridgingRequestedProcessorImpl) ValidateAndAddClaim(
 	claims *oCore.BridgeClaims, tx *core.SolanaTx, appConfig *oCore.AppConfig,
 ) error {
+	// A bridging claim retried after a refund claim would never add the amount to the source chain,
+	// so a request that was refunded once stays a refund.
+	if tx.RefundTryCount > 0 {
+		return p.refundRequestProcessor.HandleBridgingProcessorError(
+			claims, tx, appConfig, nil, "refund already claimed for tx")
+	}
+
 	metadata, err := core.UnmarshalSolMetadata[core.BridgingRequestSolMetadata](tx.Metadata)
 	if err != nil {
 		return p.refundRequestProcessor.HandleBridgingProcessorError(

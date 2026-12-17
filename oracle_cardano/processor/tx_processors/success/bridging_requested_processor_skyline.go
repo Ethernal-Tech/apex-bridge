@@ -66,6 +66,13 @@ func (p *BridgingRequestedProcessorSkylineImpl) ValidateAndAddClaim(
 		return fmt.Errorf("unsupported chain id found in tx. chain id: %v", tx.OriginChainID)
 	}
 
+	// A bridging claim retried after a refund claim would never add the amount to the source chain,
+	// so a request that was refunded once stays a refund.
+	if tx.RefundTryCount > 0 {
+		return p.refundRequestProcessor.HandleBridgingProcessorError(
+			claims, tx, appConfig, nil, "refund already claimed for tx")
+	}
+
 	metadata, err := unmarshalBridgingRequestMetadata(chainConfig, tx.Metadata)
 	if err != nil {
 		return p.refundRequestProcessor.HandleBridgingProcessorError(
