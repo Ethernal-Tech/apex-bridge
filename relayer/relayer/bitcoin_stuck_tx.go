@@ -910,9 +910,47 @@ func (r *stuckTxRoutine) submitPackage(ctx context.Context, parent, child *wire.
 		return err
 	}
 
-	_, err = r.node.SubmitPackage(ctx, pkg.Txs())
+	res, err := r.node.SubmitPackage(ctx, pkg.Txs())
 
-	return err
+	return packageChildError(res, err)
+}
+
+// packageChildError reduces the answer of submitpackage to what happened to the child. The error
+// of submitpackage joins the refusals of every member, so an already-known parent would make a
+// rejected child look like a success; the child's own result decides. Without per-transaction
+// results the error is the node's answer to the whole call, minus the sentinels of the parent.
+func packageChildError(res *provider.PackageResult, err error) error {
+	if err == nil {
+		return nil
+	}
+
+	if res == nil || len(res.Txs) == 0 {
+		return err
+	}
+
+	childErr := res.Txs[len(res.Txs)-1].Error
+	if childErr == "" {
+		if res.Message == "success" {
+			return nil
+		}
+
+		// the child was not evaluated or accepted although the package failed
+		return fmt.Errorf("%w: %w: child has no result", provider.ErrRejected, provider.ErrPackageRejected)
+	}
+
+	msg := strings.ToLower(childErr)
+
+	switch {
+	case strings.Contains(msg, "txn-already-known"), strings.Contains(msg, "txn-already-in-mempool"):
+		return provider.ErrAlreadyKnown
+	case strings.Contains(msg, "already in block chain"), strings.Contains(msg, "already in utxo set"):
+		return provider.ErrAlreadyInChain
+	case strings.Contains(msg, "missing-inputs"), strings.Contains(msg, "missing inputs"),
+		strings.Contains(msg, "bad-txns-inputs-missingorspent"):
+		return fmt.Errorf("%w: %s", provider.ErrMissingInputs, childErr)
+	default:
+		return fmt.Errorf("%w: %w: %s", provider.ErrRejected, provider.ErrPackageRejected, childErr)
+	}
 }
 
 var (

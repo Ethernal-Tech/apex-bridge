@@ -137,7 +137,9 @@ type fakeStuckNode struct {
 	// broadcastFn decides the answer for a transaction; nil accepts it into the mempool
 	broadcastFn func(tx *wire.MsgTx) error
 	packageFn   func(txs []*wire.MsgTx) error
-	onStatus    func()
+	// packageResult, when set, answers submitpackage with a full result
+	packageResult func(txs []*wire.MsgTx) (*provider.PackageResult, error)
+	onStatus      func()
 	// hideEntry lists txids getmempoolentry does not find although the status says mempool
 	hideEntry map[chainhash.Hash]bool
 
@@ -231,6 +233,10 @@ func (n *fakeStuckNode) SubmitPackage(_ context.Context, txs []*wire.MsgTx) (*pr
 	defer n.mu.Unlock()
 
 	n.packages = append(n.packages, txs)
+
+	if n.packageResult != nil {
+		return n.packageResult(txs)
+	}
 
 	if n.packageFn != nil {
 		if err := n.packageFn(txs); err != nil {
@@ -1671,4 +1677,49 @@ func TestStuckTxLegacyRecordWithoutBatchRecordDegrades(t *testing.T) {
 	require.Empty(t, node.packages)
 	require.Nil(t, rig.get().CancelBoost)
 	require.Equal(t, 1, strings.Count(rig.logs.String(), "no batch record"))
+}
+
+// AD-1277 Codex round 5: an already-known parent does not mask a rejected child.
+func TestStuckTxPackageChildRejectionIsNotMaskedByAKnownParent(t *testing.T) {
+	node := newFakeStuckNode(200_000)
+	rig := newStuckRig(t, node)
+	rig.put(rig.fx.submission(t, 1, true, hSubmit))
+	node.addToMempool(rig.fx.b, rig.fx.bFee)
+	node.hideEntry = map[chainhash.Hash]bool{rig.fx.b.TxHash(): true} // the boost goes as a package
+
+	node.packageResult = func(txs []*wire.MsgTx) (*provider.PackageResult, error) {
+		return &provider.PackageResult{Message: "transaction failed", Txs: []provider.PackageTxResult{
+			{Txid: txs[0].TxHash(), Error: "txn-already-known"},
+			{Txid: txs[1].TxHash(), Error: "bad-txns-in-belowout"},
+		}}, errors.Join(
+			fmt.Errorf("%w: transaction failed", provider.ErrPackageRejected),
+			fmt.Errorf("%w: %w", provider.ErrRejected, provider.ErrAlreadyKnown),
+			fmt.Errorf("%w: bad-txns-in-belowout", provider.ErrRejected),
+		)
+	}
+
+	rig.step(hSubmit + 3)
+
+	boost := rig.get().Boost
+	require.NotNil(t, boost)
+	require.False(t, boost.Accepted, "the child was rejected, whatever the parent's state")
+	require.NotEmpty(t, boost.Rejected)
+}
+
+func TestStuckTxPackageParentAndChildKnownIsOK(t *testing.T) {
+	node := newFakeStuckNode(200_000)
+	rig := newStuckRig(t, node)
+	rig.put(rig.fx.submission(t, 1, true, hSubmit))
+	node.addToMempool(rig.fx.b, rig.fx.bFee)
+	node.hideEntry = map[chainhash.Hash]bool{rig.fx.b.TxHash(): true}
+
+	node.packageResult = func(txs []*wire.MsgTx) (*provider.PackageResult, error) {
+		return &provider.PackageResult{Message: "transaction failed", Txs: []provider.PackageTxResult{
+			{Txid: txs[0].TxHash(), Error: "txn-already-known"},
+			{Txid: txs[1].TxHash(), Error: "txn-already-in-mempool"},
+		}}, fmt.Errorf("%w: %w", provider.ErrRejected, provider.ErrAlreadyKnown)
+	}
+
+	rig.step(hSubmit + 3)
+	require.True(t, rig.get().Boost.Accepted)
 }
