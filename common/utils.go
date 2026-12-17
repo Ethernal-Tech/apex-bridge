@@ -274,6 +274,33 @@ func ExecuteCLICommand(binary string, args []string, workingDir string) (string,
 	return stdOutBuffer.String(), nil
 }
 
+// ExecuteCLICommandByExitCode runs binary and fails only when it cannot start or exits non-zero.
+// Unlike ExecuteCLICommand, output on stderr alone is not an error: `solana program deploy`
+// (Agave 4.x) always writes the buffer recovery phrase to stderr before deploying, also on
+// success. On failure the error carries stderr; on success stdout is returned.
+func ExecuteCLICommandByExitCode(binary string, args []string, workingDir string) (string, error) {
+	var (
+		stdErrBuffer bytes.Buffer
+		stdOutBuffer bytes.Buffer
+	)
+
+	cmd := exec.Command(binary, args...)
+	cmd.Stderr = &stdErrBuffer
+	cmd.Stdout = &stdOutBuffer
+	cmd.Dir = workingDir
+
+	if err := cmd.Run(); err != nil {
+		stdErr := strings.TrimSpace(stdErrBuffer.String())
+		if stdErr == "" {
+			return "", fmt.Errorf("error while executing command: %w", err)
+		}
+
+		return "", fmt.Errorf("error while executing command: %w: %s", err, stdErr)
+	}
+
+	return stdOutBuffer.String(), nil
+}
+
 func WaitForAmount(
 	ctx context.Context, receivedAmount *big.Int, getBalanceFn func(ctx context.Context) (*big.Int, error),
 	options ...infracommon.RetryConfigOption,

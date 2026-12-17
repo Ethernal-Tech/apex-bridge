@@ -331,7 +331,7 @@ func (p *upgradeProgramParams) Execute(outputter common.OutputFormatter) (common
 
 	defer cleanupAdminKey()
 
-	output, err := common.ExecuteCLICommand("solana", p.deployArgs(adminKeyPath), ".")
+	output, err := common.ExecuteCLICommandByExitCode("solana", p.deployArgs(adminKeyPath), ".")
 	if err != nil {
 		return nil, fmt.Errorf("solana program upgrade failed: %w", err)
 	}

@@ -117,6 +117,100 @@ func TestSolanaBridgeDataFetcher(t *testing.T) {
 		expectedTx, err := fetcher.FetchExpectedTx(common.ChainIDStrSolana)
 		require.Error(t, err)
 		require.ErrorContains(t, err, "failed to unmarshal payload")
+		require.ErrorContains(t, err, "legacy layout")
+		require.Nil(t, expectedTx)
+	})
+
+	// the legacy layout is the current one without ExpirySlot, its last 8 bytes
+	legacyRawPayload := func(t *testing.T, payload sendtx.SolanaPayload) []byte {
+		t.Helper()
+
+		raw, err := payload.Marshal()
+		require.NoError(t, err)
+
+		return raw[:len(raw)-8]
+	}
+
+	t.Run("FetchExpectedTx accepts a batch signed in the legacy layout", func(t *testing.T) {
+		chainID := common.ChainIDStrSolana
+		batchID := uint64(2055)
+		blockNumber := uint64(1_000)
+		blockhash := solana.Hash(solana.NewWallet().PublicKey())
+
+		rawPayload := legacyRawPayload(t, sendtx.SolanaPayload{
+			Blockhash: blockhash,
+			Receivers: []sendtx.PayloadReceiver{{Address: [32]byte{7}}},
+			FeeAmount: 11,
+			BatchID:   batchID,
+		})
+
+		bridgeSC := &eth.OracleBridgeSmartContractMock{}
+		bridgeSC.On("GetRawTransactionFromLastBatch").Return(rawPayload, nil).Once()
+
+		// no GetBlockBySlot: a legacy batch has no expiry slot to check
+		indexerDB := &solanaTxsStore.MockStorageHandler{}
+		indexerDB.On("GetBlockNumberByBlockhash", blockhash).Return(blockNumber, nil).Once()
+
+		fetcher := NewSolanaBridgeDataFetcher(context.Background(), bridgeSC,
+			map[string]solanaTxsStore.StorageHandler{chainID: indexerDB}, hclog.NewNullLogger(), appConfig)
+
+		expectedTx, err := fetcher.FetchExpectedTx(chainID)
+		require.NoError(t, err)
+		require.NotNil(t, expectedTx)
+
+		expectedMetadata, err := core.MarshalSolMetadata(core.BatchExecutedSolMetadata{
+			BridgingTxType: common.BridgingTxTypeBatchExecution,
+			BatchNonceID:   batchID,
+		})
+		require.NoError(t, err)
+
+		require.Equal(t, sha256.Sum256(rawPayload), expectedTx.Hash)
+		require.Equal(t, blockNumber+sol.BatchTTLOffset, expectedTx.TTL)
+		require.Equal(t, expectedMetadata, expectedTx.Metadata)
+
+		bridgeSC.AssertExpectations(t)
+		indexerDB.AssertExpectations(t)
+	})
+
+	t.Run("FetchExpectedTx rejects a legacy layout with trailing bytes", func(t *testing.T) {
+		rawPayload := append(legacyRawPayload(t, sendtx.SolanaPayload{
+			Blockhash: solana.Hash(solana.NewWallet().PublicKey()),
+			BatchID:   42,
+		}), 1, 2, 3, 4)
+
+		bridgeSC := &eth.OracleBridgeSmartContractMock{}
+		bridgeSC.On("GetRawTransactionFromLastBatch").Return(rawPayload, nil).Once()
+
+		fetcher := NewSolanaBridgeDataFetcher(context.Background(), bridgeSC, emptyIndexerDbs, hclog.NewNullLogger(), appConfig)
+
+		expectedTx, err := fetcher.FetchExpectedTx(common.ChainIDStrSolana)
+		require.ErrorContains(t, err, "4 trailing bytes")
+		require.Nil(t, expectedTx)
+	})
+
+	t.Run("FetchExpectedTx rejects a legacy layout cut off in a receiver", func(t *testing.T) {
+		blockhash := solana.Hash(solana.NewWallet().PublicKey())
+		first := sendtx.PayloadReceiver{Address: [32]byte{7}}
+		second := sendtx.PayloadReceiver{Address: [32]byte{8}}
+
+		raw := legacyRawPayload(t, sendtx.SolanaPayload{
+			Blockhash: blockhash, Receivers: []sendtx.PayloadReceiver{first, second}, BatchID: 42,
+		})
+		// the payload with only the first receiver, minus FeeAmount and BatchID, ends where the second
+		// receiver starts; cut in the middle of its address
+		secondStart := len(legacyRawPayload(t, sendtx.SolanaPayload{
+			Blockhash: blockhash, Receivers: []sendtx.PayloadReceiver{first}, BatchID: 42,
+		})) - 16
+		rawPayload := raw[:secondStart+16]
+
+		bridgeSC := &eth.OracleBridgeSmartContractMock{}
+		bridgeSC.On("GetRawTransactionFromLastBatch").Return(rawPayload, nil).Once()
+
+		fetcher := NewSolanaBridgeDataFetcher(context.Background(), bridgeSC, emptyIndexerDbs, hclog.NewNullLogger(), appConfig)
+
+		expectedTx, err := fetcher.FetchExpectedTx(common.ChainIDStrSolana)
+		require.ErrorContains(t, err, "failed to unmarshal payload")
+		require.ErrorContains(t, err, "legacy layout")
 		require.Nil(t, expectedTx)
 	})
 
