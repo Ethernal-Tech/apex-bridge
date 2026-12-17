@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/Ethernal-Tech/apex-bridge/batcher/batcher"
 	"github.com/Ethernal-Tech/apex-bridge/batcher/core"
@@ -20,6 +21,7 @@ type BatchManagerImpl struct {
 	ctx      context.Context
 	config   *core.BatcherManagerConfiguration
 	batchers []core.Batcher
+	wg       sync.WaitGroup
 }
 
 var _ core.BatcherManager = (*BatchManagerImpl)(nil)
@@ -118,8 +120,19 @@ func NewBatcherManager(
 
 func (bm *BatchManagerImpl) Start() {
 	for _, b := range bm.batchers {
-		go b.Start(bm.ctx)
+		bm.wg.Add(1)
+
+		go func() {
+			defer bm.wg.Done()
+
+			b.Start(bm.ctx)
+		}()
 	}
+}
+
+// Wait implements core.BatcherManager.
+func (bm *BatchManagerImpl) Wait() {
+	bm.wg.Wait()
 }
 
 type GetCardanoOpsParams struct {

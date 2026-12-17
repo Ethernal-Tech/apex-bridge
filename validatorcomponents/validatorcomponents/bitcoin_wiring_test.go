@@ -529,3 +529,27 @@ func TestBuildBitcoinComponents(t *testing.T) {
 		require.NoError(t, reopened.close())
 	})
 }
+
+// AD-1278: a node on a private network over authenticated http works with the AllowInsecureHTTP opt-in
+// in the base rate client the wiring builds, and is refused without it.
+func TestNewBitcoinBaseRateInsecureHTTP(t *testing.T) {
+	t.Parallel()
+
+	cfg := testBitcoinChainConfig("regtest")
+	cfg.NodeRPC = bitcointx.NodeRPC{URL: "http://10.1.2.3:8332", User: "u", Password: "p", AllowInsecureHTTP: true}
+	cfg.ApplyDefaults()
+
+	dir := t.TempDir()
+	dbs, err := openBitcoinIndexerDbs(dir, map[string]*oracleCore.BitcoinChainConfig{"bitcoin": cfg})
+	require.NoError(t, err)
+
+	t.Cleanup(func() { require.NoError(t, dbs.close()) })
+
+	fn, err := newBitcoinBaseRate(cfg, dbs["bitcoin"])
+	require.NoError(t, err)
+	require.NotNil(t, fn)
+
+	cfg.NodeRPC.AllowInsecureHTTP = false
+	_, err = newBitcoinBaseRate(cfg, dbs["bitcoin"])
+	require.Error(t, err)
+}

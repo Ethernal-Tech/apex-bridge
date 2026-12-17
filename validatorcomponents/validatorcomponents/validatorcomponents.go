@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"time"
 
 	api "github.com/Ethernal-Tech/apex-bridge/api"
@@ -47,10 +48,16 @@ import (
 const (
 	MainComponentName            = "validatorcomponents"
 	RelayerImitatorComponentName = "relayerimitator"
+
+	telemetryCloseTimeout = 10 * time.Second
 )
 
 type ValidatorComponentsImpl struct {
-	ctx                          context.Context
+	ctx context.Context
+	// cancel stops what runs on ctx, a context the components own (derived from the caller's)
+	cancel context.CancelFunc
+	// workers tracks the goroutines Start launched that read the databases
+	workers                      sync.WaitGroup
 	shouldRunAPI                 bool
 	oracleDB                     *bbolt.DB
 	db                           core.Database
@@ -79,6 +86,17 @@ func NewValidatorComponents(
 	shouldRunAPI bool,
 	logger hclog.Logger,
 ) (*ValidatorComponentsImpl, error) {
+	// the components run on a context of their own: Dispose cancels it, so nothing keeps reading the
+	// databases it closes, whether or not the caller ever cancels theirs
+	ctx, cancel := context.WithCancel(ctx)
+	created := false
+
+	defer func() {
+		if !created {
+			cancel()
+		}
+	}()
+
 	db, err := databaseaccess.NewDatabase(filepath.Join(appConfig.Settings.DbsPath, MainComponentName+".db"))
 	if err != nil {
 		return nil, fmt.Errorf("failed to open validator components database: %w", err)
@@ -315,8 +333,11 @@ func NewValidatorComponents(
 		}
 	}
 
+	created = true
+
 	return &ValidatorComponentsImpl{
 		ctx:               ctx,
+		cancel:            cancel,
 		shouldRunAPI:      shouldRunAPI,
 		oracleDB:          oracleDB,
 		db:                db,
@@ -373,17 +394,17 @@ func (v *ValidatorComponentsImpl) Start() error {
 	v.batcherManager.Start()
 
 	if v.shouldRunAPI {
-		go v.api.Start()
+		v.goWorker(v.api.Start)
 	}
 
-	go v.relayerImitator.Start(v.ctx)
+	v.goWorker(func() { v.relayerImitator.Start(v.ctx) })
 
 	if v.telemetry.IsEnabled() {
 		if err := v.telemetry.Start(); err != nil {
 			return fmt.Errorf("failed to start telemetry. error: %w", err)
 		}
 
-		go v.telemetryWorker.Start(v.ctx)
+		v.goWorker(func() { v.telemetryWorker.Start(v.ctx) })
 	}
 
 	v.logger.Debug("Started ValidatorComponents")
@@ -391,10 +412,44 @@ func (v *ValidatorComponentsImpl) Start() error {
 	return nil
 }
 
+// goWorker runs a component that reads the databases on its own goroutine, tracked by workers.
+func (v *ValidatorComponentsImpl) goWorker(run func()) {
+	v.workers.Add(1)
+
+	go func() {
+		defer v.workers.Done()
+
+		run()
+	}()
+}
+
+// stopConsumers cancels the context of the components and returns once the consumers of the databases
+// that are not oracles (the API, the batchers, the relayer imitator and the telemetry worker) have
+// stopped, so the databases can be closed. The oracles are disposed by Dispose itself.
+func (v *ValidatorComponentsImpl) stopConsumers() []error {
+	errs := make([]error, 0)
+
+	if v.cancel != nil {
+		v.cancel()
+	}
+
+	if v.shouldRunAPI {
+		if err := v.api.Dispose(); err != nil {
+			v.logger.Error("error while disposing api", "err", err)
+			errs = append(errs, fmt.Errorf("error while disposing api. err: %w", err))
+		}
+	}
+
+	v.workers.Wait()
+	v.batcherManager.Wait()
+
+	return errs
+}
+
 func (v *ValidatorComponentsImpl) Dispose() error {
 	v.logger.Info("Disposing ValidatorComponents")
 
-	errs := make([]error, 0)
+	errs := v.stopConsumers()
 
 	for _, indexerDB := range v.cardanoIndexerDbs {
 		err := indexerDB.Close()
@@ -446,13 +501,6 @@ func (v *ValidatorComponentsImpl) Dispose() error {
 		errs = append(errs, fmt.Errorf("failed to close oracle db. err %w", err))
 	}
 
-	if v.shouldRunAPI {
-		if err := v.api.Dispose(); err != nil {
-			v.logger.Error("error while disposing api", "err", err)
-			errs = append(errs, fmt.Errorf("error while disposing api. err: %w", err))
-		}
-	}
-
 	if err := v.bitcoinIndexerDbs.close(); err != nil {
 		v.logger.Error("Failed to close bitcoin indexer dbs", "err", err)
 		errs = append(errs, err)
@@ -463,7 +511,11 @@ func (v *ValidatorComponentsImpl) Dispose() error {
 		errs = append(errs, fmt.Errorf("failed to close validatorcomponents db. err: %w", err))
 	}
 
-	if err := v.telemetry.Close(v.ctx); err != nil {
+	// v.ctx is cancelled by now, which would make the server shutdown give up at once
+	closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(v.ctx), telemetryCloseTimeout)
+	defer closeCancel()
+
+	if err := v.telemetry.Close(closeCtx); err != nil {
 		v.logger.Error("Failed to close telemetry", "err", err)
 		errs = append(errs, fmt.Errorf("failed to close telemetry. err: %w", err))
 	}
