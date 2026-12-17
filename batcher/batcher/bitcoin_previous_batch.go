@@ -341,6 +341,7 @@ func (bco *BitcoinChainOperations) previousRequiredFeeInput(
 //     the fee change is not trusted, and F is what batch 1 uses, the oldest confirmed non-coinbase UTXO
 //     of the fee address, as of the height H of the settling tx (never the later height of the batch being
 //     built), so every validator and every version derives the same coin from the indexer's confirmed view.
+//     When the settlement left no such coin (it drained the fee pool), the first top-up confirmed after H.
 //
 // Runbook, for the second case: the fee keys were used outside the batcher. The CRITICAL ALERT in
 // resolvePreviousBatch is the signal: investigate how a quorum of fee keys signed a transaction the
@@ -360,21 +361,36 @@ func (bco *BitcoinChainOperations) nextFeeInput(
 		}, nil
 	}
 
-	utxos, err := bco.db.GetUTXOsByAddress(feeAddr, spender.Height)
+	utxos, coins, idx, err := bco.oldestFeeCoinAsOf(feeAddr, spender.Height)
 	if err != nil {
-		return nil, fmt.Errorf("get UTXOs of %s as of %d: %w", feeAddr, spender.Height, err)
+		return nil, err
 	}
 
-	coins := make([]bitcointx.FeeCoin, len(utxos))
-	for i, u := range utxos {
-		coins[i] = bitcointx.FeeCoin{
-			OutPoint: wire.OutPoint{Hash: u.TxID, Index: u.Vout}, Height: u.Height, Coinbase: u.Coinbase,
+	if idx < 0 {
+		// The settlement drained the fee pool: no non-coinbase fee coin existed at H, and none ever will
+		// (a coin that exists at H stays in that view whatever happens later). The first top-up after H is
+		// F then: the first non-coinbase fee coin by (height, txid as displayed, vout) among the confirmed
+		// coins, which is the oldest of everything the fee address has, so it is also the oldest fee input
+		// of the record of batch id+1 that the oracle uses (every coin from before H is spent). A view that
+		// has not confirmed it yet finds none and waits. It is looked up in the latest confirmed block: a
+		// coin from after H that is already spent is a fee-key spend outside the batcher, and then F is
+		// missing in the build, which is the F-missing alert.
+		tip, tipErr := bco.db.GetLatestConfirmedPoint()
+		if tipErr != nil {
+			return nil, fmt.Errorf("the latest confirmed block, for the fee pool drained by %s: %w", spender.TxID, tipErr)
+		}
+
+		if tip != nil && tip.Height > spender.Height {
+			utxos, coins, idx, err = bco.oldestFeeCoinAsOf(feeAddr, tip.Height)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
-	idx := bitcointx.OldestFeeCoin(coins)
 	if idx < 0 {
-		return nil, fmt.Errorf("%w: no non-coinbase fee UTXO as of %d to follow the settlement %s of batch %d",
+		return nil, fmt.Errorf("%w: no non-coinbase fee UTXO as of %d to follow the settlement %s of batch %d: "+
+			"top up the fee address, the first top-up is the required fee input",
 			txbuilder.ErrFeePoolInsufficient, spender.Height, spender.TxID, id)
 	}
 
@@ -385,6 +401,26 @@ func (bco *BitcoinChainOperations) nextFeeInput(
 	return &provider.Utxo{
 		OutPoint: coins[idx].OutPoint, Value: utxos[idx].Value, Confirmed: true, BlockHeight: utxos[idx].Height,
 	}, nil
+}
+
+// oldestFeeCoinAsOf is the oldest non-coinbase fee coin (bitcointx.OldestFeeCoin) among the UTXOs of the
+// address as of the height, with the UTXOs and their coins; idx is -1 when there is none.
+func (bco *BitcoinChainOperations) oldestFeeCoinAsOf(
+	feeAddr string, height int64,
+) ([]*indexer.UTXO, []bitcointx.FeeCoin, int, error) {
+	utxos, err := bco.db.GetUTXOsByAddress(feeAddr, height)
+	if err != nil {
+		return nil, nil, -1, fmt.Errorf("get UTXOs of %s as of %d: %w", feeAddr, height, err)
+	}
+
+	coins := make([]bitcointx.FeeCoin, len(utxos))
+	for i, u := range utxos {
+		coins[i] = bitcointx.FeeCoin{
+			OutPoint: wire.OutPoint{Hash: u.TxID, Index: u.Vout}, Height: u.Height, Coinbase: u.Coinbase,
+		}
+	}
+
+	return utxos, coins, bitcointx.OldestFeeCoin(coins), nil
 }
 
 // findSettlement returns the confirmed transaction that spent a fee input of the batch, nil when none

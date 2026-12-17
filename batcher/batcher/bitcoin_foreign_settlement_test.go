@@ -438,6 +438,7 @@ func TestBitcoinGenerate_OnlyTheExactFormOfAVersionIsExpected(t *testing.T) {
 
 			tx := wire.NewMsgTx(2)
 			tx.AddTxIn(wire.NewTxIn(&first.Tx.TxIn[len(first.Tx.TxIn)-1].PreviousOutPoint, nil, nil))
+			tx.AddTxIn(wire.NewTxIn(&first.Tx.TxIn[0].PreviousOutPoint, nil, nil)) // a bridge coin
 
 			for _, out := range first.Tx.TxOut { // the receivers of the record, as a version pays them
 				if !bytes.Equal(out.PkScript, env.scripts.Bridge.PkScript()) &&
@@ -467,6 +468,74 @@ func TestBitcoinGenerate_OnlyTheExactFormOfAVersionIsExpected(t *testing.T) {
 				return
 			}
 
+			require.NoError(t, err)
+
+			if tc.alert {
+				require.Equal(t, 1, logs.count("CRITICAL ALERT"))
+			} else {
+				require.Zero(t, logs.count("CRITICAL"))
+			}
+		})
+	}
+}
+
+// AD-1306 (Codex): the shape of the inputs is part of the expected form too. The builders pay a version from
+// bridge coins and spend only fee coins in a cancel, so a tagged payout of fee inputs only, or a cancel that
+// spends a bridge coin, is the fee keys used outside the batcher: the alert fires.
+func TestBitcoinGenerate_ExpectedSettlementChecksTheInputs(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		cancel, bridgeInput, alert bool
+	}{
+		"a version of fee and bridge inputs":     {false, true, false},
+		"a tagged payout of fee inputs only":     {false, false, true},
+		"a cancel of fee inputs only":            {true, false, false},
+		"a cancel that spends a bridge coin too": {true, true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			env := newBtcEnv(t)
+			store := env.newStore(btcActiveTip)
+
+			ops0, _ := env.ops(0, store.clone(), btcFeeRef(60, 12_000), nil)
+			first, err := btcGenerate(ops0, env.simpleTxs(), 1)
+			require.NoError(t, err)
+
+			record, err := btcwallet.EncodeBatch(first)
+			require.NoError(t, err)
+
+			tx := wire.NewMsgTx(2)
+			tx.AddTxIn(wire.NewTxIn(&first.Tx.TxIn[len(first.Tx.TxIn)-1].PreviousOutPoint, nil, nil))
+
+			if tc.bridgeInput {
+				tx.AddTxIn(wire.NewTxIn(&first.Tx.TxIn[0].PreviousOutPoint, nil, nil))
+			}
+
+			tag := txbuilder.BatchTagScript(1)
+
+			if tc.cancel {
+				tag = txbuilder.CancelTagScript(1)
+			} else {
+				for _, out := range first.Tx.TxOut {
+					if !bytes.Equal(out.PkScript, env.scripts.Bridge.PkScript()) &&
+						!bytes.Equal(out.PkScript, env.scripts.Fee.PkScript()) &&
+						!bytes.Equal(out.PkScript, txbuilder.AnchorScript()) && out.Value > 0 {
+						tx.AddTxOut(wire.NewTxOut(out.Value, out.PkScript))
+					}
+				}
+			}
+
+			tx.AddTxOut(wire.NewTxOut(50_000, env.scripts.Fee.PkScript()))
+			tx.AddTxOut(anchor(txbuilder.AnchorValue))
+			tx.AddTxOut(wire.NewTxOut(0, tag))
+			env.settle(store, tx, 61)
+
+			ops, _ := env.ops(0, store, btcFeeRef(60, 12_000), &eth.ConfirmedBatch{ID: 1, RawTransaction: record})
+			logs := captureLogs(ops)
+
+			_, err = btcGenerate(ops, env.simpleTxs()[1:], 2)
 			require.NoError(t, err)
 
 			if tc.alert {
@@ -621,4 +690,76 @@ func TestBitcoinGenerate_HonestVersionsAndCancelsAreExpected(t *testing.T) {
 			require.True(t, spendsOutpoint(next, env.feeOutpoint(settling)))
 		})
 	}
+}
+
+// drainedFeePool is batch 1 settled by a foreign tx that spends every fee coin there is (and creates no fee
+// change), at height 61.
+func drainedFeePool(t *testing.T) *foreignSettlement {
+	t.Helper()
+
+	s := newForeignSettlement(t)
+
+	drain := wire.NewMsgTx(2)
+	pk, err := btcwallet.PkScriptFromAddress(s.env.receiverAddr(9), btccommon.NetworkRegtest)
+	require.NoError(t, err)
+
+	// the coins the foreign settlement left unspent (3 and 4) are spent in the same tx
+	for _, i := range []int{3, 4} {
+		c := s.coin(i)
+		drain.AddTxIn(wire.NewTxIn(&c, nil, nil))
+	}
+
+	drain.AddTxOut(wire.NewTxOut(9_000, pk))
+	s.env.settle(s.store, drain, 61)
+
+	return s
+}
+
+func (s *foreignSettlement) topUp(i int, value, height int64) wire.OutPoint {
+	u := s.env.utxo(s.env.feeAddr, i, value, height)
+	s.store.utxos = append(s.store.utxos, u)
+	s.store.addTx(u.txid, height, nil, nil, nil)
+
+	return wire.OutPoint{Hash: u.txid, Index: u.vout}
+}
+
+// AD-1306 (Codex): a foreign settlement that spent every fee coin leaves nothing as of its height. The first
+// top-up after it is F, among two in one block the one first by (txid, vout), and the oracle's rule (the oldest
+// fee input of the record) gives the same coin.
+func TestBitcoinGenerate_DrainedFeePoolRecoversWithTheFirstTopUp(t *testing.T) {
+	t.Parallel()
+
+	s := drainedFeePool(t)
+
+	// no top-up yet: nothing to build on, waiting for it (fee pool insufficient)
+	_, err := btcGenerate(s.opsFor(s.confirmed()), s.env.simpleTxs()[1:], 2)
+	require.ErrorIs(t, err, txbuilder.ErrFeePoolInsufficient)
+
+	// two top-ups in the same block at 65, and a later one at 68
+	a, b := s.topUp(6, 40_000, 65), s.topUp(7, 40_000, 65)
+	s.topUp(8, 40_000, 68)
+	s.store.tip = 74
+
+	want := a
+	if bitcointx.CompareOutPoints(b, a) < 0 {
+		want = b
+	}
+
+	ops := s.opsFor(s.confirmed())
+
+	next, err := btcGenerate(ops, s.env.simpleTxs()[1:], 2)
+	require.NoError(t, err)
+	require.True(t, spendsOutpoint(next, want), "F is the first top-up")
+
+	// the oracle derives the same coin from the record and the stored settlement
+	f, err := bitcointx.RequiredFeeInput(next, 2, s.store, &bitcointx.PreviousSettlement{
+		Batch: s.first, Tx: s.store.txs[s.tx.TxHash()],
+	})
+	require.NoError(t, err)
+	require.Equal(t, want, *f)
+
+	// and so does a batcher that restarted: the same coin
+	again, err := btcGenerate(s.opsFor(s.confirmed()), s.env.simpleTxs()[1:], 2)
+	require.NoError(t, err)
+	require.True(t, spendsOutpoint(again, want))
 }

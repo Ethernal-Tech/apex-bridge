@@ -152,7 +152,8 @@ func versionFormOf(tx *indexer.Tx, batch *wallet.Batch, id uint64) versionForm {
 //   - exactly one tag, SKYB of id with the receivers of the record, or SKYC of id and no receiver;
 //   - exactly one anchor output, of AnchorValue;
 //   - at most one output to the bridge script (change), exactly one to the fee script (fee change);
-//   - no other output than those and the receivers.
+//   - no other output than those and the receivers;
+//   - the inputs of the builders: a version spends at least one bridge coin, a cancel only fee coins.
 //
 // It says nothing about F: a tx that settled the batch has spent it already.
 func IsExpectedSettlement(tx *indexer.Tx, batch *wallet.Batch, id uint64) bool {
@@ -191,7 +192,21 @@ func IsExpectedSettlement(tx *indexer.Tx, batch *wallet.Batch, id uint64) bool {
 	}
 
 	// every other output is a receiver (payoutsOf), and a version pays exactly the receivers of the record
-	return anchors == 1 && tags == 1 && bridgeOuts <= 1 && feeOuts == 1
+	if anchors != 1 || tags != 1 || bridgeOuts > 1 || feeOuts != 1 {
+		return false
+	}
+
+	// the inputs the library builds: a payout or consolidation version always spends bridge coins (it
+	// pays from them), a cancel spends exactly the fee inputs of its batch and nothing else
+	if form.isCancel {
+		return len(tx.Inputs) > 0 && !slices.ContainsFunc(tx.Inputs, func(in indexer.TxInput) bool {
+			return in.Prevout == nil || !bytes.Equal(in.Prevout.PkScript, fee)
+		})
+	}
+
+	return slices.ContainsFunc(tx.Inputs, func(in indexer.TxInput) bool {
+		return in.Prevout != nil && bytes.Equal(in.Prevout.PkScript, bridge)
+	})
 }
 
 // spendsFeeCoin reports whether tx spends a coin of the fee address: the settlement of a batch spends its

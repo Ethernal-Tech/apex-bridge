@@ -178,6 +178,11 @@ func TestBitcoinGenerate_UnexpectedSettlementIsCritical(t *testing.T) {
 	foreign := func(env *btcEnv, store *fakeBtcStore, first *btcwallet.Batch, tag []byte, payRecorded, other bool) {
 		tx := wire.NewMsgTx(2)
 		tx.AddTxIn(wire.NewTxIn(&first.Tx.TxIn[len(first.Tx.TxIn)-1].PreviousOutPoint, nil, nil))
+
+		if _, isBatchTag := txbuilder.ParseBatchTag(tag); isBatchTag { // a version pays from bridge coins
+			tx.AddTxIn(wire.NewTxIn(&first.Tx.TxIn[0].PreviousOutPoint, nil, nil))
+		}
+
 		tx.AddTxOut(wire.NewTxOut(50_000, env.scripts.Fee.PkScript()))
 
 		if payRecorded {
@@ -897,6 +902,10 @@ func TestBitcoinGenerate_RecoversAfterForeignSettlement(t *testing.T) {
 				}
 
 				tx.AddTxIn(wire.NewTxIn(&in.PreviousOutPoint, nil, nil))
+			}
+
+			if tc.tag != nil { // a version pays from bridge coins, as the library builds it
+				tx.AddTxIn(wire.NewTxIn(&first.Tx.TxIn[0].PreviousOutPoint, nil, nil))
 			}
 
 			if tc.payRecord {
