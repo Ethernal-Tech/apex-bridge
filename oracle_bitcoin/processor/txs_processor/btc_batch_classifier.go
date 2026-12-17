@@ -715,16 +715,21 @@ func (c *classifier) verifyOlderSettlement(
 }
 
 // cancelShaped reports whether tx has the shape of a cancel of batch batchID, as the builder makes it
-// (txbuilder cancel.go): exactly one SKYC tag output of that id with value 0, at most one anchor of
-// exactly txbuilder.AnchorValue, and otherwise only outputs to the fee address (the fee change). No
-// bridge output, no empty script, no other output. Anything else is not cancel-shaped and stays a
+// (txbuilder cancel.go, which fails rather than omit the fee change when it would be dust): exactly three
+// outputs, in any order: one SKYC tag of that id with value 0, one anchor of exactly
+// txbuilder.AnchorValue and one non-empty output to the fee address (the fee change). No bridge output,
+// no empty script, no other output. Anything else is not cancel-shaped and stays a
 // critical unknown spend of bridge funds, never downgraded to "unverifiable".
 func (c *classifier) cancelShaped(tx *indexer.Tx, batchID uint64) bool {
 	if !readTags(tx).onlyCancel(batchID) {
 		return false
 	}
 
-	tags, anchors := 0, 0
+	if len(tx.Outputs) != 3 {
+		return false
+	}
+
+	tags, anchors, fees := 0, 0, 0
 
 	for _, o := range tx.Outputs {
 		if len(o.PkScript) == 0 {
@@ -745,12 +750,13 @@ func (c *classifier) cancelShaped(tx *indexer.Tx, batchID uint64) bool {
 
 			anchors++
 		case c.isFeeScript(o.PkScript):
+			fees++
 		default:
 			return false
 		}
 	}
 
-	return tags == 1 && anchors <= 1
+	return tags == 1 && anchors == 1 && fees == 1
 }
 
 func (c *classifier) isFeeScript(script []byte) bool {

@@ -197,6 +197,7 @@ func TestReceiverOlderCancelVerification(t *testing.T) {
 		f.receiver.WithSettledTxVerifier(v)
 		f.resolver.lookups[batchID] = olderBatch(core.BatchStatusFailed)
 		tx := f.bridgeSpend(48, 90, indexer.TxOutput{PkScript: txbuilder.CancelTagScript(batchID)},
+			indexer.TxOutput{Value: txbuilder.AnchorValue, PkScript: txbuilder.AnchorScript()},
 			indexer.TxOutput{Value: 150_000, PkScript: f.addrs.FeeScript})
 
 		require.Len(t, f.feed(tx), 1)
@@ -284,6 +285,21 @@ func TestReceiverOlderCancelVerification(t *testing.T) {
 		"a bridge output": func(f *receiverFixture) []indexer.TxOutput {
 			return []indexer.TxOutput{tag(0), anchor, f.bridgeOut(100_000)}
 		},
+		"the tag only": func(f *receiverFixture) []indexer.TxOutput {
+			return []indexer.TxOutput{tag(0)}
+		},
+		"the tag and an anchor": func(f *receiverFixture) []indexer.TxOutput {
+			return []indexer.TxOutput{tag(0), anchor}
+		},
+		"the tag and a fee output without an anchor": func(f *receiverFixture) []indexer.TxOutput {
+			return []indexer.TxOutput{tag(0), feeOut(f, 100_000)}
+		},
+		"the tag, an anchor and two fee outputs": func(f *receiverFixture) []indexer.TxOutput {
+			return []indexer.TxOutput{tag(0), anchor, feeOut(f, 50_000), feeOut(f, 50_000)}
+		},
+		"the tag, two anchors and a fee output": func(f *receiverFixture) []indexer.TxOutput {
+			return []indexer.TxOutput{tag(0), anchor, anchor, feeOut(f, 100_000)}
+		},
 		"two anchors": func(f *receiverFixture) []indexer.TxOutput {
 			return []indexer.TxOutput{tag(0), anchor, anchor, feeOut(f, 100_000)}
 		},
@@ -306,7 +322,8 @@ func TestReceiverOlderCancelVerification(t *testing.T) {
 		t.Parallel()
 
 		f, b, spec := topUpBatch(t, &fakeSettledVerifier{settled: true})
-		tx := spendOf(b, 90, []wire.OutPoint{spec.FeeInput}, wire.NewTxOut(150_000, b.Fee.PkScript()), skyc)
+		tx := spendOf(b, 90, []wire.OutPoint{spec.FeeInput}, wire.NewTxOut(150_000, b.Fee.PkScript()),
+			wire.NewTxOut(txbuilder.AnchorValue, txbuilder.AnchorScript()), skyc)
 
 		require.Len(t, f.feed(tx), 1)
 		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertOlderCancelUnverifiable])
