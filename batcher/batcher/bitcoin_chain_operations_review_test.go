@@ -267,8 +267,9 @@ func TestBitcoinGenerate_UnexpectedSettlementIsCritical(t *testing.T) {
 	}
 }
 
-// AD-1273: two different transactions spending the fee inputs of one batch is an inconsistent view.
-func TestBitcoinGenerate_ConflictingSettlementsAreCritical(t *testing.T) {
+// AD-1306: two different transactions spending two fee inputs of one batch: the spender of the required fee
+// input settles it, the other one is a CRITICAL ALERT (unexpected fee input spend) that changes nothing.
+func TestBitcoinGenerate_SpenderOfAnotherFeeInputIsAnAlertNotAStop(t *testing.T) {
 	t.Parallel()
 
 	env := newBtcEnv(t, func(c *bitcointx.BitcoinChainConfig) { c.MaxFeeUtxoCount = 2 })
@@ -300,8 +301,8 @@ func TestBitcoinGenerate_ConflictingSettlementsAreCritical(t *testing.T) {
 	logs := captureLogs(ops)
 
 	_, err = btcGenerate(ops, env.simpleTxs()[1:], 2)
-	require.ErrorIs(t, err, errBitcoinPreviousBatchConflict)
-	require.Equal(t, 1, logs.count("CRITICAL ALERT"))
+	require.NoError(t, err)
+	require.Equal(t, 1, logs.count("unexpected fee input spend"))
 }
 
 // AD-1273: a previous batch that stays unsettled escalates after some confirmed blocks (not rounds),
@@ -1024,7 +1025,8 @@ func TestBitcoinGenerate_PartialOverlapDoesNotSettle(t *testing.T) {
 }
 
 // AD-1306: a foreign spend of a top-up only (not of the required fee input) settles nothing for the oracle,
-// since a version that spends the required fee input may still confirm: the batcher stops.
+// since a version that spends the required fee input may still confirm: the batcher waits for the spender of
+// F, with the CRITICAL ALERT for the spend that is none.
 func TestBitcoinGenerate_SpendOfATopUpOnlyDoesNotSettle(t *testing.T) {
 	t.Parallel()
 
@@ -1062,6 +1064,6 @@ func TestBitcoinGenerate_SpendOfATopUpOnlyDoesNotSettle(t *testing.T) {
 	logs := captureLogs(ops)
 
 	_, err = btcGenerate(ops, env.simpleTxs()[1:], 2)
-	require.ErrorIs(t, err, errBitcoinUnexpectedSettlement)
-	require.Equal(t, 1, logs.count("CRITICAL ALERT"))
+	require.ErrorIs(t, err, errBitcoinPreviousBatchNotIndexed, "F is not spent: the batch is still in flight")
+	require.Equal(t, 1, logs.count("unexpected fee input spend"))
 }

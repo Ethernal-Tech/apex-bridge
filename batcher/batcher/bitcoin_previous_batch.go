@@ -106,23 +106,14 @@ func (bco *BitcoinChainOperations) resolvePreviousBatch(
 		return nil, fmt.Errorf("fee address of the previous record: %w", err)
 	}
 
-	if prev := bco.cachedSettlement(last.ID); prev != nil {
-		// a cached spender is confirmed history, but another tx may have spent a fee input of the record
-		// since (one that was not indexed yet when the cache was filled): look again, and on any difference
-		// drop the cache and resolve from scratch, which ends in the conflict hard stop
-		again, err := bco.findSettlement(previous, recordFeeAddr)
-		if err == nil && again != nil && again.TxID == bco.cachedSpender() {
-			return prev, nil
-		}
-
-		bco.dropSettlementCache()
-
-		if errors.Is(err, errBitcoinPreviousBatchConflict) {
-			return nil, err
-		}
+	spender, required, err := bco.locateSettlement(chainID, previous, last.ID, recordFeeAddr)
+	if spender == nil {
+		// nothing settles it in the confirmed view now: a cached settlement is stale
+		bco.mu.Lock()
+		bco.settled = nil
+		bco.mu.Unlock()
 	}
 
-	spender, err := bco.findSettlement(previous, recordFeeAddr)
 	if errors.Is(err, errBitcoinPreviousBatchNotIndexed) {
 		// a fee input of the record is not even indexed yet: that is the same wait
 		return nil, bco.previousUnresolved(chainID, last.ID, previous, err)
@@ -140,17 +131,14 @@ func (bco *BitcoinChainOperations) resolvePreviousBatch(
 		return nil, fmt.Errorf("transaction %s has height %d", spender.TxID, spender.Height)
 	}
 
+	// the settlement was looked up again (the spender of F and the oracle's row can differ from what was
+	// cached, a reorg can have moved the tx): the cache only spares the classification and the next F
+	if prev := bco.cachedSettlement(last.ID, spender); prev != nil {
+		return prev, nil
+	}
+
 	// the very classification the oracle settles the batch with, so that the batcher moves on exactly
 	// when the oracle sent its claim
-	required, err := bco.previousRequiredFeeInput(chainID, previous, last.ID)
-	if err != nil {
-		return nil, err
-	}
-
-	if err = bco.checkSpenderAgainstOracle(chainID, last.ID, spender); err != nil {
-		return nil, err
-	}
-
 	kind := bitcointx.ClassifySettlement(spender, previous, last.ID, required)
 
 	switch kind { //nolint:exhaustive
@@ -207,42 +195,112 @@ func (bco *BitcoinChainOperations) resolvePreviousBatch(
 	return prev, nil
 }
 
-func (bco *BitcoinChainOperations) cachedSpender() chainhash.Hash {
+// cachedSettlement returns the cached settlement of batch id when it is the one of the spender found now:
+// the same tx in the same block at the same height. It drops the cache otherwise.
+func (bco *BitcoinChainOperations) cachedSettlement(id uint64, spender *indexer.Tx) *previousBatch {
 	bco.mu.Lock()
 	defer bco.mu.Unlock()
 
-	if bco.settled == nil {
-		return chainhash.Hash{}
-	}
-
-	return bco.settled.spender
-}
-
-func (bco *BitcoinChainOperations) dropSettlementCache() {
-	bco.mu.Lock()
-	bco.settled = nil
-	bco.mu.Unlock()
-}
-
-// cachedSettlement returns the cached settlement of batch id when its transaction is still confirmed
-// at the same height, and drops the cache otherwise.
-func (bco *BitcoinChainOperations) cachedSettlement(id uint64) *previousBatch {
-	bco.mu.Lock()
 	cached := bco.settled
-	bco.mu.Unlock()
-
 	if cached == nil || cached.id != id {
 		return nil
 	}
 
-	tx, err := bco.db.GetTx(cached.spender)
-	if err == nil && tx.Height == cached.height && tx.BlockHash == cached.block {
+	if cached.spender == spender.TxID && cached.height == spender.Height && cached.block == spender.BlockHash {
 		return cached.prev
 	}
 
-	bco.mu.Lock()
 	bco.settled = nil
-	bco.mu.Unlock()
+
+	return nil
+}
+
+// locateSettlement finds the tx that settled the previous batch (nil while it is not in the confirmed view)
+// and the required fee input F of the previous record (nil when it cannot be told yet).
+//
+//   - When the oracle of this validator stored the settlement of the batch and its tx is in the confirmed view,
+//     that tx is the settlement. It must be the spender of F when F is known: the oracle's row disagreeing with
+//     the spender of F is a CRITICAL ALERT and a stop.
+//   - Otherwise F is resolved (the pin, the derivation from the record or from the oracle's settlement of the
+//     batch before it) and its spender is the settlement. While F is not known nothing is guessed: waits.
+//   - The spender of any other fee input of the record, a top-up the fee keys moved outside the batcher, is a
+//     CRITICAL ALERT (once per batch) and changes nothing: it does not settle the batch, F decides.
+//
+// A fee input that is spent only once, by a single tx, cannot have two spenders: no conflict exists for F.
+func (bco *BitcoinChainOperations) locateSettlement(
+	chainID string, previous *btcwallet.Batch, id uint64, feeAddr string,
+) (*indexer.Tx, *wire.OutPoint, error) {
+	required, err := bco.previousRequiredFeeInput(chainID, previous, id)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	row, err := bco.oracleSettlement(chainID, id)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var spender *indexer.Tx
+
+	switch {
+	case row != nil:
+		spender = row.Tx
+
+		if required != nil {
+			fSpender, err := bco.findSpender(*required, feeAddr)
+			if err != nil {
+				return nil, nil, err
+			}
+
+			if fSpender != nil && fSpender.TxID != spender.TxID {
+				telemetry.UpdateBatcherBitcoinSettlementUnexpected(chainID, id)
+				bco.logger.Error("CRITICAL ALERT: the oracle settled the previous Bitcoin batch with another "+
+					"transaction than the one that spent its required fee input in the indexer: Bitcoin batching stops",
+					"batchID", id, "spender", fSpender.TxID.String(), "oracle", spender.TxID.String())
+
+				return nil, nil, fmt.Errorf("%w: batch %d, spender of F %s, oracle %s",
+					errBitcoinOracleMismatch, id, fSpender.TxID, spender.TxID)
+			}
+		}
+	case required != nil:
+		if spender, err = bco.findSpender(*required, feeAddr); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	if err := bco.alertOnOtherFeeSpends(previous, id, feeAddr, spender); err != nil {
+		return nil, nil, err
+	}
+
+	return spender, required, nil
+}
+
+// alertOnOtherFeeSpends raises the CRITICAL ALERT for a tx that is not the settlement and spent a fee input
+// of the record. It only watches: it stops nothing and settles nothing.
+func (bco *BitcoinChainOperations) alertOnOtherFeeSpends(
+	previous *btcwallet.Batch, id uint64, feeAddr string, settlement *indexer.Tx, // nil: none found yet
+) error {
+	for i, in := range previous.Tx.TxIn {
+		if previous.Groups[i] != btcwallet.GroupFee {
+			continue
+		}
+
+		other, err := bco.findSpender(in.PreviousOutPoint, feeAddr)
+		if errors.Is(err, errBitcoinPreviousBatchNotIndexed) {
+			continue
+		}
+
+		if err != nil {
+			return err
+		}
+
+		if other != nil && (settlement == nil || other.TxID != settlement.TxID) {
+			bco.alertOnce("unexpectedFeeInputSpend", id, "CRITICAL ALERT: unexpected fee input spend: a transaction "+
+				"that does not settle the previous Bitcoin batch spent one of its fee inputs (the fee keys were used "+
+				"outside the batcher), it is ignored; investigate the compromise of the fee keys",
+				"batchID", id, "spender", other.TxID.String(), "input", in.PreviousOutPoint.String())
+		}
+	}
 
 	return nil
 }
@@ -369,22 +427,6 @@ func (bco *BitcoinChainOperations) previousRequiredFeeInput(
 	}
 
 	return pinned, nil
-}
-
-// checkSpenderAgainstOracle stops when the oracle of this validator stored another settling tx for the batch
-// than the spender found in the indexer: they must agree, one of the views is wrong.
-func (bco *BitcoinChainOperations) checkSpenderAgainstOracle(chainID string, id uint64, spender *indexer.Tx) error {
-	settled, err := bco.oracleSettlement(chainID, id)
-	if err != nil || settled == nil || settled.Tx.TxID == spender.TxID {
-		return err
-	}
-
-	telemetry.UpdateBatcherBitcoinSettlementUnexpected(chainID, id)
-	bco.logger.Error("CRITICAL ALERT: the oracle settled the previous Bitcoin batch with another transaction than "+
-		"the one that spent its fee input in the indexer: Bitcoin batching stops",
-		"batchID", id, "spender", spender.TxID.String(), "oracle", settled.Tx.TxID.String())
-
-	return fmt.Errorf("%w: batch %d, spender %s, oracle %s", errBitcoinOracleMismatch, id, spender.TxID, settled.Tx.TxID)
 }
 
 // nextFeeInput is the fee input batch id+1 must spend, derived from the settling tx of batch id and
@@ -528,37 +570,6 @@ func (bco *BitcoinChainOperations) oldestFeeCoinAsOf(
 	}
 
 	return utxos, coins, bitcointx.OldestFeeCoin(coins), nil
-}
-
-// findSettlement returns the confirmed transaction that spent a fee input of the batch, nil when none
-// did yet. Every version of a batch spends the same required fee input, so any of them is found by
-// looking at all the fee inputs of this one; two different spenders are an inconsistent view.
-func (bco *BitcoinChainOperations) findSettlement(batch *btcwallet.Batch, feeAddr string) (*indexer.Tx, error) {
-	var found *indexer.Tx
-
-	for i, in := range batch.Tx.TxIn {
-		if batch.Groups[i] != btcwallet.GroupFee {
-			continue
-		}
-
-		spender, err := bco.findSpender(in.PreviousOutPoint, feeAddr)
-		if err != nil {
-			return nil, err
-		}
-
-		switch {
-		case spender == nil:
-		case found == nil:
-			found = spender
-		case found.TxID != spender.TxID:
-			bco.logger.Error("CRITICAL ALERT: two transactions spent the fee inputs of the previous Bitcoin batch",
-				"first", found.TxID.String(), "second", spender.TxID.String())
-
-			return nil, fmt.Errorf("%w: %s and %s", errBitcoinPreviousBatchConflict, found.TxID, spender.TxID)
-		}
-	}
-
-	return found, nil
 }
 
 // findSpender returns the confirmed transaction that spent the fee address outpoint, nil while it is

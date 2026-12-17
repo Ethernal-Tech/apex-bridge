@@ -151,7 +151,8 @@ func versionFormOf(tx *indexer.Tx, batch *wallet.Batch, id uint64) versionForm {
 //
 //   - exactly one tag, SKYB of id with the receivers of the record, or SKYC of id and no receiver;
 //   - exactly one anchor output, of AnchorValue;
-//   - at most one output to the bridge script (change), exactly one to the fee script (fee change);
+//   - at most one output to the bridge script (change; none in a cancel), exactly one to the fee script (fee
+//     change), the tag output of value 0;
 //   - no other output than those and the receivers;
 //   - the inputs of the builders: a version spends at least one bridge coin and no input but bridge and fee
 //     coins, a cancel only fee coins.
@@ -184,9 +185,18 @@ func IsExpectedSettlement(tx *indexer.Tx, batch *wallet.Batch, id uint64) bool {
 		case bytes.Equal(out.PkScript, fee):
 			feeOuts++
 		default:
+			// the builders write the tag with value 0
 			if _, ok := txbuilder.ParseBatchTag(out.PkScript); ok {
+				if out.Value != 0 {
+					return false
+				}
+
 				tags++
 			} else if _, ok := txbuilder.ParseCancelTag(out.PkScript); ok {
+				if out.Value != 0 {
+					return false
+				}
+
 				tags++
 			}
 		}
@@ -194,6 +204,11 @@ func IsExpectedSettlement(tx *indexer.Tx, batch *wallet.Batch, id uint64) bool {
 
 	// every other output is a receiver (payoutsOf), and a version pays exactly the receivers of the record
 	if anchors != 1 || tags != 1 || bridgeOuts > 1 || feeOuts != 1 {
+		return false
+	}
+
+	// cancel_b is the fee change, the anchor and the tag: it never has a bridge output
+	if form.isCancel && bridgeOuts != 0 {
 		return false
 	}
 

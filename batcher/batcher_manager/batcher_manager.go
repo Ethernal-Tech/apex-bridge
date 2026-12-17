@@ -24,6 +24,21 @@ type BatchManagerImpl struct {
 
 var _ core.BatcherManager = (*BatchManagerImpl)(nil)
 
+// Option changes how NewBatcherManager builds the chain operations; existing callers pass none.
+type Option func(*options)
+
+type options struct {
+	bitcoinSettledBatches batcher.BitcoinSettledBatchLookup
+}
+
+// WithBitcoinSettledBatchLookup gives every Bitcoin chain operations the settlements the Bitcoin oracle of the
+// same validator stored (its database, which has GetSettledBatch): after a restart the batcher takes the
+// required fee input of the previous batch from them. Without it a restarted batcher that cannot derive that
+// input from the last batch's record waits.
+func WithBitcoinSettledBatchLookup(lookup batcher.BitcoinSettledBatchLookup) Option {
+	return func(o *options) { o.bitcoinSettledBatches = lookup }
+}
+
 func NewBatcherManager(
 	ctx context.Context,
 	config *core.BatcherManagerConfiguration,
@@ -37,7 +52,14 @@ func NewBatcherManager(
 	bridgingAddressesManager common.BridgingAddressesManager,
 	bridgingAddressesCoordinator common.BridgingAddressesCoordinator,
 	logger hclog.Logger,
+	opts ...Option,
 ) (*BatchManagerImpl, error) {
+	var settings options
+
+	for _, opt := range opts {
+		opt(&settings)
+	}
+
 	var (
 		err      error
 		batchers = make([]core.Batcher, 0, len(config.Chains))
@@ -84,6 +106,7 @@ func NewBatcherManager(
 				BitcoinIndexerDBs:   bitcoinIndexerDbs,
 				SecretsManager:      secretsManager,
 				BridgeSmartContract: bridgeSmartContract,
+				SettledBatches:      settings.bitcoinSettledBatches,
 				Logger:              chainLogger,
 			})
 			if err != nil {
@@ -147,7 +170,9 @@ type GetBitcoinOpsParams struct {
 	BitcoinIndexerDBs   map[string]batcher.BitcoinIndexerStore
 	SecretsManager      secrets.SecretsManager
 	BridgeSmartContract eth.IBridgeSmartContract
-	Logger              hclog.Logger
+	// SettledBatches is optional (nil: a restarted batcher waits for what it cannot derive itself)
+	SettledBatches batcher.BitcoinSettledBatchLookup
+	Logger         hclog.Logger
 }
 
 func getCardanoOperations(params GetCardanoOpsParams) (core.ChainOperations, error) {
@@ -235,6 +260,10 @@ func getBitcoinOperations(params GetBitcoinOpsParams) (core.ChainOperations, err
 	)
 	if err != nil {
 		return nil, err
+	}
+
+	if params.SettledBatches != nil {
+		operations.SetSettledBatchLookup(params.SettledBatches)
 	}
 
 	return operations, nil

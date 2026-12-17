@@ -247,7 +247,7 @@ func TestBitcoinGenerate_RestartBuildsAfterTheSettlementOfThePreviousBatch(t *te
 
 	for name, foreign := range map[string]bool{
 		"another honest version of batch 2": false, "a foreign spend": true, "a foreign spend of F only": true,
-		"a foreign spend of the non-F input only (input conflict, a hard stop)": true,
+		"a foreign spend of the non-F input only (waits for the spender of F)": true,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -285,7 +285,7 @@ func TestBitcoinGenerate_RestartBuildsAfterTheSettlementOfThePreviousBatch(t *te
 					isF := in.PreviousOutPoint == change
 					if s.second.Groups[i] == btcwallet.GroupFee &&
 						(!strings.HasSuffix(name, "F only") || isF) &&
-						(!strings.HasSuffix(name, "non-F input only (input conflict, a hard stop)") || !isF) {
+						(!strings.HasSuffix(name, "non-F input only (waits for the spender of F)") || !isF) {
 						tx.AddTxIn(wire.NewTxIn(&in.PreviousOutPoint, nil, nil))
 					}
 				}
@@ -302,9 +302,9 @@ func TestBitcoinGenerate_RestartBuildsAfterTheSettlementOfThePreviousBatch(t *te
 
 			next, err := btcGenerate(restarted, s.env.simpleTxs()[1:], 3)
 
-			if strings.Contains(name, "hard stop") {
-				require.ErrorIs(t, err, errBitcoinUnexpectedSettlement)
-				require.Equal(t, 1, logs.count("CRITICAL ALERT"))
+			if strings.Contains(name, "waits") {
+				require.ErrorIs(t, err, errBitcoinPreviousBatchNotIndexed)
+				require.Equal(t, 1, logs.count("unexpected fee input spend"))
 
 				return
 			}
@@ -324,7 +324,8 @@ func TestBitcoinGenerate_RestartBuildsAfterTheSettlementOfThePreviousBatch(t *te
 
 // AD-1306 (Codex): without the oracle's settlement of the batch before (the lookup is not wired, or has no row
 // yet) a restarted batcher cannot tell F of the previous record, whichever fee input the visible spender
-// spends: it waits and does not advance, and follows the oracle's settlement once it is stored.
+// spends: it waits and does not advance. With it, F is known, the spend of the other input is only an alert,
+// and the batcher follows the spender of F once it is indexed.
 func TestBitcoinGenerate_RestartWaitsForTheOraclesSettlement(t *testing.T) {
 	t.Parallel()
 
@@ -335,7 +336,7 @@ func TestBitcoinGenerate_RestartWaitsForTheOraclesSettlement(t *testing.T) {
 	store.utxos = append(store.utxos, g)
 	store.addTx(g.txid, 65, nil, nil, nil)
 
-	// only the non-F input of batch 2 is spent first: a spend the oracle would not settle
+	// only the non-F input of batch 2 is spent first
 	pk, err := btcwallet.PkScriptFromAddress(s.env.receiverAddr(8), btccommon.NetworkRegtest)
 	require.NoError(t, err)
 
@@ -354,7 +355,7 @@ func TestBitcoinGenerate_RestartWaitsForTheOraclesSettlement(t *testing.T) {
 	restarted, _ := s.env.ops(2, store, btcFeeRef(72, 12_000), s.prev)
 	logs := captureLogs(restarted)
 
-	// not wired: waits, builds nothing, and does not claim anything
+	// not wired: waits, builds nothing
 	_, err = btcGenerate(restarted, s.env.simpleTxs()[1:], 3)
 	require.ErrorIs(t, err, errBitcoinPreviousBatchNotIndexed)
 
@@ -363,14 +364,22 @@ func TestBitcoinGenerate_RestartWaitsForTheOraclesSettlement(t *testing.T) {
 
 	_, err = btcGenerate(restarted, s.env.simpleTxs()[1:], 3)
 	require.ErrorIs(t, err, errBitcoinPreviousBatchNotIndexed)
-	require.Zero(t, logs.count("CRITICAL"))
 
-	// the oracle stored it: F is the fee change of batch 1, so the spend of the other input settles nothing
+	// the oracle stored batch 1: F is the fee change of batch 1, the spend of the other input settles nothing
 	restarted.SetSettledBatchLookup(s.batchOneSettled())
 
 	_, err = btcGenerate(restarted, s.env.simpleTxs()[1:], 3)
-	require.ErrorIs(t, err, errBitcoinUnexpectedSettlement)
-	require.Equal(t, 1, logs.count("CRITICAL ALERT"))
+	require.ErrorIs(t, err, errBitcoinPreviousBatchNotIndexed)
+	require.Equal(t, 1, logs.count("unexpected fee input spend"))
+
+	// the spender of F arrives: followed
+	spendF := wire.NewMsgTx(2)
+	spendF.AddTxIn(wire.NewTxIn(&change, nil, nil))
+	spendF.AddTxOut(wire.NewTxOut(60_000, pk))
+	s.env.settle(store, spendF, 72)
+
+	_, err = btcGenerate(restarted, s.env.simpleTxs()[1:], 3)
+	require.NoError(t, err)
 }
 
 // AD-1306 (Codex): the pin of the batcher that built the record and the F the oracle derives from its stored
@@ -615,12 +624,18 @@ func TestBitcoinGenerate_ExpectedSettlementChecksTheInputs(t *testing.T) {
 
 	for name, tc := range map[string]struct {
 		cancel, bridgeInput, alert, thirdParty bool
+		tagValue                               int64
+		bridgeOut                              bool
 	}{
-		"a version of fee and bridge inputs":       {false, true, false, false},
-		"a tagged payout of fee inputs only":       {false, false, true, false},
-		"a cancel of fee inputs only":              {true, false, false, false},
-		"a cancel that spends a bridge coin too":   {true, true, true, false},
-		"a version with an input of a third party": {false, true, true, true},
+		"a version of fee and bridge inputs":       {cancel: false, bridgeInput: true},
+		"a tagged payout of fee inputs only":       {cancel: false, alert: true},
+		"a cancel of fee inputs only":              {cancel: true},
+		"a cancel that spends a bridge coin too":   {cancel: true, bridgeInput: true, alert: true},
+		"a version with an input of a third party": {bridgeInput: true, alert: true, thirdParty: true},
+		"a version with a tag that carries value":  {bridgeInput: true, alert: true, tagValue: 1},
+		"a cancel with a tag that carries value":   {cancel: true, alert: true, tagValue: 1},
+		"a cancel with a bridge output":            {cancel: true, alert: true, bridgeOut: true},
+		"a version with a bridge change":           {bridgeInput: true, bridgeOut: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -662,8 +677,13 @@ func TestBitcoinGenerate_ExpectedSettlementChecksTheInputs(t *testing.T) {
 			}
 
 			tx.AddTxOut(wire.NewTxOut(50_000, env.scripts.Fee.PkScript()))
+
+			if tc.bridgeOut {
+				tx.AddTxOut(wire.NewTxOut(20_000, env.scripts.Bridge.PkScript()))
+			}
+
 			tx.AddTxOut(anchor(txbuilder.AnchorValue))
-			tx.AddTxOut(wire.NewTxOut(0, tag))
+			tx.AddTxOut(wire.NewTxOut(tc.tagValue, tag))
 			env.settle(store, tx, 61)
 
 			ops, _ := env.ops(0, store, btcFeeRef(60, 12_000), &eth.ConfirmedBatch{ID: 1, RawTransaction: record})
@@ -683,55 +703,97 @@ func TestBitcoinGenerate_ExpectedSettlementChecksTheInputs(t *testing.T) {
 
 func anchor(value int64) *wire.TxOut { return wire.NewTxOut(value, txbuilder.AnchorScript()) }
 
-// AD-1306 (security): the fee keys spend only a forged top-up A in S, and later the real F in T. A batcher
-// without the pin that sees S first has F from the oracle's settlement of batch 1, so S spends no F: for the
-// oracle it is an input conflict, nothing is claimed and the batcher stops; it stays stopped when T is indexed.
+// AD-1306 (security): the fee keys spend only a top-up in S, and later the real F in T. The batcher never builds
+// on the change of S: it follows the spender of F, T. S is the alert "unexpected fee input spend".
+//
+// sThenT runs it: with a pin and no oracle row, with the oracle's row of batch 2 (the settling tx T), or with
+// neither (it waits for T whatever happens).
 func TestBitcoinGenerate_RestartDoesNotFollowAForgedSpenderBeforeTheRealOne(t *testing.T) {
 	t.Parallel()
 
-	s := newSecondBatch(t, true)
+	for name, tc := range map[string]struct{ pin, row, indexT bool }{
+		"S then T, with the oracle row": {false, true, true},
+		"S then T, with only a pin":     {true, false, true},
+		"S only, no row, no pin":        {false, false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	forged := s.env.utxo(s.env.feeAddr, 8, 0, 0)
-	forgedOut := wire.OutPoint{Hash: forged.txid, Index: forged.vout}
-	require.True(t, spendsOutpoint(s.second, forgedOut), "the fixture's batch 2 spends the forged top-up")
+			s := newSecondBatch(t)
+			change := s.env.feeOutpoint(s.first.Tx)
 
-	pk, err := btcwallet.PkScriptFromAddress(s.env.receiverAddr(8), btccommon.NetworkRegtest)
-	require.NoError(t, err)
+			var topUp wire.OutPoint
 
-	spend := func(op wire.OutPoint) *wire.MsgTx {
-		tx := wire.NewMsgTx(2)
-		tx.AddTxIn(wire.NewTxIn(&op, nil, nil))
-		tx.AddTxOut(wire.NewTxOut(60_000, pk))
+			for i, in := range s.second.Tx.TxIn {
+				if s.second.Groups[i] == btcwallet.GroupFee && in.PreviousOutPoint != change {
+					topUp = in.PreviousOutPoint
+				}
+			}
 
-		return tx
+			pk, err := btcwallet.PkScriptFromAddress(s.env.receiverAddr(8), btccommon.NetworkRegtest)
+			require.NoError(t, err)
+
+			spend := func(op wire.OutPoint, withChange bool) *wire.MsgTx {
+				tx := wire.NewMsgTx(2)
+				tx.AddTxIn(wire.NewTxIn(&op, nil, nil))
+				tx.AddTxOut(wire.NewTxOut(60_000, pk))
+
+				if withChange {
+					tx.AddTxOut(wire.NewTxOut(9_000, s.env.scripts.Fee.PkScript()))
+				}
+
+				return tx
+			}
+
+			store := s.mk(74)
+			g := s.env.utxo(s.env.feeAddr, 6, 30_000, 65)
+			store.utxos = append(store.utxos, g)
+			store.addTx(g.txid, 65, nil, nil, nil)
+
+			sTx, tTx := spend(topUp, true), spend(change, false)
+			s.env.settle(store, sTx, 70) // S: the change of S must never become F
+
+			var ops *BitcoinChainOperations
+
+			ops, _ = s.env.ops(2, store, btcFeeRef(72, 12_000), s.prev)
+
+			if tc.pin {
+				ops.pinned = s.builder.pinned // the batcher that built batch 2
+				require.NotNil(t, ops.pinned)
+			}
+
+			if tc.row {
+				rows := s.batchOneSettled()
+				rows[2] = oracleSettled(s.record, tTx.TxHash())
+				ops.SetSettledBatchLookup(rows)
+			} else if !tc.pin {
+				ops.SetSettledBatchLookup(s.batchOneSettled())
+			}
+
+			logs := captureLogs(ops)
+
+			_, err = btcGenerate(ops, s.env.simpleTxs()[1:], 3)
+			require.ErrorIs(t, err, errBitcoinPreviousBatchNotIndexed, "only S is there: waits")
+			require.Equal(t, 1, logs.count("unexpected fee input spend"))
+
+			if !tc.indexT {
+				// and without F known it waits even when nothing else is there
+				return
+			}
+
+			s.env.settle(store, tTx, 72) // T, the spend of F
+
+			next, err := btcGenerate(ops, s.env.simpleTxs()[1:], 3)
+			require.NoError(t, err)
+			require.False(t, spendsOutpoint(next, s.env.feeOutpoint(sTx)), "never on the change of S")
+			require.GreaterOrEqual(t, int64(next.Tx.LockTime), int64(70))
+		})
 	}
-
-	store := s.mk(74)
-	g := s.env.utxo(s.env.feeAddr, 6, 30_000, 65)
-	store.utxos = append(store.utxos, g)
-	store.addTx(g.txid, 65, nil, nil, nil)
-
-	s.env.settle(store, spend(forgedOut), 70) // S
-
-	restarted, _ := s.env.ops(2, store, btcFeeRef(72, 12_000), s.prev)
-	restarted.SetSettledBatchLookup(s.batchOneSettled())
-
-	logs := captureLogs(restarted)
-
-	_, err = btcGenerate(restarted, s.env.simpleTxs()[1:], 3)
-	require.ErrorIs(t, err, errBitcoinUnexpectedSettlement)
-	require.Equal(t, 1, logs.count("CRITICAL ALERT"))
-
-	// T, the spend of the real F (the fee change of batch 1), is indexed later
-	s.env.settle(store, spend(s.env.feeOutpoint(s.first.Tx)), 72) // T
-
-	_, err = btcGenerate(restarted, s.env.simpleTxs()[1:], 3)
-	require.Error(t, err)
 }
 
-// AD-1306 (security): a cached settlement is checked again every round: a second tx that spends the other fee
-// input of the record (it was not indexed when the cache was filled) drops the cache, and the batcher stops
-// on the conflict.
+// AD-1306 (security): a cached settlement is looked up again every round. A later spender of the other fee input
+// of the record (it was not indexed when the cache was filled) is the alert "unexpected fee input spend", and
+// changes nothing: the settlement is the spender of F.
 func TestBitcoinGenerate_CachedSettlementSeesALaterSecondSpender(t *testing.T) {
 	t.Parallel()
 
@@ -754,9 +816,9 @@ func TestBitcoinGenerate_CachedSettlementSeesALaterSecondSpender(t *testing.T) {
 	logs := captureLogs(ops)
 
 	_, err = btcGenerate(ops, s.env.simpleTxs()[1:], 2)
-	require.ErrorIs(t, err, errBitcoinPreviousBatchConflict)
-	require.Equal(t, 1, logs.count("CRITICAL ALERT"))
-	require.Nil(t, ops.settled)
+	require.NoError(t, err)
+	require.Equal(t, 1, logs.count("unexpected fee input spend"))
+	require.NotNil(t, ops.settled)
 }
 
 // AD-1306: the versions and the cancels another validator's batcher builds (another H, another fee rate) have

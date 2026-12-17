@@ -127,6 +127,14 @@ type BitcoinSettledBatchLookup interface {
 	GetSettledBatch(chainID string, batchID uint64) (*btcoracle.SettledBatch, error)
 }
 
+// SettledBatchLookup is what SetSettledBatchLookup set, nil when none.
+func (bco *BitcoinChainOperations) SettledBatchLookup() BitcoinSettledBatchLookup {
+	bco.mu.Lock()
+	defer bco.mu.Unlock()
+
+	return bco.settlements
+}
+
 // SetSettledBatchLookup sets the oracle's settlements the batcher follows after a restart. Without it
 // (nil) a batch whose required fee input cannot be derived from its own record waits.
 func (bco *BitcoinChainOperations) SetSettledBatchLookup(l BitcoinSettledBatchLookup) {

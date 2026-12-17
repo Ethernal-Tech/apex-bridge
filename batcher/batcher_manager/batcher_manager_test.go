@@ -3,15 +3,18 @@ package batchermanager
 import (
 	"context"
 	"encoding/json"
+	"math/big"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/Ethernal-Tech/apex-bridge/batcher/batcher"
 	"github.com/Ethernal-Tech/apex-bridge/batcher/core"
+	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
 	cardanotx "github.com/Ethernal-Tech/apex-bridge/cardano"
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/eth"
+	btcoracle "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
 	eventTrackerStore "github.com/Ethernal-Tech/blockchain-event-tracker/store"
 	"github.com/Ethernal-Tech/cardano-infrastructure/indexer"
 	"github.com/Ethernal-Tech/cardano-infrastructure/secrets"
@@ -127,4 +130,81 @@ func TestBatcherManagerCreation(t *testing.T) {
 			&common.BridgingRequestStateUpdaterMock{ReturnNil: true}, nil, nil, hclog.NewNullLogger())
 		require.ErrorContains(t, err, "minFeeForBridging")
 	})
+}
+
+// unusedStore is an indexer store that is only handed over: nothing reads it while the operations are built.
+type unusedStore struct{ batcher.BitcoinIndexerStore }
+
+type fakeSettledBatches struct{}
+
+func (fakeSettledBatches) GetSettledBatch(string, uint64) (*btcoracle.SettledBatch, error) {
+	return nil, nil
+}
+
+// AD-1306: the Bitcoin chain operations that NewBatcherManager builds get the oracle's settled batches when the
+// option is given, and none (they wait) when it is not.
+func TestBatcherManagerBitcoinSettledBatchLookup(t *testing.T) {
+	secretsMngr, err := common.GetSecretsManager(filepath.Join(t.TempDir(), "stp"), "", true)
+	require.NoError(t, err)
+
+	_, err = bitcointx.GenerateAndStoreBatcherBitcoinWallet(secretsMngr, common.ChainIDStrBitcoin, false)
+	require.NoError(t, err)
+
+	minFee, err := common.SatsToWei(big.NewInt(1000))
+	require.NoError(t, err)
+
+	cfg := bitcointx.BitcoinChainConfig{
+		Network:           "regtest",
+		MinFeeForBridging: minFee,
+		NodeRPC:           bitcointx.NodeRPC{URL: "http://127.0.0.1:18443"},
+		FeeRate:           bitcointx.FeeRate{MaxFeeRateSatPerKvB: 1_000_000},
+		StuckTx:           bitcointx.StuckTx{MaxBoostFeeRateSatPerKvB: 1_000_000, MaxBoostFeeSats: 100_000},
+	}
+	cfg.ApplyDefaults()
+
+	raw, err := json.Marshal(cfg)
+	require.NoError(t, err)
+
+	chain := core.ChainConfig{ChainID: common.ChainIDStrBitcoin, ChainType: "Bitcoin", ChainSpecific: raw}
+	managerCfg := &core.BatcherManagerConfiguration{Chains: []core.ChainConfig{chain}}
+	dbs := map[string]batcher.BitcoinIndexerStore{common.ChainIDStrBitcoin: unusedStore{}}
+
+	for name, lookup := range map[string]batcher.BitcoinSettledBatchLookup{
+		"with the option": fakeSettledBatches{}, "without it": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var opts []Option
+			if lookup != nil {
+				opts = append(opts, WithBitcoinSettledBatchLookup(lookup))
+			}
+
+			// the manager builds with the option and existing callers (no option) still compile and work
+			_, err := NewBatcherManager(context.Background(), managerCfg, secretsMngr, &eth.BridgeSmartContractMock{},
+				map[string]indexer.Database{}, map[string]eventTrackerStore.EventTrackerStore{}, nil, dbs,
+				&common.BridgingRequestStateUpdaterMock{ReturnNil: true}, nil, nil, hclog.NewNullLogger(), opts...)
+			require.NoError(t, err)
+
+			// the very function it builds the Bitcoin operations with, from the option
+			var settings options
+			for _, opt := range opts {
+				opt(&settings)
+			}
+
+			ops, err := getBitcoinOperations(GetBitcoinOpsParams{
+				Config: chain, BitcoinIndexerDBs: dbs, SecretsManager: secretsMngr,
+				BridgeSmartContract: &eth.BridgeSmartContractMock{}, SettledBatches: settings.bitcoinSettledBatches,
+				Logger: hclog.NewNullLogger(),
+			})
+			require.NoError(t, err)
+
+			btcOps, ok := ops.(*batcher.BitcoinChainOperations)
+			require.True(t, ok)
+
+			if lookup == nil {
+				require.Nil(t, btcOps.SettledBatchLookup())
+			} else {
+				require.Equal(t, lookup, btcOps.SettledBatchLookup())
+			}
+		})
+	}
 }
