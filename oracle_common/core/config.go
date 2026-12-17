@@ -13,6 +13,7 @@ import (
 	"github.com/Ethernal-Tech/cardano-infrastructure/indexer/gouroboros"
 	"github.com/Ethernal-Tech/cardano-infrastructure/logger"
 	cardanowallet "github.com/Ethernal-Tech/cardano-infrastructure/wallet"
+	ethcommon "github.com/ethereum/go-ethereum/common"
 )
 
 type BridgingAddresses struct {
@@ -183,9 +184,41 @@ type BridgeConfig struct {
 	// ClaimsHelperAddress and ValidatorsAddress are the ClaimsHelper and Validators contracts behind
 	// the bridge (the bridge does not expose them). The Bitcoin oracle reads the claim votes and the
 	// quorum there to verify the txid of a spend for an older settled batch. Optional.
-	ClaimsHelperAddress string       `json:"claimsHelperAddress,omitempty"`
-	ValidatorsAddress   string       `json:"validatorsAddress,omitempty"`
-	SubmitConfig        SubmitConfig `json:"submitConfig"`
+	ClaimsHelperAddress string `json:"claimsHelperAddress,omitempty"`
+	ValidatorsAddress   string `json:"validatorsAddress,omitempty"`
+	// AllowUnverifiedOlderBatches is for dev and regtest only: it lets the Bitcoin oracle start
+	// without the two addresses above, and then the txid of a spend for an older settled batch is
+	// NOT verified (KNOWN GAP of AD-1309). It is refused for a mainnet chain.
+	AllowUnverifiedOlderBatches bool         `json:"allowUnverifiedOlderBatches,omitempty"`
+	SubmitConfig                SubmitConfig `json:"submitConfig"`
+}
+
+// ValidateClaimVotesAddresses checks the ClaimsHelper and Validators addresses: both set or neither,
+// each a hex address and not the zero address. It reports whether they are set.
+func (config BridgeConfig) ValidateClaimVotesAddresses() (bool, error) {
+	if config.ClaimsHelperAddress == "" && config.ValidatorsAddress == "" {
+		return false, nil
+	}
+
+	for _, field := range [][2]string{
+		{"claimsHelperAddress", config.ClaimsHelperAddress}, {"validatorsAddress", config.ValidatorsAddress},
+	} {
+		name, addr := field[0], field[1]
+
+		if addr == "" {
+			return false, fmt.Errorf("bridge config: claimsHelperAddress and validatorsAddress go together, %s is empty", name)
+		}
+
+		if !ethcommon.IsHexAddress(addr) {
+			return false, fmt.Errorf("bridge config: %s is not a hex address", name)
+		}
+
+		if ethcommon.HexToAddress(addr) == (ethcommon.Address{}) {
+			return false, fmt.Errorf("bridge config: %s is the zero address", name)
+		}
+	}
+
+	return true, nil
 }
 
 type AppSettings struct {

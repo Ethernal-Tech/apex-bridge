@@ -153,6 +153,7 @@ func TestNewBitcoinOracleRunsOnItsOwnContext(t *testing.T) {
 	t.Parallel()
 
 	cfg := testutil.NewTestAppConfig(t, testutil.NewTestAddresses(t))
+	cfg.Bridge.AllowUnverifiedOlderBatches = true // dev and regtest: no claim votes reader here
 	dir := t.TempDir()
 
 	boltDB, err := cDatabaseaccess.NewDatabase(filepath.Join(dir, "oracle.db"), cfg)
@@ -173,7 +174,7 @@ func TestNewBitcoinOracleRunsOnItsOwnContext(t *testing.T) {
 
 	parent := t.Context()
 
-	o, err := NewBitcoinOracle(parent, boltDB, common.NewTypeRegister(), cfg, nil, nil, nil, nil,
+	o, err := NewBitcoinOracle(parent, boltDB, common.NewTypeRegister(), cfg, nil, nil, nil,
 		hclog.NewNullLogger(), indexerDbs, &common.BridgingRequestStateUpdaterMock{ReturnNil: true})
 	require.NoError(t, err)
 	require.NoError(t, o.ctx.Err())

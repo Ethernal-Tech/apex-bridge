@@ -18,6 +18,13 @@ type fakeVotes struct {
 	quorumErr error
 	votesErr  error
 	asked     [][32]byte
+	// validators is what the bridge has per chain number; countErr fails the read
+	validators map[uint8]int
+	countErr   error
+}
+
+func (f *fakeVotes) ValidatorsCount(_ context.Context, chainID uint8) (int, error) {
+	return f.validators[chainID], f.countErr
 }
 
 func (f *fakeVotes) NumberOfVotes(_ context.Context, h [32]byte) (uint8, error) {

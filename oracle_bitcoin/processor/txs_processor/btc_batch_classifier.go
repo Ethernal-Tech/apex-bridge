@@ -587,21 +587,12 @@ func (c *classifier) olderBatch(
 	switch {
 	case status == core.BatchStatusExecuted && !isCancel,
 		status == core.BatchStatusFailed && isCancel:
+		// KNOWN GAP (only without a configured verifier, dev and regtest): the bridge API gives the raw
+		// tx of the last batch only, so the txid of this tx is NOT verified, and a spend of bridge UTXOs
+		// that replays the tag of an old settled batch is dropped here with a warning.
 		if c.r.settledTxVerifier != nil {
-			settled, err := c.r.settledTxVerifier.VerifySettledTx(c.chainID, batchID, isCancel, btcTx.TxID)
-			if err != nil {
-				// the bridge cannot be asked: never accept, the tx is looked at again
-				c.r.logger.Warn("Failed to verify the txid of a tagged spend for an older batch, deferring it",
-					"txHash", txHash, "batchId", batchID, "err", err)
-
-				return btcTx, outcomeDeferred, nil
-			}
-
-			if !settled {
-				// the tag replays an old settled batch but no quorum of validators claimed this tx for it
-				c.unknownSpend(tx, txHash, true, batchID)
-
-				return btcTx, outcomeIgnored, nil
+			if out, stop := c.verifyOlderSettlement(btcTx, tx, txHash, batchID, isCancel); stop {
+				return btcTx, out, nil
 			}
 		}
 
@@ -618,6 +609,109 @@ func (c *classifier) olderBatch(
 	}
 
 	return btcTx, outcomeIgnored, nil
+}
+
+// verifyOlderSettlement checks a tagged spend for an older batch the bridge settled the way the tag says
+// against the claim votes of the bridge. It reports stop with the outcome when the tx must not be
+// accepted as settled: deferred when the bridge cannot be asked, ignored after an alert otherwise.
+//
+// The claim of an executed batch carries the txid of the tx that executed it, so the txid of this tx is
+// looked up. The claim of a failed batch carries the txid of the batch tx b, not of the cancel: b is
+// known only from the record the oracle stored for the batch, and the cancel must be cancel_b (or a
+// cancel version) of that record; without the record the cancel cannot be verified.
+func (c *classifier) verifyOlderSettlement(
+	btcTx *core.BitcoinTx, tx *indexer.Tx, txHash string, batchID uint64, isCancel bool,
+) (outcome, bool) {
+	claimedTxID := btcTx.TxID
+
+	if isCancel {
+		b, ok := c.settledRecord(txHash, batchID)
+		if !ok {
+			return outcomeDeferred, true
+		}
+
+		if b == nil || b.batch == nil {
+			c.alert(false, telemetry.BitcoinAlertOlderCancelUnverifiable,
+				"a cancel of an older failed batch cannot be verified: the oracle has no record of that batch",
+				"txHash", txHash, "batchId", batchID)
+
+			return outcomeIgnored, true
+		}
+
+		kind, err := c.kindOf(tx, b)
+		if err != nil {
+			c.r.logger.Warn("Failed to tell the required fee input of an older batch, deferring the tx",
+				"txHash", txHash, "batchId", batchID, "err", err)
+
+			return outcomeDeferred, true
+		}
+
+		switch kind {
+		case settledCancelled:
+			claimedTxID = b.expected.Hash
+		case unknownRequired:
+			c.alert(false, telemetry.BitcoinAlertOlderCancelUnverifiable,
+				"a cancel of an older failed batch cannot be verified: its required fee input is unknown",
+				"txHash", txHash, "batchId", batchID)
+
+			return outcomeIgnored, true
+		default:
+			// tagged as the cancel of the batch but it is not one: no cancel of it settled the batch
+			c.unknownSpend(tx, txHash, true, batchID)
+
+			return outcomeIgnored, true
+		}
+	}
+
+	settled, err := c.r.settledTxVerifier.VerifySettledTx(c.chainID, batchID, isCancel, claimedTxID)
+	if err != nil {
+		// the bridge cannot be asked: never accept, the tx is looked at again
+		c.alert(false, telemetry.BitcoinAlertOlderBatchVerifyFailed,
+			"failed to verify the txid of a tagged spend for an older batch against the claim votes, deferring it",
+			"txHash", txHash, "batchId", batchID, "err", err)
+
+		return outcomeDeferred, true
+	}
+
+	if !settled {
+		// the tag replays an old settled batch but no quorum of validators claimed this tx for it
+		c.unknownSpend(tx, txHash, true, batchID)
+
+		return outcomeIgnored, true
+	}
+
+	return outcomeIgnored, false
+}
+
+// settledRecord is the batch the oracle stored for a settled batch id (nil without one); false when
+// the store cannot be read, then the tx is deferred.
+func (c *classifier) settledRecord(txHash string, batchID uint64) (*inFlightBatch, bool) {
+	lookup, ok := c.r.db.(core.SettledRecordLookup)
+	if !ok {
+		return nil, true
+	}
+
+	expected, err := lookup.GetSettledExpectedTx(c.chainID, batchID)
+	if err != nil {
+		c.r.logger.Warn("Failed to read the stored record of an older batch, deferring the tx",
+			"txHash", txHash, "batchId", batchID, "err", err)
+
+		return nil, false
+	}
+
+	if expected == nil {
+		return nil, true
+	}
+
+	b, err := newInFlightBatch(expected)
+	if err != nil {
+		c.r.logger.Warn("The stored record of an older batch does not decode", "txHash", txHash,
+			"batchId", batchID, "err", err)
+
+		return nil, true
+	}
+
+	return b, true
 }
 
 // deferTagged keeps a tagged spend whose batch id the bridge has not reached for

@@ -126,6 +126,13 @@ const (
 	BitcoinAlertFeeAddressPayment    = "fee_address_payment"
 	// BitcoinAlertHistoricalBatch counts executed older batches accepted without a txid check.
 	BitcoinAlertHistoricalBatch = "historical_batch_unverified"
+	// BitcoinAlertOlderBatchVerifyFailed counts the failed reads of the claim votes of the bridge while
+	// verifying a spend for an older settled batch: the tx is deferred, and deferrals can stall block
+	// submission.
+	BitcoinAlertOlderBatchVerifyFailed = "older_batch_verify_failed"
+	// BitcoinAlertOlderCancelUnverifiable counts cancels of an older failed batch that cannot be verified:
+	// the oracle has no record of that batch to check the cancel against. Nothing is claimed.
+	BitcoinAlertOlderCancelUnverifiable = "older_cancel_unverifiable"
 	// BitcoinAlertBatchAlreadyExecuted counts the tx of the last batch seen after the batch executed.
 	BitcoinAlertBatchAlreadyExecuted = "batch_already_executed"
 	// BitcoinAlertBatchAlreadyFailed counts the cancel of the last batch seen after the batch failed.

@@ -42,6 +42,21 @@ type OracleImpl struct {
 
 var _ core.Oracle = (*OracleImpl)(nil)
 
+// Option sets an optional dependency of the oracle.
+type Option func(*options)
+
+type options struct {
+	claimVotes eth.IClaimVotesReader
+}
+
+// WithClaimVotes sets the reader of the claim votes of the bridge, which verifies the txid of a spend
+// for an older settled batch. The reader is built from the bridge config addresses
+// (eth.NewClaimVotesReader) only when both are set. Callers must pass an untyped nil interface or
+// leave the option out when there is no reader: a typed nil pointer in the interface is not nil.
+func WithClaimVotes(reader eth.IClaimVotesReader) Option {
+	return func(o *options) { o.claimVotes = reader }
+}
+
 // NewBitcoinOracle builds the oracle of the Bitcoin chains of the app config. indexerDbs holds the
 // open indexer database of every chain; the caller owns them (the batcher reads the same ones) and
 // closes them after Dispose.
@@ -52,11 +67,11 @@ func NewBitcoinOracle(
 	appConfig *oCore.AppConfig,
 	cardanoChainInfos map[string]*oChain.CardanoChainInfo,
 	oracleBridgeSC eth.IOracleBridgeSmartContract,
-	claimVotes eth.IClaimVotesReader,
 	bridgeSubmitter oCore.BridgeSubmitter,
 	logger hclog.Logger,
 	indexerDbs map[string]indexer.Database,
 	bridgingRequestStateUpdater common.BridgingRequestStateUpdater,
+	opts ...Option,
 ) (*OracleImpl, error) {
 	// the oracle refuses to start with a chain whose per transfer cap is not set
 	for _, chainConfig := range appConfig.BitcoinChains {
@@ -78,14 +93,15 @@ func NewBitcoinOracle(
 	db := &databaseaccess.BBoltDatabase{}
 	db.Init(boltDB, appConfig, typeRegister)
 
-	// the txid of a spend for an older settled batch is verified through the claim votes of the bridge;
-	// without the reader (the contract addresses are not configured) it is not verified
-	var settledTxVerifier core.SettledTxVerifier
+	var o options
 
-	if claimVotes != nil {
-		settledTxVerifier = bridge.NewClaimVotesVerifier(ctx, claimVotes, appConfig.ChainIDConverter)
-	} else {
-		logger.Warn("No claim votes reader: the txid of a spend for an older settled batch is not verified")
+	for _, opt := range opts {
+		opt(&o)
+	}
+
+	settledTxVerifier, err := newSettledTxVerifier(ctx, appConfig, o.claimVotes, logger)
+	if err != nil {
+		return nil, err
 	}
 
 	bridgeDataFetcher := bridge.NewBitcoinBridgeDataFetcher(
@@ -290,4 +306,59 @@ func (o *OracleImpl) disposeObservers() error {
 	}
 
 	return nil
+}
+
+// newSettledTxVerifier builds the check of the txid of a spend for an older settled batch (AD-1309).
+// Without the reader of the claim votes the oracle refuses to start, because the txid of such a spend
+// would not be verified (KNOWN GAP: a spend of bridge UTXOs that replays the tag of an old settled
+// batch would only be dropped with a warning). Only AllowUnverifiedOlderBatches, for dev and regtest,
+// starts it without; it is refused when a Bitcoin chain is on mainnet.
+func newSettledTxVerifier(
+	ctx context.Context, appConfig *oCore.AppConfig, votes eth.IClaimVotesReader, logger hclog.Logger,
+) (core.SettledTxVerifier, error) {
+	addressesSet, err := appConfig.Bridge.ValidateClaimVotesAddresses()
+	if err != nil {
+		return nil, err
+	}
+
+	chainIDs := make([]string, 0, len(appConfig.BitcoinChains))
+	mainnet := false
+
+	for _, chainConfig := range appConfig.BitcoinChains {
+		chainIDs = append(chainIDs, chainConfig.ChainID)
+
+		if network, ok := appConfig.ChainIDConverter.BitcoinNetworks[chainConfig.ChainID]; ok && !network.IsTest() {
+			mainnet = true
+		}
+	}
+
+	if votes != nil {
+		if err := bridge.CheckClaimVotes(ctx, votes, appConfig.ChainIDConverter, chainIDs); err != nil {
+			return nil, fmt.Errorf("claim votes check failed: %w", err)
+		}
+
+		return bridge.NewClaimVotesVerifier(ctx, votes, appConfig.ChainIDConverter), nil
+	}
+
+	if addressesSet {
+		return nil, errors.New("claimsHelperAddress and validatorsAddress are set but no claim votes reader was given")
+	}
+
+	if len(chainIDs) == 0 {
+		return nil, nil //nolint:nilnil // no Bitcoin chain, nothing to verify
+	}
+
+	if !appConfig.Bridge.AllowUnverifiedOlderBatches {
+		return nil, errors.New("claimsHelperAddress and validatorsAddress are required to verify the txid of " +
+			"a spend for an older settled batch (set bridge.allowUnverifiedOlderBatches only for dev and regtest)")
+	}
+
+	if mainnet {
+		return nil, errors.New("bridge.allowUnverifiedOlderBatches is refused for a mainnet Bitcoin chain")
+	}
+
+	logger.Warn("KNOWN GAP: allowUnverifiedOlderBatches is set, the txid of a spend for an older settled " +
+		"batch is NOT verified; for dev and regtest only")
+
+	return nil, nil //nolint:nilnil // explicitly unverified
 }

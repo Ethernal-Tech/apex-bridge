@@ -17,6 +17,6 @@ func TestNewBitcoinOracleRequiresTheCap(t *testing.T) {
 	cfg.BitcoinChains[common.ChainIDStrBitcoin].MaxAmountAllowedToBridgeSats = 0
 
 	_, err := NewBitcoinOracle(
-		t.Context(), nil, common.NewTypeRegister(), cfg, nil, nil, nil, nil, hclog.NewNullLogger(), nil, nil)
+		t.Context(), nil, common.NewTypeRegister(), cfg, nil, nil, nil, hclog.NewNullLogger(), nil, nil)
 	require.ErrorContains(t, err, "maxAmountAllowedToBridgeSats")
 }
