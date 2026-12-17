@@ -10,6 +10,7 @@ import (
 	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	"github.com/Ethernal-Tech/apex-bridge/telemetry"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/txbuilder"
 )
 
 // The batch part of the classifier: which confirmed tx settles which batch (batch_settlement.go has
@@ -713,33 +714,53 @@ func (c *classifier) verifyOlderSettlement(
 	return outcomeIgnored, false
 }
 
-// cancelShaped reports whether tx looks like a cancel of batch batchID: only the SKYC tag of that id
-// and no payout (an anchor counts only at its exact value). A tx that pays anyone is never downgraded
-// to "unverifiable": it stays a critical unknown spend of bridge funds.
+// cancelShaped reports whether tx has the shape of a cancel of batch batchID, as the builder makes it
+// (txbuilder cancel.go): exactly one SKYC tag output of that id with value 0, at most one anchor of
+// exactly txbuilder.AnchorValue, and otherwise only outputs to the fee address (the fee change). No
+// bridge output, no empty script, no other output. Anything else is not cancel-shaped and stays a
+// critical unknown spend of bridge funds, never downgraded to "unverifiable".
 func (c *classifier) cancelShaped(tx *indexer.Tx, batchID uint64) bool {
 	if !readTags(tx).onlyCancel(batchID) {
 		return false
 	}
 
+	tags, anchors := 0, 0
+
 	for _, o := range tx.Outputs {
-		if c.isOwnScript(o.PkScript) {
-			continue
+		if len(o.PkScript) == 0 {
+			return false
 		}
 
-		if len(payoutsOf([]indexer.TxOutput{o}, nil, nil)) > 0 {
+		switch id, isTag := txbuilder.ParseCancelTag(o.PkScript); {
+		case isTag:
+			if id != batchID || o.Value != 0 {
+				return false
+			}
+
+			tags++
+		case txbuilder.IsAnchorScript(o.PkScript):
+			if o.Value != txbuilder.AnchorValue {
+				return false
+			}
+
+			anchors++
+		case c.isFeeScript(o.PkScript):
+		default:
 			return false
 		}
 	}
 
-	return true
+	return tags == 1 && anchors <= 1
 }
 
-func (c *classifier) isOwnScript(script []byte) bool {
-	for _, scripts := range [][][]byte{c.bridgeScripts, c.feeScripts} {
-		for _, own := range scripts {
-			if bytes.Equal(own, script) {
-				return true
-			}
+func (c *classifier) isFeeScript(script []byte) bool {
+	if len(script) == 0 {
+		return false
+	}
+
+	for _, fee := range c.feeScripts {
+		if bytes.Equal(fee, script) {
+			return true
 		}
 	}
 

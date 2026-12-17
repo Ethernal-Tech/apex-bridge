@@ -196,7 +196,8 @@ func TestReceiverOlderCancelVerification(t *testing.T) {
 		f := newReceiverFixture(t)
 		f.receiver.WithSettledTxVerifier(v)
 		f.resolver.lookups[batchID] = olderBatch(core.BatchStatusFailed)
-		tx := f.bridgeSpend(48, 90, indexer.TxOutput{PkScript: txbuilder.CancelTagScript(batchID)}, f.bridgeOut(900_000))
+		tx := f.bridgeSpend(48, 90, indexer.TxOutput{PkScript: txbuilder.CancelTagScript(batchID)},
+			indexer.TxOutput{Value: 150_000, PkScript: f.addrs.FeeScript})
 
 		require.Len(t, f.feed(tx), 1)
 		require.Empty(t, v.calls)
@@ -229,7 +230,8 @@ func TestReceiverOlderCancelVerification(t *testing.T) {
 		f.resolver.lookups[batchID] = olderBatch(core.BatchStatusFailed)
 
 		anchor := indexer.TxOutput{PkScript: txbuilder.AnchorScript(), Value: 1_000_000}
-		tx := f.bridgeSpend(50, 90, indexer.TxOutput{PkScript: txbuilder.CancelTagScript(batchID)}, anchor, f.bridgeOut(800_000))
+		tx := f.bridgeSpend(50, 90, indexer.TxOutput{PkScript: txbuilder.CancelTagScript(batchID)}, anchor,
+			indexer.TxOutput{Value: 150_000, PkScript: f.addrs.FeeScript})
 
 		require.Len(t, f.feed(tx), 1)
 		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertUnknownBridgeSpend])
@@ -240,11 +242,65 @@ func TestReceiverOlderCancelVerification(t *testing.T) {
 		f2.resolver.lookups[batchID] = olderBatch(core.BatchStatusFailed)
 
 		exact := indexer.TxOutput{PkScript: txbuilder.AnchorScript(), Value: txbuilder.AnchorValue}
-		tx2 := f2.bridgeSpend(51, 90, indexer.TxOutput{PkScript: txbuilder.CancelTagScript(batchID)}, exact, f2.bridgeOut(800_000))
+		tx2 := f2.bridgeSpend(51, 90, indexer.TxOutput{PkScript: txbuilder.CancelTagScript(batchID)}, exact,
+			indexer.TxOutput{Value: 150_000, PkScript: f2.addrs.FeeScript})
 
 		require.Len(t, f2.feed(tx2), 1)
 		require.Equal(t, 1, f2.alerts[telemetry.BitcoinAlertOlderCancelUnverifiable])
 	})
+
+	// AD-1309 (Codex round 3): only the exact cancel shape is downgraded
+
+	feeOut := func(f *receiverFixture, v int64) indexer.TxOutput {
+		return indexer.TxOutput{Value: v, PkScript: f.addrs.FeeScript}
+	}
+	tag := func(v int64) indexer.TxOutput {
+		return indexer.TxOutput{Value: v, PkScript: txbuilder.CancelTagScript(batchID)}
+	}
+	anchor := indexer.TxOutput{Value: txbuilder.AnchorValue, PkScript: txbuilder.AnchorScript()}
+
+	t.Run("the exact cancel shape is unverifiable, not critical", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		f.receiver.WithSettledTxVerifier(&fakeSettledVerifier{settled: true})
+		f.resolver.lookups[batchID] = olderBatch(core.BatchStatusFailed)
+		require.Len(t, f.feed(f.bridgeSpend(61, 90, tag(0), anchor, feeOut(f, 150_000))), 1)
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertOlderCancelUnverifiable])
+		require.Zero(t, f.alerts[telemetry.BitcoinAlertUnknownBridgeSpend])
+	})
+
+	for name, build := range map[string]func(f *receiverFixture) []indexer.TxOutput{
+		"a value bearing SKYC tag": func(f *receiverFixture) []indexer.TxOutput {
+			return []indexer.TxOutput{tag(50_000), anchor, feeOut(f, 100_000)}
+		},
+		"an empty script output": func(f *receiverFixture) []indexer.TxOutput {
+			return []indexer.TxOutput{tag(0), {Value: 10_000}, feeOut(f, 100_000)}
+		},
+		"an extra output": func(f *receiverFixture) []indexer.TxOutput {
+			return []indexer.TxOutput{tag(0), anchor, feeOut(f, 100_000),
+				{Value: 1, PkScript: []byte{0x6a, 0x01, 0x01}}}
+		},
+		"a bridge output": func(f *receiverFixture) []indexer.TxOutput {
+			return []indexer.TxOutput{tag(0), anchor, f.bridgeOut(100_000)}
+		},
+		"two anchors": func(f *receiverFixture) []indexer.TxOutput {
+			return []indexer.TxOutput{tag(0), anchor, anchor, feeOut(f, 100_000)}
+		},
+	} {
+		t.Run(name+" stays critical", func(t *testing.T) {
+			t.Parallel()
+
+			f := newReceiverFixture(t)
+			outs := build(f)
+
+			f.receiver.WithSettledTxVerifier(&fakeSettledVerifier{settled: true})
+			f.resolver.lookups[batchID] = olderBatch(core.BatchStatusFailed)
+			require.Len(t, f.feed(f.bridgeSpend(62, 90, outs...)), 1)
+			require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertUnknownBridgeSpend])
+			require.Zero(t, f.alerts[telemetry.BitcoinAlertOlderCancelUnverifiable])
+		})
+	}
 
 	t.Run("with the required fee input unknown a cancel shaped tx is unverifiable", func(t *testing.T) {
 		t.Parallel()
