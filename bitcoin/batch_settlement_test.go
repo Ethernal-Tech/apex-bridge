@@ -3,9 +3,6 @@ package bitcointx
 import (
 	"testing"
 
-	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
-	"github.com/Ethernal-Tech/bitcoin-infrastructure/txbuilder"
-	"github.com/Ethernal-Tech/bitcoin-infrastructure/wallet"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/stretchr/testify/require"
@@ -83,127 +80,6 @@ func TestOldestFeeCoin(t *testing.T) {
 			t.Parallel()
 
 			require.Equal(t, tc.want, OldestFeeCoin(tc.coins))
-		})
-	}
-}
-
-type mapLookup map[chainhash.Hash]*indexer.Tx
-
-func (m mapLookup) GetTx(txid indexer.Hash) (*indexer.Tx, error) {
-	if tx, ok := m[txid]; ok {
-		return tx, nil
-	}
-
-	return nil, indexer.ErrNotFound
-}
-
-func TestFeeInputCandidates(t *testing.T) {
-	t.Parallel()
-
-	var keys []wallet.XOnlyPubKey
-
-	for i := 1; i <= 3; i++ {
-		key, err := wallet.NewKey(append(make([]byte, 31), byte(i)))
-		require.NoError(t, err)
-
-		keys = append(keys, key.PublicKey())
-	}
-
-	fee, err := wallet.NewBridgeMultiATaprootScript(keys)
-	require.NoError(t, err)
-
-	feePk := fee.PkScript()
-	feeOut := indexer.TxOutput{PkScript: feePk, Value: 5_000}
-	tagOut := func(id uint64) indexer.TxOutput { return indexer.TxOutput{PkScript: txbuilder.BatchTagScript(id)} }
-	spendsFee := []indexer.TxInput{{Prevout: &indexer.TxOutput{PkScript: feePk}}}
-	spendsOther := []indexer.TxInput{{Prevout: &indexer.TxOutput{PkScript: []byte{0x51}}}}
-
-	// the record spends the fee outputs fa, fb (vout 1 of each creator): fa is the oldest
-	fa, fb := hashWith(31, 1), hashWith(31, 2)
-	feeInputs := func(ops ...wire.OutPoint) *wallet.Batch {
-		b := &wallet.Batch{Tx: wire.NewMsgTx(3), Fee: fee}
-
-		for _, o := range ops {
-			b.Tx.AddTxIn(wire.NewTxIn(&o, nil, nil))
-			b.Groups = append(b.Groups, wallet.GroupFee)
-		}
-
-		return b
-	}
-
-	for name, tc := range map[string]struct {
-		id      uint64
-		creator map[chainhash.Hash]*indexer.Tx
-		want    []wire.OutPoint
-	}{
-		"batch 1: only the oldest": {
-			1,
-			map[chainhash.Hash]*indexer.Tx{
-				fa: {Height: 10, Outputs: []indexer.TxOutput{{}, feeOut}},
-				fb: {Height: 20, Inputs: spendsFee, Outputs: []indexer.TxOutput{tagOut(0), feeOut}},
-			},
-			[]wire.OutPoint{op(fa, 1)},
-		},
-		"a coinbase input is never the oldest, and never a tagged candidate": {
-			3,
-			map[chainhash.Hash]*indexer.Tx{
-				fa: {Height: 5, Coinbase: true, Outputs: []indexer.TxOutput{{}, feeOut}},
-				fb: {Height: 20, Inputs: spendsOther, Outputs: []indexer.TxOutput{{}, feeOut}},
-			},
-			[]wire.OutPoint{op(fb, 1)},
-		},
-		"a genuine fee change of batch id-1 is a candidate next to the oldest": {
-			3,
-			map[chainhash.Hash]*indexer.Tx{
-				fa: {Height: 10, Outputs: []indexer.TxOutput{{}, feeOut}},
-				fb: {Height: 20, Inputs: spendsFee, Outputs: []indexer.TxOutput{tagOut(2), feeOut}},
-			},
-			[]wire.OutPoint{op(fa, 1), op(fb, 1)},
-		},
-		"a tagged creator that spends no fee coin is not a candidate": {
-			3,
-			map[chainhash.Hash]*indexer.Tx{
-				fa: {Height: 10, Outputs: []indexer.TxOutput{{}, feeOut}},
-				fb: {Height: 20, Inputs: spendsOther, Outputs: []indexer.TxOutput{tagOut(2), feeOut}},
-			},
-			[]wire.OutPoint{op(fa, 1)},
-		},
-		"a creator with two fee outputs is not a candidate": {
-			3,
-			map[chainhash.Hash]*indexer.Tx{
-				fa: {Height: 10, Outputs: []indexer.TxOutput{{}, feeOut}},
-				fb: {Height: 20, Inputs: spendsFee, Outputs: []indexer.TxOutput{tagOut(2), feeOut, feeOut}},
-			},
-			[]wire.OutPoint{op(fa, 1)},
-		},
-		"a tag of another batch is not a candidate": {
-			3,
-			map[chainhash.Hash]*indexer.Tx{
-				fa: {Height: 10, Outputs: []indexer.TxOutput{{}, feeOut}},
-				fb: {Height: 20, Inputs: spendsFee, Outputs: []indexer.TxOutput{tagOut(1), feeOut}},
-			},
-			[]wire.OutPoint{op(fa, 1)},
-		},
-		"id 1 has no tagged candidates": {
-			1,
-			map[chainhash.Hash]*indexer.Tx{
-				fa: {Height: 10, Outputs: []indexer.TxOutput{{}, feeOut}},
-				fb: {Height: 20, Inputs: spendsFee, Outputs: []indexer.TxOutput{tagOut(0), feeOut}},
-			},
-			[]wire.OutPoint{op(fa, 1)},
-		},
-		"a creator that is not indexed": {
-			3,
-			map[chainhash.Hash]*indexer.Tx{fa: {Height: 10, Outputs: []indexer.TxOutput{{}, feeOut}}},
-			nil,
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			got, err := FeeInputCandidates(feeInputs(op(fa, 1), op(fb, 1)), tc.id, mapLookup(tc.creator))
-			require.NoError(t, err)
-			require.Equal(t, tc.want, got)
 		})
 	}
 }

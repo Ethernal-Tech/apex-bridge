@@ -17,6 +17,7 @@ import (
 	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/eth"
+	btcoracle "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
 	"github.com/Ethernal-Tech/apex-bridge/telemetry"
 	btccommon "github.com/Ethernal-Tech/bitcoin-infrastructure/common"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
@@ -51,6 +52,9 @@ var (
 	// errBitcoinUnexpectedSettlement means the transaction that spent the fee input of the previous
 	// batch is neither its b, its cancel_b nor a transaction that carries the tag of that batch.
 	errBitcoinUnexpectedSettlement = errors.New("the previous batch's fee input was spent by an unknown transaction")
+	// errBitcoinOracleMismatch means what this batcher holds (its pin, or the spender it found) differs
+	// from the settlement the oracle of the same validator stored: nothing is built until it is looked at.
+	errBitcoinOracleMismatch = errors.New("the batcher and the oracle disagree on the previous batch's settlement")
 	// errBitcoinRequiredFeeInputMissing means the fee change of the previous batch (the input batch N
 	// must spend) is not in the UTXO set as of H; the round is skipped.
 	errBitcoinRequiredFeeInputMissing = errors.New("the fee input the batch must spend is not available")
@@ -110,6 +114,26 @@ type BitcoinChainOperations struct {
 	unresolvedAlertBlocks int64
 	// settled caches the settlement of the previous batch, which is confirmed history
 	settled *settledCache
+	// settlements is the oracle's store of settled batches (nil: not wired, see SetSettledBatchLookup)
+	settlements BitcoinSettledBatchLookup
+}
+
+// BitcoinSettledBatchLookup is the read-only part of the Bitcoin oracle's database the batcher needs: the
+// settlement the oracle of the same validator stored for a batch (its record and the settling tx), nil when
+// there is none yet. It is the authority for the required fee input of a batch the batcher did not build
+// itself (after a restart): the bridge creates batch N only after the oracle quorum settled N-1, so the
+// local oracle has it or will have it soon, and the batcher waits for it, never guesses.
+type BitcoinSettledBatchLookup interface {
+	GetSettledBatch(chainID string, batchID uint64) (*btcoracle.SettledBatch, error)
+}
+
+// SetSettledBatchLookup sets the oracle's settlements the batcher follows after a restart. Without it
+// (nil) a batch whose required fee input cannot be derived from its own record waits.
+func (bco *BitcoinChainOperations) SetSettledBatchLookup(l BitcoinSettledBatchLookup) {
+	bco.mu.Lock()
+	defer bco.mu.Unlock()
+
+	bco.settlements = l
 }
 
 // bitcoinUnresolvedAlertBlocks is how many confirmed blocks the previous batch may stay unsettled

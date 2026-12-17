@@ -1,6 +1,7 @@
 package batcher
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -141,8 +142,12 @@ func (bco *BitcoinChainOperations) resolvePreviousBatch(
 
 	// the very classification the oracle settles the batch with, so that the batcher moves on exactly
 	// when the oracle sent its claim
-	required, err := bco.previousRequiredFeeInput(previous, last.ID, spender)
+	required, err := bco.previousRequiredFeeInput(chainID, previous, last.ID)
 	if err != nil {
+		return nil, err
+	}
+
+	if err = bco.checkSpenderAgainstOracle(chainID, last.ID, spender); err != nil {
 		return nil, err
 	}
 
@@ -151,8 +156,8 @@ func (bco *BitcoinChainOperations) resolvePreviousBatch(
 	switch kind { //nolint:exhaustive
 	case bitcointx.SettledExecuted, bitcointx.SettledCancelled, bitcointx.SettledForeign:
 	case bitcointx.UnknownRequired:
-		// not even the candidates for F of the previous record can be listed (see previousRequiredFeeInput):
-		// the batcher waits for them with the unresolved alert, nothing is guessed
+		// F of the previous record is not known yet (see previousRequiredFeeInput): the batcher waits for the
+		// oracle's settlement of the batch before it with the unresolved alert, nothing is guessed
 		return nil, bco.previousUnresolved(chainID, last.ID, previous, fmt.Errorf(
 			"%w: batch %d: %s spends a fee input of it but its required fee input cannot be told",
 			errBitcoinPreviousBatchNotIndexed, last.ID, spender.TxID))
@@ -283,52 +288,103 @@ func (bco *BitcoinChainOperations) previousUnresolved(
 	return fmt.Errorf("%w: batch %d (%s)", errBitcoinPreviousBatchNotIndexed, prevID, prev.TxHash())
 }
 
-// previousRequiredFeeInput is F of the previous record, the fee input every version of it spends: the
-// one this batcher pinned when it built the record, else what can be derived from the record alone (one
-// fee input, or batch 1).
-//
-// For a batch N > 1 that this batcher did not build (after a restart, or a validator that was down) F
-// depends on the settlement of the batch before, whose record the batcher cannot get (the bridge gives
-// the last batch's record only). It still has the candidates for F (bitcointx.FeeInputCandidates: the
-// oldest fee input and the fee change of a tagged settlement, F is one of them) and the spender found
-// through the fee inputs: the spender counts as spending F when it spends a candidate, else the first
-// candidate stands for F (so the spend is an input conflict). The oracle settled the batch before the
-// bridge moved on to this one, so the batcher only follows it: what it must get right is the spender
-// and the F of the next batch, and both come from the spender (nextFeeInput), not from this choice. When
-// the candidates cannot be listed (a creator is not in the indexer store yet), F is nil and the spend
-// waits (UnknownRequired) until it is.
-func (bco *BitcoinChainOperations) previousRequiredFeeInput(
-	previous *btcwallet.Batch, id uint64, spender *indexer.Tx,
-) (*wire.OutPoint, error) {
-	if pinned := bco.pinnedFeeInput(id); pinned != nil {
-		return pinned, nil
+// oracleSettlement is the settlement the oracle of this validator stored for batch id: its record and the
+// confirmed tx that settled it. nil when the lookup is not wired, the oracle has no row yet, or the tx is
+// not in the indexer store yet.
+func (bco *BitcoinChainOperations) oracleSettlement(chainID string, id uint64) (*bitcointx.PreviousSettlement, error) {
+	bco.mu.Lock()
+	lookup := bco.settlements
+	bco.mu.Unlock()
+
+	if lookup == nil || id == 0 {
+		return nil, nil
 	}
 
-	f, err := bitcointx.RequiredFeeInput(previous, id, bco.db, nil)
+	settled, err := lookup.GetSettledBatch(chainID, id)
+	if err != nil {
+		return nil, fmt.Errorf("the oracle's settlement of batch %d: %w", id, err)
+	}
+
+	if settled == nil || settled.Expected == nil || settled.Processed == nil || len(settled.Expected.Record) == 0 {
+		return nil, nil
+	}
+
+	record, err := btcwallet.DecodeBatch(settled.Expected.Record)
+	if err != nil {
+		return nil, fmt.Errorf("the oracle's record of batch %d: %w", id, err)
+	}
+
+	tx, err := bco.db.GetTx(chainhash.Hash(settled.Processed.TxID))
+	if errors.Is(err, indexer.ErrNotFound) {
+		return nil, nil
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("the settling tx of batch %d: %w", id, err)
+	}
+
+	return &bitcointx.PreviousSettlement{Batch: record, Tx: tx}, nil
+}
+
+// previousRequiredFeeInput is F of the previous record, the fee input every version of it spends: what is
+// derived from the record alone (one fee input, or batch 1), else from the settlement of the batch before it
+// that the oracle stored (the very derivation the oracle settles with, bitcointx.RequiredFeeInput), and the
+// one this batcher pinned when it built the record as the fast path.
+//
+// A batch N > 1 that this batcher did not build (after a restart, or a validator that was down) has no
+// record of N-1 settlement in the batcher: the bridge gives the last batch's record only, and no tag-based
+// guess is made. When the oracle's settlement is not there (not wired, or not stored yet) F is nil and the
+// spend waits (UnknownRequired): liveness only. A pin that differs from what the oracle derives is a
+// CRITICAL ALERT and a stop.
+func (bco *BitcoinChainOperations) previousRequiredFeeInput(
+	chainID string, previous *btcwallet.Batch, id uint64,
+) (*wire.OutPoint, error) {
+	var before *bitcointx.PreviousSettlement
+
+	if id > 1 {
+		var err error
+
+		if before, err = bco.oracleSettlement(chainID, id-1); err != nil {
+			return nil, err
+		}
+	}
+
+	derived, err := bitcointx.RequiredFeeInput(previous, id, bco.db, before)
 	if err != nil {
 		return nil, fmt.Errorf("required fee input of batch %d: %w", id, err)
 	}
 
-	if f != nil {
-		return f, nil
+	pinned := bco.pinnedFeeInput(id)
+	if pinned == nil {
+		return derived, nil
 	}
 
-	candidates, err := bitcointx.FeeInputCandidates(previous, id, bco.db)
-	if err != nil {
-		return nil, fmt.Errorf("fee input candidates of batch %d: %w", id, err)
+	if derived != nil && *derived != *pinned {
+		bco.logger.Error("CRITICAL ALERT: the fee input this batcher pinned for the previous Bitcoin batch is not "+
+			"the one the oracle derives from its stored settlement: Bitcoin batching stops",
+			"batchID", id, "pinned", pinned.String(), "oracle", derived.String())
+
+		return nil, fmt.Errorf("%w: batch %d requires %s, the oracle derives %s",
+			errBitcoinOracleMismatch, id, pinned, derived)
 	}
 
-	for _, c := range candidates {
-		if bitcointx.SpendsOutPoint(spender, c) {
-			return &c, nil
-		}
+	return pinned, nil
+}
+
+// checkSpenderAgainstOracle stops when the oracle of this validator stored another settling tx for the batch
+// than the spender found in the indexer: they must agree, one of the views is wrong.
+func (bco *BitcoinChainOperations) checkSpenderAgainstOracle(chainID string, id uint64, spender *indexer.Tx) error {
+	settled, err := bco.oracleSettlement(chainID, id)
+	if err != nil || settled == nil || settled.Tx.TxID == spender.TxID {
+		return err
 	}
 
-	if len(candidates) > 0 {
-		return &candidates[0], nil
-	}
+	telemetry.UpdateBatcherBitcoinSettlementUnexpected(chainID, id)
+	bco.logger.Error("CRITICAL ALERT: the oracle settled the previous Bitcoin batch with another transaction than "+
+		"the one that spent its fee input in the indexer: Bitcoin batching stops",
+		"batchID", id, "spender", spender.TxID.String(), "oracle", settled.Tx.TxID.String())
 
-	return nil, nil
+	return fmt.Errorf("%w: batch %d, spender %s, oracle %s", errBitcoinOracleMismatch, id, spender.TxID, settled.Tx.TxID)
 }
 
 // nextFeeInput is the fee input batch id+1 must spend, derived from the settling tx of batch id and
@@ -341,7 +397,8 @@ func (bco *BitcoinChainOperations) previousRequiredFeeInput(
 //     the fee change is not trusted, and F is what batch 1 uses, the oldest confirmed non-coinbase UTXO
 //     of the fee address, as of the height H of the settling tx (never the later height of the batch being
 //     built), so every validator and every version derives the same coin from the indexer's confirmed view.
-//     When the settlement left no such coin (it drained the fee pool), the first top-up confirmed after H.
+//     When the settlement left no such coin (it drained the fee pool), the first top-up confirmed after H,
+//     also if it was spent since (firstFeeOutputAfter).
 //
 // Runbook, for the second case: the fee keys were used outside the batcher. The CRITICAL ALERT in
 // resolvePreviousBatch is the signal: investigate how a quorum of fee keys signed a transaction the
@@ -367,28 +424,25 @@ func (bco *BitcoinChainOperations) nextFeeInput(
 	}
 
 	if idx < 0 {
-		// The settlement drained the fee pool: no non-coinbase fee coin existed at H, and none ever will
-		// (a coin that exists at H stays in that view whatever happens later). The first top-up after H is
-		// F then: the first non-coinbase fee coin by (height, txid as displayed, vout) among the confirmed
-		// coins, which is the oldest of everything the fee address has, so it is also the oldest fee input
-		// of the record of batch id+1 that the oracle uses (every coin from before H is spent). A view that
-		// has not confirmed it yet finds none and waits. It is looked up in the latest confirmed block: a
-		// coin from after H that is already spent is a fee-key spend outside the batcher, and then F is
-		// missing in the build, which is the F-missing alert.
-		tip, tipErr := bco.db.GetLatestConfirmedPoint()
-		if tipErr != nil {
-			return nil, fmt.Errorf("the latest confirmed block, for the fee pool drained by %s: %w", spender.TxID, tipErr)
+		// The settlement drained the fee pool: no non-coinbase fee coin existed at H. F is then the first
+		// non-coinbase output to the fee script that the chain confirmed after H, by (height, txid as
+		// displayed, vout), also when it was spent since: it is the oldest fee input of every record of batch
+		// id+1 (all pre-H coins are spent), which is the oracle's rule, and it stays F whatever happens to
+		// it later. A top-up spent before the batch is built is the missing-F alert, never another coin. A
+		// view that has not confirmed a top-up yet waits.
+		first, firstErr := bco.firstFeeOutputAfter(previous.Fee.PkScript(), spender.Height)
+		if firstErr != nil {
+			return nil, firstErr
 		}
 
-		if tip != nil && tip.Height > spender.Height {
-			utxos, coins, idx, err = bco.oldestFeeCoinAsOf(feeAddr, tip.Height)
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
+		if first != nil {
+			bco.logger.Warn("the settlement of the previous Bitcoin batch drained the fee pool: the first top-up "+
+				"after it is the required fee input of the next batch",
+				"batchID", id, "spender", spender.TxID.String(), "feeInput", first.OutPoint.String())
 
-	if idx < 0 {
+			return first, nil
+		}
+
 		return nil, fmt.Errorf("%w: no non-coinbase fee UTXO as of %d to follow the settlement %s of batch %d: "+
 			"top up the fee address, the first top-up is the required fee input",
 			txbuilder.ErrFeePoolInsufficient, spender.Height, spender.TxID, id)
@@ -401,6 +455,59 @@ func (bco *BitcoinChainOperations) nextFeeInput(
 	return &provider.Utxo{
 		OutPoint: coins[idx].OutPoint, Value: utxos[idx].Value, Confirmed: true, BlockHeight: utxos[idx].Height,
 	}, nil
+}
+
+// firstFeeOutputAfter scans the confirmed blocks after height, in order, for the first non-coinbase output to
+// the fee script, ordered inside a block by (txid as displayed, vout) like every other choice of a fee
+// coin. nil when there is none in the confirmed view yet. The indexer keeps the transactions that touch
+// the fee address, so a coin that was created and spent since is found too.
+func (bco *BitcoinChainOperations) firstFeeOutputAfter(feeScript []byte, height int64) (*provider.Utxo, error) {
+	tip, err := bco.db.GetLatestConfirmedPoint()
+	if err != nil {
+		return nil, fmt.Errorf("the latest confirmed block: %w", err)
+	}
+
+	if tip == nil {
+		return nil, nil
+	}
+
+	for h := height + 1; h <= tip.Height; h++ {
+		block, err := bco.db.GetConfirmedBlockByHeight(h)
+		if err != nil {
+			return nil, fmt.Errorf("confirmed block %d: %w", h, err)
+		}
+
+		var first *provider.Utxo
+
+		for _, txid := range block.TxIDs {
+			tx, err := bco.db.GetTx(txid)
+			if errors.Is(err, indexer.ErrNotFound) || (err == nil && tx.Coinbase) {
+				continue
+			}
+
+			if err != nil {
+				return nil, fmt.Errorf("tx %s of block %d: %w", txid, h, err)
+			}
+
+			for i, out := range tx.Outputs {
+				if !bytes.Equal(out.PkScript, feeScript) {
+					continue
+				}
+
+				op := wire.OutPoint{Hash: tx.TxID, Index: uint32(i)}
+
+				if first == nil || bitcointx.CompareOutPoints(op, first.OutPoint) < 0 {
+					first = &provider.Utxo{OutPoint: op, Value: out.Value, Confirmed: true, BlockHeight: h}
+				}
+			}
+		}
+
+		if first != nil {
+			return first, nil
+		}
+	}
+
+	return nil, nil
 }
 
 // oldestFeeCoinAsOf is the oldest non-coinbase fee coin (bitcointx.OldestFeeCoin) among the UTXOs of the

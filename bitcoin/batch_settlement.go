@@ -153,7 +153,8 @@ func versionFormOf(tx *indexer.Tx, batch *wallet.Batch, id uint64) versionForm {
 //   - exactly one anchor output, of AnchorValue;
 //   - at most one output to the bridge script (change), exactly one to the fee script (fee change);
 //   - no other output than those and the receivers;
-//   - the inputs of the builders: a version spends at least one bridge coin, a cancel only fee coins.
+//   - the inputs of the builders: a version spends at least one bridge coin and no input but bridge and fee
+//     coins, a cancel only fee coins.
 //
 // It says nothing about F: a tx that settled the batch has spent it already.
 func IsExpectedSettlement(tx *indexer.Tx, batch *wallet.Batch, id uint64) bool {
@@ -196,88 +197,17 @@ func IsExpectedSettlement(tx *indexer.Tx, batch *wallet.Batch, id uint64) bool {
 		return false
 	}
 
-	// the inputs the library builds: a payout or consolidation version always spends bridge coins (it
-	// pays from them), a cancel spends exactly the fee inputs of its batch and nothing else
+	// the inputs the library builds: a cancel spends exactly the fee inputs of its batch, a version pays from
+	// bridge coins and spends fee coins (F), and nothing else: an input of a third party makes it no version
+	isFeeIn := func(in indexer.TxInput) bool { return in.Prevout != nil && bytes.Equal(in.Prevout.PkScript, fee) }
+	isBridgeIn := func(in indexer.TxInput) bool { return in.Prevout != nil && bytes.Equal(in.Prevout.PkScript, bridge) }
+
 	if form.isCancel {
-		return len(tx.Inputs) > 0 && !slices.ContainsFunc(tx.Inputs, func(in indexer.TxInput) bool {
-			return in.Prevout == nil || !bytes.Equal(in.Prevout.PkScript, fee)
-		})
+		return len(tx.Inputs) > 0 && !slices.ContainsFunc(tx.Inputs, func(in indexer.TxInput) bool { return !isFeeIn(in) })
 	}
 
-	return slices.ContainsFunc(tx.Inputs, func(in indexer.TxInput) bool {
-		return in.Prevout != nil && bytes.Equal(in.Prevout.PkScript, bridge)
-	})
-}
-
-// spendsFeeCoin reports whether tx spends a coin of the fee address: the settlement of a batch spends its
-// required fee input, so a tx that only copied a tag does not, unless the fee keys signed it.
-func spendsFeeCoin(tx *indexer.Tx, feeScript []byte) bool {
-	return slices.ContainsFunc(tx.Inputs, func(in indexer.TxInput) bool {
-		return in.Prevout != nil && bytes.Equal(in.Prevout.PkScript, feeScript)
-	})
-}
-
-// FeeInputCandidates are the fee inputs of the record b (batch id) that can be its required fee input F:
-// the oldest non-coinbase one (the batch 1 rule and the fallback after an unexpected settlement), and the
-// ones whose creator carries a tag of id-1, spends a coin of the fee address itself (a genuine settlement
-// spends its F) and has no other fee output (the fee change of a genuine settlement of id-1). F is always
-// one of them. It is for a batcher that cannot derive F (it has not built the record, and the record of
-// id-2 is not available to it): the oracle, which settled id-1, decides what is a settlement, the batcher
-// only needs to find which tx it was. nil when a creator is not in the indexer store.
-func FeeInputCandidates(b *wallet.Batch, id uint64, lookup TxLookup) ([]wire.OutPoint, error) {
-	var fees []wire.OutPoint
-
-	for i, in := range b.Tx.TxIn {
-		if b.Groups[i] == wallet.GroupFee {
-			fees = append(fees, in.PreviousOutPoint)
-		}
-	}
-
-	coins := make([]FeeCoin, len(fees))
-	creators := make([]*indexer.Tx, len(fees))
-
-	for i, op := range fees {
-		tx, err := lookup.GetTx(op.Hash)
-		if errors.Is(err, indexer.ErrNotFound) {
-			return nil, nil
-		}
-
-		if err != nil {
-			return nil, fmt.Errorf("look up the tx of fee input %s: %w", op, err)
-		}
-
-		creators[i] = tx
-		coins[i] = FeeCoin{OutPoint: op, Height: tx.Height, Coinbase: tx.Coinbase}
-	}
-
-	var result []wire.OutPoint
-
-	if idx := OldestFeeCoin(coins); idx >= 0 {
-		result = append(result, fees[idx])
-	}
-
-	feeScript := b.Fee.PkScript()
-
-	for i, tx := range creators {
-		if id <= 1 || tx.Coinbase || !ReadTags(tx).Has(id-1) || slices.Contains(result, fees[i]) ||
-			!spendsFeeCoin(tx, feeScript) {
-			continue
-		}
-
-		var others int
-
-		for j, out := range tx.Outputs {
-			if bytes.Equal(out.PkScript, feeScript) && uint32(j) != fees[i].Index {
-				others++
-			}
-		}
-
-		if others == 0 {
-			result = append(result, fees[i])
-		}
-	}
-
-	return result, nil
+	return slices.ContainsFunc(tx.Inputs, isBridgeIn) &&
+		!slices.ContainsFunc(tx.Inputs, func(in indexer.TxInput) bool { return !isFeeIn(in) && !isBridgeIn(in) })
 }
 
 // PreviousSettlement is the record of batch N-1 and the confirmed tx that settled it, what the choice of

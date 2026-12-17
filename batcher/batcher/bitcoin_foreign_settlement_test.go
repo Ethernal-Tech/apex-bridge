@@ -8,6 +8,7 @@ import (
 	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/eth"
+	btcoracle "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
 	btccommon "github.com/Ethernal-Tech/bitcoin-infrastructure/common"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/txbuilder"
@@ -235,16 +236,18 @@ func newSecondBatch(t *testing.T, forged ...bool) *secondBatch {
 		prev: &eth.ConfirmedBatch{ID: 2, RawTransaction: record2}}
 }
 
-// AD-1306: a batcher without the pin (restarted, or one that never built the previous record) gets through
-// the settlement of batch 2 by another honest version of it, and by a foreign spend of its fee inputs: it
-// finds the spender, and builds batch 3 from it, the fee change of the version or the oldest fee coin.
+// AD-1306: a batcher without the pin (restarted, or one that never built the previous record) takes F of the
+// previous record from the settlement of the batch before it that its oracle stored. It gets through the
+// settlement of batch 2 by another honest version of it, and by a foreign spend of F, or of all its fee inputs:
+// it finds the spender, and builds batch 3 from it, the fee change of the version or the oldest fee coin. A
+// spend of the other fee input only does not spend F: for the oracle it is an input conflict, no settlement, so
+// the batcher stops, as the oracle does not claim it.
 func TestBitcoinGenerate_RestartBuildsAfterTheSettlementOfThePreviousBatch(t *testing.T) {
 	t.Parallel()
 
 	for name, foreign := range map[string]bool{
 		"another honest version of batch 2": false, "a foreign spend": true, "a foreign spend of F only": true,
-		// chosen: the oldest fee input is a candidate for F, so a spend of it alone is followed (the oracle settled)
-		"a foreign spend of the non-F candidate only": true,
+		"a foreign spend of the non-F input only (input conflict, a hard stop)": true,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -282,7 +285,7 @@ func TestBitcoinGenerate_RestartBuildsAfterTheSettlementOfThePreviousBatch(t *te
 					isF := in.PreviousOutPoint == change
 					if s.second.Groups[i] == btcwallet.GroupFee &&
 						(!strings.HasSuffix(name, "F only") || isF) &&
-						(!strings.HasSuffix(name, "non-F candidate only") || !isF) {
+						(!strings.HasSuffix(name, "non-F input only (input conflict, a hard stop)") || !isF) {
 						tx.AddTxIn(wire.NewTxIn(&in.PreviousOutPoint, nil, nil))
 					}
 				}
@@ -293,9 +296,19 @@ func TestBitcoinGenerate_RestartBuildsAfterTheSettlementOfThePreviousBatch(t *te
 			s.env.settle(store, tx, 70)
 
 			restarted, _ := s.env.ops(2, store, btcFeeRef(72, 12_000), s.prev) // never built batch 2, no pin
+			restarted.SetSettledBatchLookup(s.batchOneSettled())
+
 			logs := captureLogs(restarted)
 
 			next, err := btcGenerate(restarted, s.env.simpleTxs()[1:], 3)
+
+			if strings.Contains(name, "hard stop") {
+				require.ErrorIs(t, err, errBitcoinUnexpectedSettlement)
+				require.Equal(t, 1, logs.count("CRITICAL ALERT"))
+
+				return
+			}
+
 			require.NoError(t, err)
 			require.GreaterOrEqual(t, int64(next.Tx.LockTime), int64(70))
 
@@ -307,6 +320,119 @@ func TestBitcoinGenerate_RestartBuildsAfterTheSettlementOfThePreviousBatch(t *te
 			}
 		})
 	}
+}
+
+// AD-1306 (Codex): without the oracle's settlement of the batch before (the lookup is not wired, or has no row
+// yet) a restarted batcher cannot tell F of the previous record, whichever fee input the visible spender
+// spends: it waits and does not advance, and follows the oracle's settlement once it is stored.
+func TestBitcoinGenerate_RestartWaitsForTheOraclesSettlement(t *testing.T) {
+	t.Parallel()
+
+	s := newSecondBatch(t)
+	store := s.mk(74)
+
+	g := s.env.utxo(s.env.feeAddr, 6, 30_000, 65)
+	store.utxos = append(store.utxos, g)
+	store.addTx(g.txid, 65, nil, nil, nil)
+
+	// only the non-F input of batch 2 is spent first: a spend the oracle would not settle
+	pk, err := btcwallet.PkScriptFromAddress(s.env.receiverAddr(8), btccommon.NetworkRegtest)
+	require.NoError(t, err)
+
+	change := s.env.feeOutpoint(s.first.Tx)
+	other := wire.NewMsgTx(2)
+
+	for i, in := range s.second.Tx.TxIn {
+		if s.second.Groups[i] == btcwallet.GroupFee && in.PreviousOutPoint != change {
+			other.AddTxIn(wire.NewTxIn(&in.PreviousOutPoint, nil, nil))
+		}
+	}
+
+	other.AddTxOut(wire.NewTxOut(60_000, pk))
+	s.env.settle(store, other, 70)
+
+	restarted, _ := s.env.ops(2, store, btcFeeRef(72, 12_000), s.prev)
+	logs := captureLogs(restarted)
+
+	// not wired: waits, builds nothing, and does not claim anything
+	_, err = btcGenerate(restarted, s.env.simpleTxs()[1:], 3)
+	require.ErrorIs(t, err, errBitcoinPreviousBatchNotIndexed)
+
+	// wired, but the oracle has no row yet: the same
+	restarted.SetSettledBatchLookup(fakeSettled{})
+
+	_, err = btcGenerate(restarted, s.env.simpleTxs()[1:], 3)
+	require.ErrorIs(t, err, errBitcoinPreviousBatchNotIndexed)
+	require.Zero(t, logs.count("CRITICAL"))
+
+	// the oracle stored it: F is the fee change of batch 1, so the spend of the other input settles nothing
+	restarted.SetSettledBatchLookup(s.batchOneSettled())
+
+	_, err = btcGenerate(restarted, s.env.simpleTxs()[1:], 3)
+	require.ErrorIs(t, err, errBitcoinUnexpectedSettlement)
+	require.Equal(t, 1, logs.count("CRITICAL ALERT"))
+}
+
+// AD-1306 (Codex): the pin of the batcher that built the record and the F the oracle derives from its stored
+// settlement must be the same: otherwise a CRITICAL ALERT and a stop.
+func TestBitcoinGenerate_PinThatTheOracleDoesNotShareStops(t *testing.T) {
+	t.Parallel()
+
+	s := newSecondBatch(t)
+	store := s.mk(74)
+	s.env.settle(store, s.second.Tx, 70)
+
+	g := s.env.utxo(s.env.feeAddr, 6, 30_000, 65)
+	store.utxos = append(store.utxos, g)
+	store.addTx(g.txid, 65, nil, nil, nil)
+
+	// the batcher that built batch 2 (it holds the pin), told that it is the last confirmed one
+	builder, _ := s.env.ops(0, store, btcFeeRef(72, 12_000), s.prev)
+	builder.pinned = s.builder.pinned
+	require.NotNil(t, s.builder.pinned)
+
+	// the oracle's settlement of batch 1 is another tx, with no fee change: it derives the oldest fee input of
+	// the record as F, not the fee change the batcher pinned
+	other := chainhash.HashH([]byte("another settlement of batch 1"))
+	store.txs[other] = &indexer.Tx{TxID: other, Height: 59}
+
+	builder.SetSettledBatchLookup(fakeSettled{1: oracleSettled(s.record1, other)})
+	logs := captureLogs(builder)
+
+	_, err := btcGenerate(builder, s.env.simpleTxs()[1:], 3)
+	require.ErrorIs(t, err, errBitcoinOracleMismatch)
+	require.Equal(t, 1, logs.count("CRITICAL ALERT"))
+
+	// the oracle agrees with the pin: it builds
+	builder.SetSettledBatchLookup(s.batchOneSettled())
+
+	_, err = btcGenerate(builder, s.env.simpleTxs()[1:], 3)
+	require.NoError(t, err)
+}
+
+// AD-1306 (Codex): the settling tx the oracle stored and the spender the indexer shows must be the same.
+func TestBitcoinGenerate_SpenderThatTheOracleDidNotSettleStops(t *testing.T) {
+	t.Parallel()
+
+	s := newSecondBatch(t)
+	store := s.mk(74)
+
+	g := s.env.utxo(s.env.feeAddr, 6, 30_000, 65)
+	store.utxos = append(store.utxos, g)
+	store.addTx(g.txid, 65, nil, nil, nil)
+	s.env.settle(store, s.second.Tx, 70)
+
+	other := chainhash.HashH([]byte("another tx"))
+	store.txs[other] = &indexer.Tx{TxID: other, Height: 70}
+
+	rows := s.batchOneSettled()
+	rows[2] = oracleSettled(s.record, other)
+
+	restarted, _ := s.env.ops(2, store, btcFeeRef(72, 12_000), s.prev)
+	restarted.SetSettledBatchLookup(rows)
+
+	_, err := btcGenerate(restarted, s.env.simpleTxs()[1:], 3)
+	require.ErrorIs(t, err, errBitcoinOracleMismatch)
 }
 
 func (s *secondBatch) firstConfirmed(t *testing.T) *eth.ConfirmedBatch {
@@ -344,6 +470,8 @@ func TestBitcoinGenerate_RestartWaitsUntilTheFeeInputsAreIndexed(t *testing.T) {
 	}
 
 	restarted, _ := s.env.ops(2, store2, btcFeeRef(72, 12_000), s.prev)
+	restarted.SetSettledBatchLookup(s.batchOneSettled())
+
 	logs := captureLogs(restarted)
 
 	_, err = btcGenerate(restarted, s.env.simpleTxs()[1:], 3)
@@ -486,12 +614,13 @@ func TestBitcoinGenerate_ExpectedSettlementChecksTheInputs(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
-		cancel, bridgeInput, alert bool
+		cancel, bridgeInput, alert, thirdParty bool
 	}{
-		"a version of fee and bridge inputs":     {false, true, false},
-		"a tagged payout of fee inputs only":     {false, false, true},
-		"a cancel of fee inputs only":            {true, false, false},
-		"a cancel that spends a bridge coin too": {true, true, true},
+		"a version of fee and bridge inputs":       {false, true, false, false},
+		"a tagged payout of fee inputs only":       {false, false, true, false},
+		"a cancel of fee inputs only":              {true, false, false, false},
+		"a cancel that spends a bridge coin too":   {true, true, true, false},
+		"a version with an input of a third party": {false, true, true, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -511,6 +640,11 @@ func TestBitcoinGenerate_ExpectedSettlementChecksTheInputs(t *testing.T) {
 
 			if tc.bridgeInput {
 				tx.AddTxIn(wire.NewTxIn(&first.Tx.TxIn[0].PreviousOutPoint, nil, nil))
+			}
+
+			if tc.thirdParty {
+				outside := wire.OutPoint{Hash: chainhash.HashH([]byte("a coin of a third party")), Index: 1}
+				tx.AddTxIn(wire.NewTxIn(&outside, nil, nil))
 			}
 
 			tag := txbuilder.BatchTagScript(1)
@@ -549,10 +683,9 @@ func TestBitcoinGenerate_ExpectedSettlementChecksTheInputs(t *testing.T) {
 
 func anchor(value int64) *wire.TxOut { return wire.NewTxOut(value, txbuilder.AnchorScript()) }
 
-// AD-1306 (security): the fee keys spend only a forged top-up A (its creator copied the tag of batch 1 and
-// has one fee output, but spends no fee coin) in S, and later the real F in T. A batcher without the pin that
-// sees S first does not take A for a candidate for F, so it does not follow S: it stops, and stays stopped
-// when T is indexed.
+// AD-1306 (security): the fee keys spend only a forged top-up A in S, and later the real F in T. A batcher
+// without the pin that sees S first has F from the oracle's settlement of batch 1, so S spends no F: for the
+// oracle it is an input conflict, nothing is claimed and the batcher stops; it stays stopped when T is indexed.
 func TestBitcoinGenerate_RestartDoesNotFollowAForgedSpenderBeforeTheRealOne(t *testing.T) {
 	t.Parallel()
 
@@ -581,6 +714,8 @@ func TestBitcoinGenerate_RestartDoesNotFollowAForgedSpenderBeforeTheRealOne(t *t
 	s.env.settle(store, spend(forgedOut), 70) // S
 
 	restarted, _ := s.env.ops(2, store, btcFeeRef(72, 12_000), s.prev)
+	restarted.SetSettledBatchLookup(s.batchOneSettled())
+
 	logs := captureLogs(restarted)
 
 	_, err = btcGenerate(restarted, s.env.simpleTxs()[1:], 3)
@@ -718,9 +853,32 @@ func drainedFeePool(t *testing.T) *foreignSettlement {
 func (s *foreignSettlement) topUp(i int, value, height int64) wire.OutPoint {
 	u := s.env.utxo(s.env.feeAddr, i, value, height)
 	s.store.utxos = append(s.store.utxos, u)
-	s.store.addTx(u.txid, height, nil, nil, nil)
+
+	scripts, values := make([][]byte, u.vout+1), make([]int64, u.vout+1)
+	scripts[u.vout], values[u.vout] = s.env.scripts.Fee.PkScript(), value
+	s.store.addTx(u.txid, height, nil, scripts, values)
 
 	return wire.OutPoint{Hash: u.txid, Index: u.vout}
+}
+
+// fakeSettled is the oracle's store of settled batches.
+type fakeSettled map[uint64]*btcoracle.SettledBatch
+
+func (f fakeSettled) GetSettledBatch(_ string, id uint64) (*btcoracle.SettledBatch, error) {
+	return f[id], nil
+}
+
+// oracleSettled is the row the oracle stored for a batch: its record and the settling tx.
+func oracleSettled(record []byte, settling chainhash.Hash) *btcoracle.SettledBatch {
+	return &btcoracle.SettledBatch{
+		Expected:  &btcoracle.BridgeExpectedBitcoinTx{Record: record},
+		Processed: &btcoracle.ProcessedBitcoinTx{TxID: settling},
+	}
+}
+
+// batchOneSettled is the oracle of a validator that settled batch 1 with the b of the record.
+func (s *secondBatch) batchOneSettled() fakeSettled {
+	return fakeSettled{1: oracleSettled(s.record1, s.first.TxHash())}
 }
 
 // AD-1306 (Codex): a foreign settlement that spent every fee coin leaves nothing as of its height. The first
@@ -786,4 +944,32 @@ func TestBitcoinGenerate_TopUpAboveTheRoundedTipIsInTheReferenceView(t *testing.
 	require.Zero(t, logs.count("must spend is not in the fee UTXO set"), "no missing-F alert")
 	require.True(t, spendsOutpoint(next, topUp))
 	require.Equal(t, uint32(67), next.Tx.LockTime, "H is the block of F")
+}
+
+// AD-1306 (Codex): the first top-up stays F after it is spent. A is topped up, spent, and B topped up later: a
+// restarted batcher does not pick B (batches of N+1 already built with A would not conflict with it): it is
+// the missing-F alert and nothing is built.
+func TestBitcoinGenerate_FirstTopUpStaysFAfterItIsSpent(t *testing.T) {
+	t.Parallel()
+
+	s := drainedFeePool(t)
+	a := s.topUp(6, 40_000, 65)
+
+	pk, err := btcwallet.PkScriptFromAddress(s.env.receiverAddr(8), btccommon.NetworkRegtest)
+	require.NoError(t, err)
+
+	spend := wire.NewMsgTx(2)
+	spend.AddTxIn(wire.NewTxIn(&a, nil, nil))
+	spend.AddTxOut(wire.NewTxOut(30_000, pk))
+	s.env.settle(s.store, spend, 66)
+
+	s.topUp(7, 40_000, 68)
+	s.store.tip = 74
+
+	ops := s.opsFor(s.confirmed())
+	logs := captureLogs(ops)
+
+	_, err = btcGenerate(ops, s.env.simpleTxs()[1:], 2)
+	require.ErrorIs(t, err, errBitcoinRequiredFeeInputMissing)
+	require.Equal(t, 1, logs.count("must spend is not in the fee UTXO set"))
 }
