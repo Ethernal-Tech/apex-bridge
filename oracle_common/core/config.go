@@ -186,7 +186,8 @@ type BridgeConfig struct {
 	// quorum there to verify the txid of a spend for an older settled batch. Optional.
 	ClaimsHelperAddress string `json:"claimsHelperAddress,omitempty"`
 	ValidatorsAddress   string `json:"validatorsAddress,omitempty"`
-	// AllowUnverifiedOlderBatches is for dev and regtest only: it lets the Bitcoin oracle start
+	// AllowUnverifiedOlderBatches is for non-mainnet only (regtest, signet, testnet4; set the addresses on
+	// public testnets): it lets the Bitcoin oracle start
 	// without the two addresses above, and then the txid of a spend for an older settled batch is
 	// NOT verified (KNOWN GAP of AD-1309). It is refused for a mainnet chain.
 	AllowUnverifiedOlderBatches bool         `json:"allowUnverifiedOlderBatches,omitempty"`

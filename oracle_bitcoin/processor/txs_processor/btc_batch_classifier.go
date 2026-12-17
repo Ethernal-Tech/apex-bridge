@@ -588,7 +588,7 @@ func (c *classifier) olderBatch(
 	switch {
 	case status == core.BatchStatusExecuted && !isCancel,
 		status == core.BatchStatusFailed && isCancel:
-		// KNOWN GAP (only without a configured verifier, dev and regtest): the bridge API gives the raw
+		// KNOWN GAP (only without a configured verifier, non-mainnet only): the bridge API gives the raw
 		// tx of the last batch only, so the txid of this tx is NOT verified, and a spend of bridge UTXOs
 		// that replays the tag of an old settled batch is dropped here with a warning.
 		if c.r.settledTxVerifier != nil {

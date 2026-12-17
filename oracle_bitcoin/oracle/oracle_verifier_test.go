@@ -24,12 +24,13 @@ const (
 )
 
 type votesStub struct {
+	votesErr   error
 	quorum     uint8
 	quorumErr  error
 	validators int
 }
 
-func (v votesStub) NumberOfVotes(context.Context, [32]byte) (uint8, error) { return 0, nil }
+func (v votesStub) NumberOfVotes(context.Context, [32]byte) (uint8, error) { return 0, v.votesErr }
 func (v votesStub) Quorum(context.Context) (uint8, error)                  { return v.quorum, v.quorumErr }
 func (v votesStub) ValidatorsCount(context.Context, uint8) (int, error)    { return v.validators, nil }
 
@@ -217,4 +218,34 @@ func (v *pinnableVotes) NumberOfVotes(context.Context, [32]byte) (uint8, error) 
 func (v *pinnableVotes) Quorum(context.Context) (uint8, error)                  { return v.quorum, nil }
 func (v *pinnableVotes) ValidatorsCount(context.Context, uint8) (int, error) {
 	return v.validators, nil
+}
+
+// AD-1309 (Codex round 2): the claims helper address is probed at startup.
+func TestNewSettledTxVerifierProbesTheClaimsHelper(t *testing.T) {
+	t.Parallel()
+
+	_, err := newSettledTxVerifier(t.Context(), newConfig(t),
+		votesStub{quorum: 4, validators: 5, votesErr: errors.New("no contract")}, hclog.NewNullLogger())
+	require.ErrorContains(t, err, "claims helper")
+}
+
+// AD-1309 (Codex round 2): the opt-out is for every non-mainnet network, never mainnet.
+func TestNewSettledTxVerifierOptOutNetworks(t *testing.T) {
+	t.Parallel()
+
+	for network, ok := range map[btccommon.Network]bool{
+		btccommon.NetworkRegtest: true, btccommon.NetworkSignet: true, btccommon.NetworkTestnet4: true,
+		btccommon.NetworkMainnet: false,
+	} {
+		cfg := newConfig(t)
+		cfg.Bridge.AllowUnverifiedOlderBatches = true
+		cfg.ChainIDConverter.BitcoinNetworks[common.ChainIDStrBitcoin] = network
+
+		_, err := newSettledTxVerifier(t.Context(), cfg, nil, hclog.NewNullLogger())
+		if ok {
+			require.NoError(t, err, network)
+		} else {
+			require.ErrorContains(t, err, "mainnet", network)
+		}
+	}
 }

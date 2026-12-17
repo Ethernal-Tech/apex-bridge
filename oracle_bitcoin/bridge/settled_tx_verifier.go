@@ -154,6 +154,11 @@ func CheckClaimVotes(
 		return false, errors.New("the validators contract reports a quorum of zero")
 	}
 
+	// the ClaimsHelper address: a call that fails (no contract there, or another contract) is refused
+	if _, err := votes.NumberOfVotes(ctx, [32]byte{}); err != nil {
+		return false, fmt.Errorf("failed to read the votes of the claims helper contract: %w", err)
+	}
+
 	compared := false
 
 	for _, chainID := range chainIDs {

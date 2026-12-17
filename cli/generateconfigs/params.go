@@ -53,7 +53,9 @@ const (
 	claimsHelperAddressFlagDesc = "ClaimsHelper smart contract address (with " + validatorsAddressFlag +
 		"; needed by the Bitcoin oracle to verify older settled batches)"
 	validatorsAddressFlagDesc           = "Validators smart contract address (with " + claimsHelperAddressFlag + ")"
-	allowUnverifiedOlderBatchesFlagDesc = "dev and regtest only: start the Bitcoin oracle without verifying " +
+	allowUnverifiedOlderBatchesFlagDesc = "non-mainnet only (regtest, signet, testnet4; set the addresses on public " +
+		"testnets): " +
+		"start the Bitcoin oracle without verifying " +
 		"the txid of a spend for an older settled batch (refused on mainnet)"
 
 	validatorDataDirFlagDesc = "path to bridge chain data directory when using local secrets manager"

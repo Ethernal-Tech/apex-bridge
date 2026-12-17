@@ -311,7 +311,8 @@ func (o *OracleImpl) disposeObservers() error {
 // newSettledTxVerifier builds the check of the txid of a spend for an older settled batch (AD-1309).
 // Without the reader of the claim votes the oracle refuses to start, because the txid of such a spend
 // would not be verified (KNOWN GAP: a spend of bridge UTXOs that replays the tag of an old settled
-// batch would only be dropped with a warning). Only AllowUnverifiedOlderBatches, for dev and regtest,
+// batch would only be dropped with a warning). Only AllowUnverifiedOlderBatches, non-mainnet only
+// (regtest, signet, testnet4),
 // starts it without; it is refused when a Bitcoin chain is on mainnet.
 func newSettledTxVerifier(
 	ctx context.Context, appConfig *oCore.AppConfig, votes eth.IClaimVotesReader, logger hclog.Logger,
@@ -344,7 +345,7 @@ func newSettledTxVerifier(
 			if !appConfig.Bridge.AllowUnverifiedOlderBatches || mainnet {
 				return nil, errors.New("claim votes check failed: the bridge has no validators for any Bitcoin " +
 					"chain to compare the quorum with (the opt-out allowUnverifiedOlderBatches is for dev and " +
-					"regtest only)")
+					"non-mainnet only: regtest, signet, testnet4)")
 			}
 
 			logger.Error("The quorum of the validators contract could not be checked against the bridge's validators")
@@ -370,7 +371,8 @@ func newSettledTxVerifier(
 	if !appConfig.Bridge.AllowUnverifiedOlderBatches {
 		return nil, errors.New("claimsHelperAddress and validatorsAddress are required to verify the txid of " +
 			"a spend for an older settled batch; build the reader with eth.NewClaimVotesReader and pass " +
-			"oracle.WithClaimVotes (set bridge.allowUnverifiedOlderBatches only for dev and regtest)")
+			"oracle.WithClaimVotes (bridge.allowUnverifiedOlderBatches is non-mainnet only; " +
+			"set the addresses on public testnets)")
 	}
 
 	if mainnet {
@@ -378,7 +380,7 @@ func newSettledTxVerifier(
 	}
 
 	logger.Warn("KNOWN GAP: allowUnverifiedOlderBatches is set, the txid of a spend for an older settled " +
-		"batch is NOT verified; for dev and regtest only")
+		"batch is NOT verified; non-mainnet only (regtest, signet, testnet4); set the addresses on public testnets")
 
 	return nil, nil //nolint:nilnil // explicitly unverified
 }
