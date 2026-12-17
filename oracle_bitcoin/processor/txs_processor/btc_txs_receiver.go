@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/big"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
@@ -46,6 +47,8 @@ type BtcTxsReceiverImpl struct {
 	logger                      hclog.Logger
 	// settledTxVerifier verifies the txid of a spend for an older settled batch; nil: not verified.
 	settledTxVerifier core.SettledTxVerifier
+	// verifyDown is set while reading the claim votes fails: only the first failure of a run alerts.
+	verifyDown atomic.Bool
 	// alertHook, when set, is called with the kind of every alert (tests read the alerts with it).
 	alertHook func(kind string)
 	// unconfirmed holds the txs above the latest confirmed height that were alerted already, with

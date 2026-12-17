@@ -111,30 +111,39 @@ func claimHash(isCancel bool, batchID uint64, chainIDNum uint8, txID core.Hash) 
 // CheckClaimVotes is the startup check of the claim votes reader: the quorum can be read, and it is
 // the quorum of the validators the bridge has for each chain (validators*2/3+1, as
 // Validators.getQuorumNumberOfValidators), so a wrong address of the Validators contract is caught.
-// A chain the bridge has no validator data of is not compared.
+// A chain the bridge has no validator data of is not compared; it reports whether at least one chain
+// was compared.
 func CheckClaimVotes(
 	ctx context.Context, votes eth.IClaimVotesReader, converter *common.ChainIDConverter, chainIDs []string,
-) error {
+) (bool, error) {
 	quorum, err := votes.Quorum(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to read the quorum of the validators contract: %w", err)
+		return false, fmt.Errorf("failed to read the quorum of the validators contract: %w", err)
 	}
 
 	if quorum == 0 {
-		return errors.New("the validators contract reports a quorum of zero")
+		return false, errors.New("the validators contract reports a quorum of zero")
 	}
+
+	compared := false
 
 	for _, chainID := range chainIDs {
 		count, err := votes.ValidatorsCount(ctx, converter.ToChainIDNum(chainID))
 		if err != nil {
-			return fmt.Errorf("failed to read the validators of chain %s: %w", chainID, err)
+			return false, fmt.Errorf("failed to read the validators of chain %s: %w", chainID, err)
 		}
 
-		if count > 0 && int(quorum) != count*2/3+1 {
-			return fmt.Errorf("the quorum of the validators contract is %d, but the bridge has %d validators "+
+		if count == 0 {
+			continue
+		}
+
+		compared = true
+
+		if int(quorum) != count*2/3+1 {
+			return false, fmt.Errorf("the quorum of the validators contract is %d, but the bridge has %d validators "+
 				"for chain %s (quorum %d): wrong validatorsAddress?", quorum, count, chainID, count*2/3+1)
 		}
 	}
 
-	return nil
+	return compared, nil
 }

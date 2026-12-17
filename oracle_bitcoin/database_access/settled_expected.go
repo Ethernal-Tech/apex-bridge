@@ -9,10 +9,10 @@ import (
 	"go.etcd.io/bbolt"
 )
 
-var _ core.SettledRecordLookup = (*BBoltDatabase)(nil)
-
 // GetSettledExpectedTx returns the expected tx of batch batchID that was moved to the processed
 // expected txs (its record is what the oracle checked the settlement against); nil when there is none.
+// A batch id is never 0 (the bridge numbers batches from 1). It scans the bucket, which is fine for
+// the rare spend it serves; an index by batch id is a follow-up if that changes.
 func (bd *BBoltDatabase) GetSettledExpectedTx(chainID string, batchID uint64) (*core.BridgeExpectedBitcoinTx, error) {
 	if !bd.SupportedChains[chainID] {
 		return nil, fmt.Errorf("unsupported chain: %s", chainID)

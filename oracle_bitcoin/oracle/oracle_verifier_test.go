@@ -108,11 +108,38 @@ func TestNewSettledTxVerifierStartup(t *testing.T) {
 		require.ErrorContains(t, err, "quorum")
 	})
 
-	t.Run("no validator data is not compared", func(t *testing.T) {
+	t.Run("no validator data to compare with is refused without the opt-out", func(t *testing.T) {
 		t.Parallel()
 
 		_, err := newSettledTxVerifier(t.Context(), newConfig(t), votesStub{quorum: 2}, logger)
+		require.ErrorContains(t, err, "no validators")
+	})
+
+	t.Run("no validator data to compare with starts with the opt-out on a test network", func(t *testing.T) {
+		t.Parallel()
+
+		cfg := newConfig(t)
+		cfg.Bridge.AllowUnverifiedOlderBatches = true
+
+		v, err := newSettledTxVerifier(t.Context(), cfg, votesStub{quorum: 2}, logger)
 		require.NoError(t, err)
+		require.NotNil(t, v)
+
+		cfg.ChainIDConverter.BitcoinNetworks[common.ChainIDStrBitcoin] = btccommon.NetworkMainnet
+		_, err = newSettledTxVerifier(t.Context(), cfg, votesStub{quorum: 2}, logger)
+		require.Error(t, err)
+	})
+
+	// AD-1309 (round 2): the mainnet guard fails closed
+	t.Run("a chain whose network is unknown counts as mainnet", func(t *testing.T) {
+		t.Parallel()
+
+		cfg := newConfig(t)
+		cfg.Bridge.AllowUnverifiedOlderBatches = true
+		delete(cfg.ChainIDConverter.BitcoinNetworks, common.ChainIDStrBitcoin)
+
+		_, err := newSettledTxVerifier(t.Context(), cfg, nil, logger)
+		require.ErrorContains(t, err, "mainnet")
 	})
 
 	t.Run("an invalid address is refused", func(t *testing.T) {

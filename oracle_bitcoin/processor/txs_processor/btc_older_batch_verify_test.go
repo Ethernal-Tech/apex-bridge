@@ -9,6 +9,9 @@ import (
 	"github.com/Ethernal-Tech/apex-bridge/telemetry"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/txbuilder"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/wallet"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -105,21 +108,42 @@ func TestReceiverOlderCancelVerification(t *testing.T) {
 	const batchID = 2
 
 	// settledBatch stores the record of batch 2 as settled (moved to the processed expected txs)
-	settledBatch := func(t *testing.T, v *fakeSettledVerifier) (*receiverFixture, *core.BridgeExpectedBitcoinTx, *indexer.Tx) {
+	settledBatchSpec := func(
+		t *testing.T, v *fakeSettledVerifier, spec testutil.BatchSpec,
+	) (*receiverFixture, *wallet.Batch, *core.BridgeExpectedBitcoinTx) {
 		t.Helper()
 
 		f := newReceiverFixture(t)
 		f.receiver.WithSettledTxVerifier(v)
 		f.resolver.lookups[batchID] = olderBatch(core.BatchStatusFailed)
 
-		b := testutil.NewBatchWithCancel(t, testutil.DefaultBatchSpec(t, batchID))
+		b := testutil.NewBatchWithCancel(t, spec)
 		expected := f.expectRecord(b)
 
 		require.NoError(t, f.db.UpdateTxs(
 			&core.BitcoinUpdateTxsData{ExpectedProcessed: []*core.BridgeExpectedBitcoinTx{expected}},
 			f.cfg.ChainIDConverter))
 
+		return f, b, expected
+	}
+
+	settledBatch := func(t *testing.T, v *fakeSettledVerifier) (*receiverFixture, *core.BridgeExpectedBitcoinTx, *indexer.Tx) {
+		t.Helper()
+
+		f, b, expected := settledBatchSpec(t, v, testutil.DefaultBatchSpec(t, batchID))
+
 		return f, expected, testutil.IndexerTx(b.Cancel, b, 90)
+	}
+
+	// topUpBatch has two fee inputs, so its required fee input is unknown to the oracle
+	topUpBatch := func(t *testing.T, v *fakeSettledVerifier) (*receiverFixture, *wallet.Batch, testutil.BatchSpec) {
+		t.Helper()
+
+		spec := testutil.DefaultBatchSpec(t, batchID)
+		spec.ExtraFeeInputs = []wire.OutPoint{{Hash: chainhash.Hash{0xe1}, Index: 1}}
+		f, b, _ := settledBatchSpec(t, v, spec)
+
+		return f, b, spec
 	}
 
 	t.Run("cancel_b with a quorum of votes on the txid of b is accepted as settled", func(t *testing.T) {
@@ -179,4 +203,104 @@ func TestReceiverOlderCancelVerification(t *testing.T) {
 		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertOlderCancelUnverifiable])
 		require.Zero(t, f.alerts[telemetry.BitcoinAlertUnknownBridgeSpend])
 	})
+
+	skyc := wire.NewTxOut(0, txbuilder.CancelTagScript(batchID))
+
+	t.Run("without a stored record a SKYC tx that pays an outside address stays critical", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		f.receiver.WithSettledTxVerifier(&fakeSettledVerifier{settled: true})
+		f.resolver.lookups[batchID] = olderBatch(core.BatchStatusFailed)
+
+		tx := f.bridgeSpend(49, 90, indexer.TxOutput{PkScript: txbuilder.CancelTagScript(batchID)},
+			indexer.TxOutput{Value: 100_000, PkScript: testutil.Receiver(t, 40, 100_000).PkScript}, f.bridgeOut(800_000))
+
+		require.Len(t, f.feed(tx), 1)
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertUnknownBridgeSpend])
+		require.Zero(t, f.alerts[telemetry.BitcoinAlertOlderCancelUnverifiable])
+	})
+
+	t.Run("an anchor of another value than the exact one is a payout", func(t *testing.T) {
+		t.Parallel()
+
+		f := newReceiverFixture(t)
+		f.receiver.WithSettledTxVerifier(&fakeSettledVerifier{settled: true})
+		f.resolver.lookups[batchID] = olderBatch(core.BatchStatusFailed)
+
+		anchor := indexer.TxOutput{PkScript: txbuilder.AnchorScript(), Value: 1_000_000}
+		tx := f.bridgeSpend(50, 90, indexer.TxOutput{PkScript: txbuilder.CancelTagScript(batchID)}, anchor, f.bridgeOut(800_000))
+
+		require.Len(t, f.feed(tx), 1)
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertUnknownBridgeSpend])
+
+		// the exact anchor is no payout
+		f2 := newReceiverFixture(t)
+		f2.receiver.WithSettledTxVerifier(&fakeSettledVerifier{settled: true})
+		f2.resolver.lookups[batchID] = olderBatch(core.BatchStatusFailed)
+
+		exact := indexer.TxOutput{PkScript: txbuilder.AnchorScript(), Value: txbuilder.AnchorValue}
+		tx2 := f2.bridgeSpend(51, 90, indexer.TxOutput{PkScript: txbuilder.CancelTagScript(batchID)}, exact, f2.bridgeOut(800_000))
+
+		require.Len(t, f2.feed(tx2), 1)
+		require.Equal(t, 1, f2.alerts[telemetry.BitcoinAlertOlderCancelUnverifiable])
+	})
+
+	t.Run("with the required fee input unknown a cancel shaped tx is unverifiable", func(t *testing.T) {
+		t.Parallel()
+
+		f, b, spec := topUpBatch(t, &fakeSettledVerifier{settled: true})
+		tx := spendOf(b, 90, []wire.OutPoint{spec.FeeInput}, wire.NewTxOut(150_000, b.Fee.PkScript()), skyc)
+
+		require.Len(t, f.feed(tx), 1)
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertOlderCancelUnverifiable])
+		require.Zero(t, f.alerts[telemetry.BitcoinAlertUnknownBridgeSpend])
+	})
+
+	t.Run("with the required fee input unknown a tx that pays an outside address stays critical", func(t *testing.T) {
+		t.Parallel()
+
+		f, b, spec := topUpBatch(t, &fakeSettledVerifier{settled: true})
+		tx := spendOf(b, 90, []wire.OutPoint{spec.FeeInput}, testutil.Receiver(t, 40, 100_000),
+			wire.NewTxOut(50_000, b.Fee.PkScript()), skyc)
+
+		require.Len(t, f.feed(tx), 1)
+		require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertUnknownBridgeSpend])
+		require.Zero(t, f.alerts[telemetry.BitcoinAlertOlderCancelUnverifiable])
+	})
+}
+
+// AD-1309 (round 2): a failing claim votes read alerts on the first failure of a run only.
+func TestReceiverOlderBatchVerifyFailureAlertsOncePerRun(t *testing.T) {
+	t.Parallel()
+
+	v := &fakeSettledVerifier{err: errors.New("rpc")}
+	f := newReceiverFixture(t)
+	f.receiver.WithSettledTxVerifier(v)
+	f.resolver.lookups[3] = olderBatch(core.BatchStatusExecuted)
+
+	f.feed(f.taggedSpend(52, 90, 3))
+	f.feed(f.taggedSpend(52, 90, 3))
+	require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertOlderBatchVerifyFailed])
+
+	// a successful read ends the run: the next failure alerts again
+	v.err, v.settled = nil, true
+
+	f.feed(f.taggedSpend(53, 91, 3))
+
+	v.err = errors.New("rpc")
+
+	f.feed(f.taggedSpend(54, 92, 3))
+	require.Equal(t, 2, f.alerts[telemetry.BitcoinAlertOlderBatchVerifyFailed])
+}
+
+// AD-1309 (round 2): an anchor output is an anchor only at its exact value, else a payout.
+func TestPayoutsOfAnchorValue(t *testing.T) {
+	t.Parallel()
+
+	script := txbuilder.AnchorScript()
+
+	require.Empty(t, payoutsOf([]indexer.TxOutput{{PkScript: script, Value: txbuilder.AnchorValue}}, nil, nil))
+	require.Len(t, payoutsOf([]indexer.TxOutput{{PkScript: script, Value: txbuilder.AnchorValue + 1}}, nil, nil), 1)
+	require.Len(t, payoutsOf([]indexer.TxOutput{{PkScript: script, Value: 0}}, nil, nil), 1)
 }

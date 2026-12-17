@@ -324,12 +324,14 @@ func wireOutputs(outs []*wire.TxOut) []indexer.TxOutput {
 }
 
 // payoutsOf are the outputs that are neither change to the bridge, change to the fee address, the
-// anchor nor a tag: the receivers.
+// anchor nor a tag: the receivers. An anchor output counts as an anchor only at exactly
+// txbuilder.AnchorValue; any other value is a payout.
 func payoutsOf(outs []indexer.TxOutput, bridge, fee []byte) []indexer.TxOutput {
 	var result []indexer.TxOutput
 
 	for _, o := range outs {
-		if bytes.Equal(o.PkScript, bridge) || bytes.Equal(o.PkScript, fee) || txbuilder.IsAnchorScript(o.PkScript) {
+		if bytes.Equal(o.PkScript, bridge) || bytes.Equal(o.PkScript, fee) ||
+			(txbuilder.IsAnchorScript(o.PkScript) && o.Value == txbuilder.AnchorValue) {
 			continue
 		}
 

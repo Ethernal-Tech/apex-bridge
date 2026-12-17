@@ -47,6 +47,9 @@ type BitcoinTxsDB interface {
 
 type BitcoinTxsProcessorDB interface {
 	BitcoinTxsDB
+	// GetSettledExpectedTx is the expected tx (with the record) the oracle stored for a batch it saw
+	// settle, nil when there is none.
+	GetSettledExpectedTx(chainID string, batchID uint64) (*BridgeExpectedBitcoinTx, error)
 	BridgeExpectedBitcoinTxsDB
 	oCore.BlockSubmitterDB
 }

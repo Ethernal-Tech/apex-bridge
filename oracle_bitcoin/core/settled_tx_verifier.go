@@ -11,9 +11,3 @@ type SettledTxVerifier interface {
 	// the bridge could not be asked: the caller must not accept the tx then.
 	VerifySettledTx(chainID string, batchID uint64, isCancel bool, observedTxID Hash) (bool, error)
 }
-
-// SettledRecordLookup reads the expected tx (with the record of the batch) the oracle stored for a
-// batch it saw settle. The database of the oracle implements it; nil when the oracle has none.
-type SettledRecordLookup interface {
-	GetSettledExpectedTx(chainID string, batchID uint64) (*BridgeExpectedBitcoinTx, error)
-}

@@ -327,21 +327,35 @@ func newSettledTxVerifier(
 	for _, chainConfig := range appConfig.BitcoinChains {
 		chainIDs = append(chainIDs, chainConfig.ChainID)
 
-		if network, ok := appConfig.ChainIDConverter.BitcoinNetworks[chainConfig.ChainID]; ok && !network.IsTest() {
+		// fail closed: a chain whose network is not found counts as mainnet
+		if network, ok := appConfig.ChainIDConverter.BitcoinNetworks[chainConfig.ChainID]; !ok || !network.IsTest() {
 			mainnet = true
 		}
 	}
 
 	if votes != nil {
-		if err := bridge.CheckClaimVotes(ctx, votes, appConfig.ChainIDConverter, chainIDs); err != nil {
+		compared, err := bridge.CheckClaimVotes(ctx, votes, appConfig.ChainIDConverter, chainIDs)
+		if err != nil {
 			return nil, fmt.Errorf("claim votes check failed: %w", err)
+		}
+
+		if !compared {
+			// the quorum could not be checked against any chain: a wrong validatorsAddress would go unnoticed
+			if !appConfig.Bridge.AllowUnverifiedOlderBatches || mainnet {
+				return nil, errors.New("claim votes check failed: the bridge has no validators for any Bitcoin " +
+					"chain to compare the quorum with (the opt-out allowUnverifiedOlderBatches is for dev and " +
+					"regtest only)")
+			}
+
+			logger.Error("The quorum of the validators contract could not be checked against the bridge's validators")
 		}
 
 		return bridge.NewClaimVotesVerifier(ctx, votes, appConfig.ChainIDConverter), nil
 	}
 
 	if addressesSet {
-		return nil, errors.New("claimsHelperAddress and validatorsAddress are set but no claim votes reader was given")
+		return nil, errors.New("claimsHelperAddress and validatorsAddress are set but no claim votes reader was given " +
+			"(build it with eth.NewClaimVotesReader and pass oracle.WithClaimVotes)")
 	}
 
 	if len(chainIDs) == 0 {
@@ -350,7 +364,8 @@ func newSettledTxVerifier(
 
 	if !appConfig.Bridge.AllowUnverifiedOlderBatches {
 		return nil, errors.New("claimsHelperAddress and validatorsAddress are required to verify the txid of " +
-			"a spend for an older settled batch (set bridge.allowUnverifiedOlderBatches only for dev and regtest)")
+			"a spend for an older settled batch; build the reader with eth.NewClaimVotesReader and pass " +
+			"oracle.WithClaimVotes (set bridge.allowUnverifiedOlderBatches only for dev and regtest)")
 	}
 
 	if mainnet {

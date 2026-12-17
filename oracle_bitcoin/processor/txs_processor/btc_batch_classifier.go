@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 
@@ -631,6 +632,12 @@ func (c *classifier) verifyOlderSettlement(
 		}
 
 		if b == nil || b.batch == nil {
+			if !c.cancelShaped(tx, batchID) {
+				c.unknownSpend(tx, txHash, true, batchID)
+
+				return outcomeIgnored, true
+			}
+
 			c.alert(false, telemetry.BitcoinAlertOlderCancelUnverifiable,
 				"a cancel of an older failed batch cannot be verified: the oracle has no record of that batch",
 				"txHash", txHash, "batchId", batchID)
@@ -650,6 +657,12 @@ func (c *classifier) verifyOlderSettlement(
 		case settledCancelled:
 			claimedTxID = b.expected.Hash
 		case unknownRequired:
+			if !c.cancelShaped(tx, batchID) {
+				c.unknownSpend(tx, txHash, true, batchID)
+
+				return outcomeIgnored, true
+			}
+
 			c.alert(false, telemetry.BitcoinAlertOlderCancelUnverifiable,
 				"a cancel of an older failed batch cannot be verified: its required fee input is unknown",
 				"txHash", txHash, "batchId", batchID)
@@ -665,13 +678,21 @@ func (c *classifier) verifyOlderSettlement(
 
 	settled, err := c.r.settledTxVerifier.VerifySettledTx(c.chainID, batchID, isCancel, claimedTxID)
 	if err != nil {
-		// the bridge cannot be asked: never accept, the tx is looked at again
-		c.alert(false, telemetry.BitcoinAlertOlderBatchVerifyFailed,
-			"failed to verify the txid of a tagged spend for an older batch against the claim votes, deferring it",
-			"txHash", txHash, "batchId", batchID, "err", err)
+		// the bridge cannot be asked: never accept, the tx is looked at again. The alert is raised on
+		// the first failure of a run, the following ones are only logged
+		if c.r.verifyDown.CompareAndSwap(false, true) {
+			c.alert(false, telemetry.BitcoinAlertOlderBatchVerifyFailed,
+				"failed to verify the txid of a tagged spend for an older batch against the claim votes, deferring it",
+				"txHash", txHash, "batchId", batchID, "err", err)
+		} else {
+			c.r.logger.Warn("Still failing to verify the txid of a tagged spend for an older batch, deferring it",
+				"txHash", txHash, "batchId", batchID, "err", err)
+		}
 
 		return outcomeDeferred, true
 	}
+
+	c.r.verifyDown.Store(false)
 
 	if !settled {
 		// the tag replays an old settled batch but no quorum of validators claimed this tx for it
@@ -683,15 +704,43 @@ func (c *classifier) verifyOlderSettlement(
 	return outcomeIgnored, false
 }
 
+// cancelShaped reports whether tx looks like a cancel of batch batchID: only the SKYC tag of that id
+// and no payout (an anchor counts only at its exact value). A tx that pays anyone is never downgraded
+// to "unverifiable": it stays a critical unknown spend of bridge funds.
+func (c *classifier) cancelShaped(tx *indexer.Tx, batchID uint64) bool {
+	if !readTags(tx).onlyCancel(batchID) {
+		return false
+	}
+
+	for _, o := range tx.Outputs {
+		if c.isOwnScript(o.PkScript) {
+			continue
+		}
+
+		if len(payoutsOf([]indexer.TxOutput{o}, nil, nil)) > 0 {
+			return false
+		}
+	}
+
+	return true
+}
+
+func (c *classifier) isOwnScript(script []byte) bool {
+	for _, scripts := range [][][]byte{c.bridgeScripts, c.feeScripts} {
+		for _, own := range scripts {
+			if bytes.Equal(own, script) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 // settledRecord is the batch the oracle stored for a settled batch id (nil without one); false when
 // the store cannot be read, then the tx is deferred.
 func (c *classifier) settledRecord(txHash string, batchID uint64) (*inFlightBatch, bool) {
-	lookup, ok := c.r.db.(core.SettledRecordLookup)
-	if !ok {
-		return nil, true
-	}
-
-	expected, err := lookup.GetSettledExpectedTx(c.chainID, batchID)
+	expected, err := c.r.db.GetSettledExpectedTx(c.chainID, batchID)
 	if err != nil {
 		c.r.logger.Warn("Failed to read the stored record of an older batch, deferring the tx",
 			"txHash", txHash, "batchId", batchID, "err", err)
