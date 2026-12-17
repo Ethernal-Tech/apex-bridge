@@ -570,7 +570,7 @@ func (c *classifier) lookupTagged(
 	case !lookup.Reached:
 		return c.deferTagged(btcTx, tx, txHash, batchID, true)
 	case lookup.Expected == nil:
-		return c.olderBatch(btcTx, txHash, batchID, isCancel, lookup.Status)
+		return c.olderBatch(btcTx, tx, txHash, batchID, isCancel, lookup.Status)
 	default:
 		c.tagMismatch(txHash, readTags(tx), "tagged with the id of the bridge's last batch but spends none of its inputs")
 
@@ -579,18 +579,32 @@ func (c *classifier) lookupTagged(
 }
 
 // olderBatch handles a tagged spend for a batch older than the bridge's last one. Its record is not
-// available, so the tx cannot be verified; nothing is ever claimed for it.
+// available, so the txid is verified through the claim votes of the bridge (settledTxVerifier);
+// nothing is ever claimed for it.
 func (c *classifier) olderBatch(
-	btcTx *core.BitcoinTx, txHash string, batchID uint64, isCancel bool, status uint8,
+	btcTx *core.BitcoinTx, tx *indexer.Tx, txHash string, batchID uint64, isCancel bool, status uint8,
 ) (*core.BitcoinTx, outcome, error) {
 	switch {
 	case status == core.BatchStatusExecuted && !isCancel,
 		status == core.BatchStatusFailed && isCancel:
-		// KNOWN GAP (accepted as a follow-up): the bridge API gives the raw tx of the last batch only,
-		// so for an older batch the txid of this tx is NOT verified. A spend of bridge UTXOs that
-		// replays the tag of an old settled batch would be dropped here with a warning. Planned fix:
-		// verify the tx through the claim votes in ClaimsHelper, that is
-		// numberOfVotes(keccak256(abi.encode("BEC"|"BEFC", {0, batchID, chainIdNum, txid}))) >= quorum.
+		if c.r.settledTxVerifier != nil {
+			settled, err := c.r.settledTxVerifier.VerifySettledTx(c.chainID, batchID, isCancel, btcTx.TxID)
+			if err != nil {
+				// the bridge cannot be asked: never accept, the tx is looked at again
+				c.r.logger.Warn("Failed to verify the txid of a tagged spend for an older batch, deferring it",
+					"txHash", txHash, "batchId", batchID, "err", err)
+
+				return btcTx, outcomeDeferred, nil
+			}
+
+			if !settled {
+				// the tag replays an old settled batch but no quorum of validators claimed this tx for it
+				c.unknownSpend(tx, txHash, true, batchID)
+
+				return btcTx, outcomeIgnored, nil
+			}
+		}
+
 		c.alert(false, telemetry.BitcoinAlertHistoricalBatch,
 			"a tagged spend for an older batch the bridge already settled, nothing to claim",
 			"txHash", txHash, "batchId", batchID, "cancel", isCancel, "status", status)

@@ -52,6 +52,7 @@ func NewBitcoinOracle(
 	appConfig *oCore.AppConfig,
 	cardanoChainInfos map[string]*oChain.CardanoChainInfo,
 	oracleBridgeSC eth.IOracleBridgeSmartContract,
+	claimVotes eth.IClaimVotesReader,
 	bridgeSubmitter oCore.BridgeSubmitter,
 	logger hclog.Logger,
 	indexerDbs map[string]indexer.Database,
@@ -76,6 +77,16 @@ func NewBitcoinOracle(
 
 	db := &databaseaccess.BBoltDatabase{}
 	db.Init(boltDB, appConfig, typeRegister)
+
+	// the txid of a spend for an older settled batch is verified through the claim votes of the bridge;
+	// without the reader (the contract addresses are not configured) it is not verified
+	var settledTxVerifier core.SettledTxVerifier
+
+	if claimVotes != nil {
+		settledTxVerifier = bridge.NewClaimVotesVerifier(ctx, claimVotes, appConfig.ChainIDConverter)
+	} else {
+		logger.Warn("No claim votes reader: the txid of a spend for an older settled batch is not verified")
+	}
 
 	bridgeDataFetcher := bridge.NewBitcoinBridgeDataFetcher(
 		ctx, oracleBridgeSC, logger.Named("bitcoin_bridge_data_fetcher"))
@@ -161,7 +172,7 @@ func NewBitcoinOracle(
 			bridgeDataFetcher,
 			indexerDB,
 			logger.Named("bitcoin_txs_receiver_"+chainID),
-		)
+		).WithSettledTxVerifier(settledTxVerifier)
 
 		bitcoinChainObserver, err := btc_chain.NewBitcoinChainObserver(
 			ctx,

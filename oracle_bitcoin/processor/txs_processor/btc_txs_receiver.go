@@ -44,6 +44,8 @@ type BtcTxsReceiverImpl struct {
 	batchLookup                 core.BitcoinBatchLookup
 	txLookup                    core.TxLookup
 	logger                      hclog.Logger
+	// settledTxVerifier verifies the txid of a spend for an older settled batch; nil: not verified.
+	settledTxVerifier core.SettledTxVerifier
 	// alertHook, when set, is called with the kind of every alert (tests read the alerts with it).
 	alertHook func(kind string)
 	// unconfirmed holds the txs above the latest confirmed height that were alerted already, with
@@ -81,6 +83,14 @@ func NewBtcTxsReceiver(
 		txLookup:                    txLookup,
 		logger:                      logger,
 	}
+}
+
+// WithSettledTxVerifier sets the check of the txid of a tagged spend for an older settled batch. Without
+// it such a spend is accepted as settled with a warning only (the txid is not verified).
+func (r *BtcTxsReceiverImpl) WithSettledTxVerifier(v core.SettledTxVerifier) *BtcTxsReceiverImpl {
+	r.settledTxVerifier = v
+
+	return r
 }
 
 // classifier holds what classifying the txs of one chain needs.

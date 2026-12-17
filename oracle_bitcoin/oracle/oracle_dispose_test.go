@@ -173,7 +173,7 @@ func TestNewBitcoinOracleRunsOnItsOwnContext(t *testing.T) {
 
 	parent := t.Context()
 
-	o, err := NewBitcoinOracle(parent, boltDB, common.NewTypeRegister(), cfg, nil, nil, nil,
+	o, err := NewBitcoinOracle(parent, boltDB, common.NewTypeRegister(), cfg, nil, nil, nil, nil,
 		hclog.NewNullLogger(), indexerDbs, &common.BridgingRequestStateUpdaterMock{ReturnNil: true})
 	require.NoError(t, err)
 	require.NoError(t, o.ctx.Err())
