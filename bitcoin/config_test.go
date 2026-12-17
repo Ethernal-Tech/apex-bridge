@@ -54,6 +54,7 @@ func TestDefaults(t *testing.T) {
 	assert.Equal(t, int64(175), cfg.FeeRate.CancelMultiplierPct)
 	assert.Equal(t, uint32(3), cfg.StuckTx.BoostAfterBlocks)
 	assert.Equal(t, uint32(6), cfg.StuckTx.CancelAfterBlocks)
+	assert.Equal(t, uint32(30), cfg.StuckTx.PollIntervalSeconds)
 }
 
 func TestValidateRequired(t *testing.T) {
@@ -132,6 +133,7 @@ func TestValidateBounds(t *testing.T) {
 		"mainnet alias confirmations 1": {func(c *BitcoinChainConfig) { c.Network = "main"; c.ConfirmationBlockCount = 1 }, "minimum on mainnet"},
 		"cancel after zero":             {func(c *BitcoinChainConfig) { c.StuckTx.CancelAfterBlocks = 0 }, "cancelAfterBlocks"},
 		"cancel after high":             {func(c *BitcoinChainConfig) { c.StuckTx.CancelAfterBlocks = 145 }, "cancelAfterBlocks"},
+		"poll interval high":            {func(c *BitcoinChainConfig) { c.StuckTx.PollIntervalSeconds = 601 }, "pollIntervalSeconds"},
 		"boost zero":                    {func(c *BitcoinChainConfig) { c.StuckTx.BoostAfterBlocks = 0 }, "boostAfterBlocks"},
 		"boost not before cancel":       {func(c *BitcoinChainConfig) { c.StuckTx.BoostAfterBlocks = 6 }, "boostAfterBlocks"},
 		"boost rate above ceiling":      {func(c *BitcoinChainConfig) { c.StuckTx.MaxBoostFeeRateSatPerKvB = 10_000_001 }, "maxBoostFeeRateSatPerKvB"},

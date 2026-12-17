@@ -46,6 +46,41 @@ type BitcoinSubmission struct {
 	RawTx []byte `json:"rawTx"`
 	// CancelRawTx is the signed cancel_b; empty when the batch has none.
 	CancelRawTx []byte `json:"cancelRawTx,omitempty"`
+	// BatchRecord is the batch record (btcwallet.EncodeBatch) b and cancel_b were assembled
+	// from; the stuck-tx routine reads the fees and sizes of the parents of its CPFP children
+	// from it, which a node that has evicted b cannot tell.
+	BatchRecord []byte `json:"batchRecord,omitempty"`
+
+	// The fields below belong to the stuck-tx routine; Put carries them over for the same batch.
+
+	// Boost is the CPFP child of b the routine built last. It is stored before it is sent, so a
+	// restart never builds a second one for the same target rate.
+	Boost *BitcoinBoost `json:"boost,omitempty"`
+	// CancelStarted is set when the routine began to broadcast cancel_b; from then on it never
+	// rebroadcasts b.
+	CancelStarted bool `json:"cancelStarted,omitempty"`
+	// CancelBoost is the CPFP child that goes with cancel_b in a package.
+	CancelBoost *BitcoinBoost `json:"cancelBoost,omitempty"`
+}
+
+// BitcoinBoost is a CPFP child of the relayer.
+type BitcoinBoost struct {
+	TxID string `json:"txId"`
+	// RawTx is the signed child.
+	RawTx []byte `json:"rawTx"`
+	// FeeRateSatPerKvB is the target rate it was built for; FeeSats what it pays.
+	FeeRateSatPerKvB int64 `json:"feeRate"`
+	FeeSats          int64 `json:"fee"`
+	// Height is the chain height at which it was built.
+	Height int64 `json:"height"`
+	// SiblingFee and ReplacedFee are what the child was built to pay for (foreign children of b,
+	// what cancel_b replaces); a child is rebuilt when they have grown.
+	SiblingFee  int64 `json:"siblingFee,omitempty"`
+	ReplacedFee int64 `json:"replacedFee,omitempty"`
+	// Accepted is set when the node took the child. Rejected holds the node's reason when it
+	// refused it for good (a replacement the node will not take); it is cleared by a new boost.
+	Accepted bool   `json:"accepted,omitempty"`
+	Rejected string `json:"rejected,omitempty"`
 }
 
 // BitcoinSubmissionStore keeps the last BitcoinSubmission of a chain in its own bbolt file.
@@ -123,6 +158,8 @@ func (s *BitcoinSubmissionStore) Put(sub *BitcoinSubmission) error {
 			}
 
 			if prev.BatchID == sub.BatchID && prev.TxID == sub.TxID {
+				sub.Boost, sub.CancelStarted, sub.CancelBoost = prev.Boost, prev.CancelStarted, prev.CancelBoost
+
 				if prev.Accepted {
 					sub.Accepted, sub.AcceptedBy, sub.HSubmit = true, prev.AcceptedBy, prev.HSubmit
 				} else {
@@ -146,6 +183,47 @@ func (s *BitcoinSubmissionStore) Put(sub *BitcoinSubmission) error {
 
 		return bucket.Put(key, raw)
 	})
+}
+
+// Update applies mutate to the stored submission of batchID and txID and writes it back as it
+// is (Put's merge rules do not apply). It returns false, without calling mutate, when the store
+// holds another batch: a routine that read a record earlier must never write over its successor.
+func (s *BitcoinSubmissionStore) Update(
+	batchID uint64, txID string, mutate func(*BitcoinSubmission),
+) (bool, error) {
+	var ok bool
+
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		bucket := tx.Bucket(bitcoinSubmissionBucket)
+		key := []byte(s.chainID)
+
+		raw := bucket.Get(key)
+		if raw == nil {
+			return nil
+		}
+
+		var sub BitcoinSubmission
+		if err := json.Unmarshal(raw, &sub); err != nil {
+			return fmt.Errorf("could not read bitcoin submission: %w", err)
+		}
+
+		if sub.BatchID != batchID || sub.TxID != txID {
+			return nil
+		}
+
+		mutate(&sub)
+
+		out, err := json.Marshal(&sub)
+		if err != nil {
+			return err
+		}
+
+		ok = true
+
+		return bucket.Put(key, out)
+	})
+
+	return ok, err
 }
 
 func serializeTx(tx *wire.MsgTx) ([]byte, error) {

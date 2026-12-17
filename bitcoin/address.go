@@ -19,7 +19,11 @@ func RelayerAddress(key *btcwallet.Key, network btccommon.Network) (string, erro
 		return "", errors.New("relayer key is not set")
 	}
 
-	internal, err := btcec.ParsePubKey(append([]byte{0x02}, key.PublicKey().Bytes()...))
+	return relayerAddress(key.PublicKey(), network)
+}
+
+func relayerAddress(pub btcwallet.XOnlyPubKey, network btccommon.Network) (string, error) {
+	internal, err := btcec.ParsePubKey(append([]byte{0x02}, pub.Bytes()...))
 	if err != nil {
 		return "", fmt.Errorf("relayer key: %w", err)
 	}

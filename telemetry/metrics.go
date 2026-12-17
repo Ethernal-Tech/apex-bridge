@@ -152,3 +152,9 @@ const (
 func UpdateOracleBitcoinAlertCounter(chain, kind string) {
 	metrics.IncrCounter([]string{oracleMetricsPrefix, "bitcoin_alert_counter", chain, kind}, 1)
 }
+
+// UpdateRelayerBitcoinStuckTx counts an event of the Bitcoin stuck-transaction routine
+// (rebroadcast, boost, cancel, wallet_low, fee_cap, replacement_rejected).
+func UpdateRelayerBitcoinStuckTx(chain, event string) {
+	metrics.IncrCounter([]string{relayerMetricsPrefix, "bitcoin_stuck_tx_" + event + "_counter", chain}, 1)
+}
