@@ -177,10 +177,15 @@ type SubmitConfig struct {
 }
 
 type BridgeConfig struct {
-	NodeURL              string       `json:"nodeUrl"`
-	DynamicTx            bool         `json:"dynamicTx"`
-	SmartContractAddress string       `json:"scAddress"`
-	SubmitConfig         SubmitConfig `json:"submitConfig"`
+	NodeURL              string `json:"nodeUrl"`
+	DynamicTx            bool   `json:"dynamicTx"`
+	SmartContractAddress string `json:"scAddress"`
+	// ClaimsHelperAddress and ValidatorsAddress are the ClaimsHelper and Validators contracts behind
+	// the bridge (the bridge does not expose them). The Bitcoin oracle reads the claim votes and the
+	// quorum there to verify the txid of a spend for an older settled batch. Optional.
+	ClaimsHelperAddress string       `json:"claimsHelperAddress,omitempty"`
+	ValidatorsAddress   string       `json:"validatorsAddress,omitempty"`
+	SubmitConfig        SubmitConfig `json:"submitConfig"`
 }
 
 type AppSettings struct {
