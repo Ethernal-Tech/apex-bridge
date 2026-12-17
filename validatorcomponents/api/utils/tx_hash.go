@@ -11,7 +11,7 @@ import (
 )
 
 func ParseSolanaTxHash(txHash string) (solana.Signature, error) {
-	txHash = strings.TrimPrefix(txHash, "0x")
+	txHash = strings.TrimPrefix(strings.TrimPrefix(txHash, "0x"), "0X")
 	if sig, err := solana.SignatureFromBase58(txHash); err == nil {
 		return sig, nil
 	}
@@ -28,14 +28,10 @@ func ParseSolanaTxHash(txHash string) (solana.Signature, error) {
 // RPC (64 hex characters, an optional 0x prefix) and returns it as the oracle stores it, the wire
 // (internal, byte-reversed) order. Anything but exactly 32 bytes of hex is an error.
 func ParseBitcoinTxID(txHash string) (chainhash.Hash, error) {
-	txHash = strings.TrimPrefix(txHash, "0x")
+	txHash = strings.TrimPrefix(strings.TrimPrefix(txHash, "0x"), "0X")
 	if len(txHash) != chainhash.MaxHashStringSize {
 		return chainhash.Hash{}, fmt.Errorf("invalid bitcoin txid: %d characters, want %d",
 			len(txHash), chainhash.MaxHashStringSize)
-	}
-
-	if _, err := hex.DecodeString(txHash); err != nil {
-		return chainhash.Hash{}, fmt.Errorf("invalid bitcoin txid: %w", err)
 	}
 
 	hash, err := chainhash.NewHashFromStr(txHash)

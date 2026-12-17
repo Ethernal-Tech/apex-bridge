@@ -26,6 +26,7 @@ import (
 	successtxprocessors "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/processor/tx_processors/success"
 	btctxprocessor "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/processor/txs_processor"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/testutil"
+	oracleCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	oracleCommonDA "github.com/Ethernal-Tech/apex-bridge/oracle_common/database_access"
 	"github.com/Ethernal-Tech/apex-bridge/validatorcomponents/api/controllers"
 	"github.com/Ethernal-Tech/apex-bridge/validatorcomponents/api/model/response"
@@ -74,7 +75,8 @@ func TestIntegrationBitcoinWiring(t *testing.T) {
 	}, nil)
 	sc.On("GetValidatorsChainData", mock.Anything, common.ChainIDStrBitcoin).Return(validators, nil)
 
-	manager, err := bam.NewBridgingAdressesManager(t.Context(), nil, conv, sc, hclog.NewNullLogger())
+	bitcoinChains := map[string]*oracleCore.BitcoinChainConfig{common.ChainIDStrBitcoin: {}}
+	manager, err := bam.NewBridgingAdressesManager(t.Context(), nil, bitcoinChains, conv, sc, hclog.NewNullLogger())
 	require.NoError(t, err)
 
 	scripts, err := bitcointx.DeriveBridgeScripts(validators)
@@ -215,7 +217,7 @@ func TestIntegrationBitcoinWiring(t *testing.T) {
 
 	states := NewBridgingRequestStateManager(vcDB, logger)
 
-	chainsAPI, err := bitcoinChainsForAPI(oracleConfig, dbs)
+	chainsAPI, err := bitcoinChainsForAPI(oracleConfig, dbs, logger)
 	require.NoError(t, err)
 
 	mux := http.NewServeMux()

@@ -1,18 +1,24 @@
 package validatorcomponents
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"math/big"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	batcherCore "github.com/Ethernal-Tech/apex-bridge/batcher/core"
 	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
 	bam "github.com/Ethernal-Tech/apex-bridge/bridging_addresses_manager"
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/eth"
+	bitcoinOracle "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/oracle"
 	oracleCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
+	relayerDb "github.com/Ethernal-Tech/apex-bridge/relayer/database_access"
 	"github.com/Ethernal-Tech/apex-bridge/validatorcomponents/core"
 	btccommon "github.com/Ethernal-Tech/bitcoin-infrastructure/common"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
@@ -110,9 +116,13 @@ func TestBitcoinChainsForAPI(t *testing.T) {
 
 	t.Cleanup(func() { require.NoError(t, dbs.close()) })
 
-	chains, err := bitcoinChainsForAPI(cfg, dbs)
+	var logs bytes.Buffer
+
+	chains, err := bitcoinChainsForAPI(cfg, dbs, hclog.New(&hclog.LoggerOptions{Output: &logs, Level: hclog.Info}))
 	require.NoError(t, err)
 	require.Len(t, chains, 1)
+	require.Equal(t, 1, strings.Count(logs.String(), "No conflict source for the bitcoin chain"),
+		"logged once per chain at startup")
 	require.Equal(t, [][]byte{scripts.Bridge.PkScript()}, chains["bitcoin"].BridgeScripts)
 	require.NotNil(t, chains["bitcoin"].DB)
 	require.Nil(t, chains["bitcoin"].Conflicts, "no conflict source in production yet: not seen is pending")
@@ -124,7 +134,7 @@ func TestBitcoinChainsForAPI(t *testing.T) {
 		return m
 	}()
 
-	_, err = bitcoinChainsForAPI(cfg, dbs)
+	_, err = bitcoinChainsForAPI(cfg, dbs, hclog.NewNullLogger())
 	require.ErrorContains(t, err, "bridging addresses of chain bitcoin")
 }
 
@@ -207,9 +217,9 @@ func (f *fakeBtcStore) GetUTXOsByAddress(addr string, _ int64) ([]*indexer.UTXO,
 	return f.utxos[addr], nil
 }
 
-// AD-1278: the Bitcoin telemetry reports heights, the UTXO count, the balances and the base rate. It
-// sets the process-wide metrics sink, so it does not run in parallel.
-func TestTelemetryWorkerBitcoin(t *testing.T) {
+func resetMetrics(t *testing.T) *metrics.InmemSink {
+	t.Helper()
+
 	sink := metrics.NewInmemSink(time.Minute, 5*time.Minute)
 
 	cfg := metrics.DefaultConfig("t")
@@ -219,31 +229,10 @@ func TestTelemetryWorkerBitcoin(t *testing.T) {
 	_, err := metrics.NewGlobal(cfg, sink)
 	require.NoError(t, err)
 
-	manager := &bam.BridgingAddressesManagerMock{}
-	manager.On("GetAllPaymentAddresses", uint8(13)).Return([]string{"bridge"})
-	manager.On("GetFeeMultisigAddress", uint8(13)).Return("fee")
+	return sink
+}
 
-	conv := (&common.ChainIDsConfigFile{ChainIDConfig: []common.ChainIDConfig{
-		{ChainID: "bitcoin", ChainIDNum: 13, ChainType: common.ChainTypeBitcoinStr, BitcoinNetwork: "regtest"},
-	}}).ToChainIDConverter()
-
-	store := &fakeBtcStore{
-		confirmed: &indexer.BlockPoint{Height: 120},
-		tip:       &indexer.BlockPoint{Height: 123},
-		utxos: map[string][]*indexer.UTXO{
-			"bridge": {{Value: 1_000}, {Value: 2_000}, {Value: 3_000}},
-			"fee":    {{Value: 500}},
-		},
-	}
-
-	w := NewTelemetryWorker(nil, nil, nil, nil,
-		map[string]BitcoinTelemetryStore{"bitcoin": store},
-		map[string]BitcoinBaseRateFn{"bitcoin": func(context.Context) (int64, bool, error) { return 2_500, true, nil }},
-		&oracleCore.AppConfig{ChainIDConverter: conv, BridgingAddressesManager: manager},
-		time.Second, hclog.NewNullLogger())
-
-	w.executeBitcoin(context.Background())
-
+func gaugesOf(sink *metrics.InmemSink) map[string]float32 {
 	gauges := map[string]float32{}
 
 	for _, interval := range sink.Data() {
@@ -256,19 +245,270 @@ func TestTelemetryWorkerBitcoin(t *testing.T) {
 		interval.RUnlock()
 	}
 
+	return gauges
+}
+
+type failingBtcStore struct{ fakeBtcStore }
+
+func (f *failingBtcStore) GetLatestConfirmedPoint() (*indexer.BlockPoint, error) {
+	return nil, errors.New("db error")
+}
+
+// countingStore counts the UTXO reads
+type countingStore struct {
+	fakeBtcStore
+	reads int
+}
+
+func (c *countingStore) GetUTXOsByAddress(addr string, h int64) ([]*indexer.UTXO, error) {
+	c.reads++
+
+	return c.fakeBtcStore.GetUTXOsByAddress(addr, h)
+}
+
+func btcTelemetryFixtures(t *testing.T) (*oracleCore.AppConfig, *fakeBtcStore) {
+	t.Helper()
+
+	manager := &bam.BridgingAddressesManagerMock{}
+	for _, id := range []uint8{13, 14} {
+		manager.On("GetAllPaymentAddresses", id).Return([]string{"bridge"})
+		manager.On("GetFeeMultisigAddress", id).Return("fee")
+	}
+
+	conv := (&common.ChainIDsConfigFile{ChainIDConfig: []common.ChainIDConfig{
+		{ChainID: "bitcoin", ChainIDNum: 13, ChainType: common.ChainTypeBitcoinStr, BitcoinNetwork: "regtest"},
+		{ChainID: "bitcoin2", ChainIDNum: 14, ChainType: common.ChainTypeBitcoinStr, BitcoinNetwork: "regtest"},
+	}}).ToChainIDConverter()
+
+	store := &fakeBtcStore{
+		confirmed: &indexer.BlockPoint{Height: 120},
+		tip:       &indexer.BlockPoint{Height: 123},
+		utxos: map[string][]*indexer.UTXO{
+			"bridge": {{Value: 1_000}, {Value: 2_000}, {Value: 3_000}},
+			"fee":    {{Value: 500}},
+		},
+	}
+
+	return &oracleCore.AppConfig{ChainIDConverter: conv, BridgingAddressesManager: manager}, store
+}
+
+// AD-1278: the Bitcoin telemetry reports heights, the UTXO count, the balances and the base rate. It
+// sets the process-wide metrics sink, so these tests do not run in parallel.
+func TestTelemetryWorkerBitcoin(t *testing.T) {
+	sink := resetMetrics(t)
+	cfg, store := btcTelemetryFixtures(t)
+
+	w := NewTelemetryWorker(nil, nil, nil, nil,
+		map[string]BitcoinTelemetryStore{"bitcoin": store},
+		map[string]BitcoinBaseRateFn{"bitcoin": func(context.Context) (int64, bool, error) { return 2_500, true, nil }},
+		cfg, time.Second, hclog.NewNullLogger())
+
+	w.executeBitcoin(context.Background())
+
+	gauges := gaugesOf(sink)
+
 	require.Equal(t, float32(120), gauges["t.indexers.bitcoin_confirmed_height.bitcoin"])
 	require.Equal(t, float32(123), gauges["t.indexers.bitcoin_head_height.bitcoin"])
 	require.Equal(t, float32(3), gauges["t.batcher.bitcoin_bridge_utxo_count.bitcoin"])
 	require.Equal(t, float32(6_000), gauges["t.batcher.hotwallet_bitcoinBridging_low.bitcoin"])
 	require.Equal(t, float32(500), gauges["t.batcher.hotwallet_fee_low.bitcoin"])
 	require.Equal(t, float32(2_500), gauges["t.batcher.bitcoin_base_rate_sat_per_kvb.bitcoin"])
+}
 
-	t.Run("no confirmed block yet reports nothing and does not panic", func(t *testing.T) {
-		empty := NewTelemetryWorker(nil, nil, nil, nil,
-			map[string]BitcoinTelemetryStore{"bitcoin": &fakeBtcStore{}}, nil,
-			&oracleCore.AppConfig{ChainIDConverter: conv, BridgingAddressesManager: manager},
-			time.Second, hclog.NewNullLogger())
+func TestTelemetryWorkerBitcoinNoConfirmedBlock(t *testing.T) {
+	sink := resetMetrics(t)
+	cfg, _ := btcTelemetryFixtures(t)
 
-		empty.executeBitcoin(context.Background())
+	w := NewTelemetryWorker(nil, nil, nil, nil,
+		map[string]BitcoinTelemetryStore{"bitcoin": &fakeBtcStore{}}, nil, cfg, time.Second, hclog.NewNullLogger())
+
+	w.executeBitcoin(context.Background())
+
+	for k := range gaugesOf(sink) {
+		require.NotContains(t, k, "bitcoin", "nothing is reported before the first confirmed block")
+	}
+}
+
+// AD-1278: a chain whose store fails, or whose rate source fails or hangs, does not stop the metrics of
+// the other chains, and the hanging call ends at its timeout.
+func TestTelemetryWorkerBitcoinFailuresAreIsolated(t *testing.T) {
+	sink := resetMetrics(t)
+	cfg, good := btcTelemetryFixtures(t)
+
+	w := NewTelemetryWorker(nil, nil, nil, nil,
+		map[string]BitcoinTelemetryStore{"bitcoin": &failingBtcStore{}, "bitcoin2": good},
+		map[string]BitcoinBaseRateFn{
+			"bitcoin": func(context.Context) (int64, bool, error) { return 1, true, nil },
+			"bitcoin2": func(ctx context.Context) (int64, bool, error) {
+				<-ctx.Done() // a node that never answers
+
+				return 0, false, ctx.Err()
+			},
+		},
+		cfg, time.Second, hclog.NewNullLogger())
+	w.bitcoinRateTimeout = 50 * time.Millisecond
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		w.executeBitcoin(t.Context())
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the Bitcoin telemetry hangs on a node that does not answer")
+	}
+
+	gauges := gaugesOf(sink)
+	require.Equal(t, float32(120), gauges["t.indexers.bitcoin_confirmed_height.bitcoin2"],
+		"the healthy chain is reported although the other fails and the rate call hangs")
+	require.Equal(t, float32(6_000), gauges["t.batcher.hotwallet_bitcoinBridging_low.bitcoin2"])
+	require.NotContains(t, gauges, "t.indexers.bitcoin_confirmed_height.bitcoin")
+	require.NotContains(t, gauges, "t.batcher.bitcoin_base_rate_sat_per_kvb.bitcoin2")
+}
+
+func TestTelemetryWorkerBitcoinReadsUtxosOnlyWhenTheHeightChanges(t *testing.T) {
+	resetMetrics(t)
+	cfg, base := btcTelemetryFixtures(t)
+	store := &countingStore{fakeBtcStore: *base}
+
+	w := NewTelemetryWorker(nil, nil, nil, nil,
+		map[string]BitcoinTelemetryStore{"bitcoin": store}, nil, cfg, time.Second, hclog.NewNullLogger())
+
+	w.executeBitcoin(t.Context())
+
+	first := store.reads
+	require.Positive(t, first)
+
+	w.executeBitcoin(t.Context())
+	require.Equal(t, first, store.reads, "same confirmed height, no new read")
+
+	store.confirmed = &indexer.BlockPoint{Height: 121}
+
+	w.executeBitcoin(t.Context())
+	require.Equal(t, 2*first, store.reads)
+}
+
+// AD-1278: a batch whose destination is a Solana chain moves its requests to SubmittedToDestination.
+func TestRelayerImitatorSolanaDestination(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	hash := []byte{7}
+	stateKeys := []common.BridgingRequestStateKey{
+		common.NewBridgingRequestStateKey(common.ChainIDStrPrime, hash, false),
+	}
+
+	brsUpdater := &common.BridgingRequestStateUpdaterMock{}
+	brsUpdater.On("SubmittedToDestination", stateKeys, common.ChainIDStrSolana).Return(nil)
+
+	bsc := &eth.BridgeSmartContractMock{}
+	bsc.On("GetConfirmedBatch", ctx, common.ChainIDStrSolana).Return(&eth.ConfirmedBatch{ID: 2}, nil)
+	bsc.On("GetBatchStatusAndTransactions", ctx, common.ChainIDStrSolana, uint64(2)).Return(uint8(0),
+		[]eth.TxDataInfo{{ObservedTransactionHash: hash, SourceChainId: common.ChainIDIntPrime}}, nil)
+
+	db := &relayerDb.DBMock{}
+	db.On("GetLastSubmittedBatchID", common.ChainIDStrSolana).Return(nil, nil)
+	db.On("AddLastSubmittedBatchID", common.ChainIDStrSolana, big.NewInt(2)).Return(nil)
+
+	appConfig := &core.AppConfig{
+		ChainIDConverter: common.NewTestChainIDConverter(),
+		SolanaChains:     map[string]*oracleCore.SolanaChainConfig{common.ChainIDStrSolana: {}},
+	}
+
+	ri, err := NewRelayerImitator(appConfig, brsUpdater, bsc, db, hclog.NewNullLogger())
+	require.NoError(t, err)
+	require.Contains(t, ri.chainIDs(), common.ChainIDStrSolana)
+
+	require.NoError(t, ri.execute(ctx, common.ChainIDStrSolana))
+	brsUpdater.AssertCalled(t, "SubmittedToDestination", stateKeys, common.ChainIDStrSolana)
+}
+
+// AD-1278: the Bitcoin oracle and the batcher get views of the very same database objects, and a chain
+// with no bridging address is dropped with an error log without stopping the others.
+func TestBuildBitcoinComponents(t *testing.T) {
+	t.Parallel()
+
+	conv := (&common.ChainIDsConfigFile{ChainIDConfig: []common.ChainIDConfig{
+		{ChainID: "bitcoin", ChainIDNum: 13, ChainType: common.ChainTypeBitcoinStr, BitcoinNetwork: "regtest"},
+		{ChainID: "bitcoin2", ChainIDNum: 14, ChainType: common.ChainTypeBitcoinStr, BitcoinNetwork: "regtest"},
+	}}).ToChainIDConverter()
+
+	manager := &bam.BridgingAddressesManagerMock{}
+	manager.On("GetAllPaymentAddresses", uint8(13)).Return([]string{"bridge"})
+	manager.On("GetFeeMultisigAddress", uint8(13)).Return("fee")
+	manager.On("GetAllPaymentAddresses", uint8(14)).Return([]string(nil)) // its registration was bad
+	manager.On("GetFeeMultisigAddress", uint8(14)).Return("")
+
+	oracleConfig := &oracleCore.AppConfig{
+		ChainIDConverter: conv, BridgingAddressesManager: manager, BitcoinChains: bitcoinConfigs("bitcoin", "bitcoin2"),
+	}
+	batcherConfig := &batcherCore.BatcherManagerConfiguration{Chains: []batcherCore.ChainConfig{
+		{ChainID: "prime", ChainType: common.ChainTypeCardanoStr},
+		{ChainID: "bitcoin", ChainType: common.ChainTypeBitcoinStr},
+		{ChainID: "bitcoin2", ChainType: common.ChainTypeBitcoinStr},
+	}}
+
+	var (
+		oracleSeen map[string]indexer.Database
+		out        bytes.Buffer
+	)
+
+	logger := hclog.New(&hclog.LoggerOptions{Output: &out, Level: hclog.Debug})
+	register := common.NewTypeRegister()
+
+	btc, err := buildBitcoinComponents(t.TempDir(), oracleConfig, batcherConfig, register,
+		func(dbs map[string]indexer.Database) (*bitcoinOracle.OracleImpl, error) {
+			oracleSeen = dbs
+
+			return &bitcoinOracle.OracleImpl{}, nil
+		}, logger)
+	require.NoError(t, err)
+
+	t.Cleanup(func() { require.NoError(t, btc.dbs.close()) })
+
+	require.Equal(t, []string{"bitcoin2"}, btc.dropped)
+	require.Contains(t, out.String(), "[ERROR]")
+	require.Len(t, oracleConfig.BitcoinChains, 1)
+	require.Len(t, batcherConfig.Chains, 2)
+	require.NotNil(t, btc.oracle)
+
+	require.Len(t, btc.batcherDbs, 1)
+	require.Len(t, oracleSeen, 1)
+
+	for chainID, db := range btc.batcherDbs {
+		require.Same(t, btc.dbs[chainID], db)
+		require.Same(t, oracleSeen[chainID], btc.oracleDbs[chainID])
+		require.Same(t, btc.dbs[chainID], oracleSeen[chainID], "the oracle writes the database the batcher reads")
+	}
+
+	t.Run("no chain left builds no oracle", func(t *testing.T) {
+		t.Parallel()
+
+		empty := &oracleCore.AppConfig{ChainIDConverter: conv, BridgingAddressesManager: manager}
+		got, err := buildBitcoinComponents(t.TempDir(), empty, &batcherCore.BatcherManagerConfiguration{}, register,
+			func(map[string]indexer.Database) (*bitcoinOracle.OracleImpl, error) {
+				require.FailNow(t, "no oracle expected")
+
+				return nil, nil
+			}, hclog.NewNullLogger())
+		require.NoError(t, err)
+		require.Nil(t, got.oracle)
+	})
+
+	t.Run("an oracle that fails to build closes the databases", func(t *testing.T) {
+		t.Parallel()
+
+		cfg := &oracleCore.AppConfig{
+			ChainIDConverter: conv, BridgingAddressesManager: manager, BitcoinChains: bitcoinConfigs("bitcoin"),
+		}
+		_, err := buildBitcoinComponents(t.TempDir(), cfg, &batcherCore.BatcherManagerConfiguration{}, register,
+			func(map[string]indexer.Database) (*bitcoinOracle.OracleImpl, error) {
+				return nil, errors.New("boom")
+			}, hclog.NewNullLogger())
+		require.ErrorContains(t, err, "failed to create oracle_bitcoin")
 	})
 }

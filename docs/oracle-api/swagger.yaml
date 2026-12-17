@@ -132,7 +132,7 @@ definitions:
           type: string
         description: |-
           For each chain, the minimum fee required to cover the submission of the currency transaction
-          on the destination chain
+          on the destination chain. Bitcoin: wei (a whole number of satoshis times 10^10)
         type: object
       minChainFeeForBridgingTokens:
         additionalProperties:
@@ -145,20 +145,21 @@ definitions:
       minColCoinsAllowedToBridge:
         additionalProperties:
           type: string
-        description: Minimum amount of colored tokens allowed to be bridged for each
-          chain
+        description: 'Minimum amount of colored tokens allowed to be bridged for each
+          chain. Bitcoin: satoshis'
         type: object
       minOperationFee:
         additionalProperties:
           type: string
-        description: For each chain, the minimum fee required to cover operational
-          costs
+        description: 'For each chain, the minimum fee required to cover operational
+          costs. Bitcoin: satoshis'
         type: object
       minUtxoChainValue:
         additionalProperties:
           format: int64
           type: integer
-        description: For each chain, the minimum allowed UTXO value
+        description: 'For each chain, the minimum allowed UTXO value. Bitcoin: satoshis,
+          the dust limit of the bridging (taproot) output'
         type: object
       minValueToBridge:
         description: Minimum value allowed to be bridged
@@ -344,8 +345,9 @@ paths:
         a transaction is considered failed if it is not found on Oracle and if its
         TTL has expired. On Bitcoin the ttl is ignored: a deposit is failed only when
         every one of its inputs is spent by a confirmed transaction without a bridge
-        output; a deposit that is not seen is pending, and a replacement that pays
-        the bridge with a valid SKY note is not a failure.'
+        output; a deposit that is not seen is pending, and until a conflict source
+        is configured (follow-up AD-1310) a Bitcoin deposit is never reported as failed;
+        a replacement that pays the bridge with a valid SKY note is not a failure.'
       parameters:
       - description: Source chain ID
         in: query

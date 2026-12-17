@@ -37,6 +37,7 @@ var _ common.BridgingAddressesManager = (*BridgingAddressesManagerImpl)(nil)
 func NewBridgingAdressesManager(
 	ctx context.Context,
 	cardanoChains map[string]*oracleCore.CardanoChainConfig,
+	bitcoinChains map[string]*oracleCore.BitcoinChainConfig,
 	chainIDConverter *common.ChainIDConverter,
 	bridgeSmartContract eth.IBridgeSmartContract,
 	logger hclog.Logger,
@@ -66,9 +67,24 @@ func NewBridgingAdressesManager(
 		chainIDStr := chainIDConverter.ToChainIDStr(registeredChainID)
 
 		if chainIDConverter.IsBitcoinChainID(chainIDStr) && registeredChain.ChainType == common.ChainTypeBitcoin {
+			// like a Cardano chain, a Bitcoin chain this validator has no config for is skipped
+			if bitcoinChains[chainIDStr] == nil {
+				logger.Warn("No configuration for registered chain", "chainID", chainIDStr,
+					"chainType", registeredChain.ChainType)
+
+				continue
+			}
+
+			// a registration that cannot be derived leaves the chain without addresses (the oracles refund
+			// every request toward it) and does not stop the other chains
 			if err := manager.buildBitcoinAddresses(ctx, registeredChainID, chainIDStr, chainIDConverter,
 				bridgeSmartContract, logger); err != nil {
-				return nil, err
+				if ctx.Err() != nil {
+					return nil, err
+				}
+
+				logger.Error("Failed to derive the bitcoin bridging addresses, the chain has none",
+					"chainID", chainIDStr, "err", err)
 			}
 
 			continue

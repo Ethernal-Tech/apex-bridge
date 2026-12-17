@@ -5,15 +5,94 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
+	"slices"
 
 	"github.com/Ethernal-Tech/apex-bridge/batcher/batcher"
+	batcherCore "github.com/Ethernal-Tech/apex-bridge/batcher/core"
+	"github.com/Ethernal-Tech/apex-bridge/common"
+	bitcoinOracleCore "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
+	bitcoinOracle "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/oracle"
 	btcutils "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/utils"
 	oracleCommonCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	"github.com/Ethernal-Tech/apex-bridge/validatorcomponents/api/controllers"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
 	indexerbbolt "github.com/Ethernal-Tech/bitcoin-infrastructure/indexer/db/bbolt"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/provider"
+	"github.com/hashicorp/go-hclog"
 )
+
+// bitcoinComponents is the Bitcoin part of the validator components.
+type bitcoinComponents struct {
+	dbs bitcoinIndexerDbs
+	// oracle is nil when no Bitcoin chain is left
+	oracle *bitcoinOracle.OracleImpl
+	// oracleDbs and batcherDbs are views of the same database objects: the oracle writes what the batcher
+	// reads
+	oracleDbs  map[string]indexer.Database
+	batcherDbs map[string]batcher.BitcoinIndexerStore
+	// dropped are the Bitcoin chains left out because they have no bridging or fee address
+	dropped []string
+}
+
+// newBitcoinOracleFn builds the Bitcoin oracle over the databases it is given.
+type newBitcoinOracleFn func(dbs map[string]indexer.Database) (*bitcoinOracle.OracleImpl, error)
+
+// buildBitcoinComponents prepares the Bitcoin chains of the config: a chain the addresses manager has no
+// address for (its registration could not be derived) is dropped with an error log, from the oracle
+// config and the batcher config, so the other chains still start and the oracles refund every request
+// toward it; the indexer databases of the rest are opened, the tx type is registered and the oracle is
+// built over them by newOracle. The caller closes the databases.
+func buildBitcoinComponents(
+	dbsPath string,
+	oracleConfig *oracleCommonCore.AppConfig,
+	batcherConfig *batcherCore.BatcherManagerConfiguration,
+	typeRegister common.TypeRegister,
+	newOracle newBitcoinOracleFn,
+	logger hclog.Logger,
+) (*bitcoinComponents, error) {
+	result := &bitcoinComponents{}
+
+	for chainID := range oracleConfig.BitcoinChains {
+		if len(oracleConfig.GetBridgingMultisigAddresses(chainID)) > 0 && oracleConfig.GetFeeMultisigAddress(chainID) != "" {
+			continue
+		}
+
+		logger.Error("The bitcoin chain has no bridging address, it is left out and requests toward it are refunded",
+			"chainID", chainID)
+
+		delete(oracleConfig.BitcoinChains, chainID)
+		result.dropped = append(result.dropped, chainID)
+
+		batcherConfig.Chains = slices.DeleteFunc(batcherConfig.Chains, func(c batcherCore.ChainConfig) bool {
+			return c.ChainID == chainID
+		})
+	}
+
+	dbs, err := openBitcoinIndexerDbs(dbsPath, oracleConfig.BitcoinChains)
+	if err != nil {
+		return nil, err
+	}
+
+	result.dbs = dbs
+	result.oracleDbs = dbs.forOracle()
+	result.batcherDbs = dbs.forBatcher()
+
+	oracleCommonCore.RegisterBitcoinChains(typeRegister, oracleConfig, reflect.TypeOf(bitcoinOracleCore.BitcoinTx{}))
+
+	if len(oracleConfig.BitcoinChains) == 0 {
+		return result, nil
+	}
+
+	result.oracle, err = newOracle(result.oracleDbs)
+	if err != nil {
+		_ = dbs.close()
+
+		return nil, fmt.Errorf("failed to create oracle_bitcoin. err %w", err)
+	}
+
+	return result, nil
+}
 
 // bitcoinIndexerDbs are the open indexer databases of the Bitcoin chains, by chain id. bbolt locks
 // its file, so the oracle (which writes it), the batcher, the API and the telemetry worker all share
@@ -84,10 +163,10 @@ func (d bitcoinIndexerDbs) forTelemetry() map[string]BitcoinTelemetryStore {
 }
 
 // bitcoinChainsForAPI is what the API reads of every Bitcoin chain: its indexer's confirmed view and
-// the scripts of its bridging addresses. No conflict source is given (see
-// controllers.BitcoinChainAPI.Conflicts).
+// the scripts of its bridging addresses. No conflict source is given yet (see
+// controllers.BitcoinChainAPI.Conflicts), which is logged once per chain.
 func bitcoinChainsForAPI(
-	config *oracleCommonCore.AppConfig, dbs bitcoinIndexerDbs,
+	config *oracleCommonCore.AppConfig, dbs bitcoinIndexerDbs, logger hclog.Logger,
 ) (map[string]*controllers.BitcoinChainAPI, error) {
 	result := make(map[string]*controllers.BitcoinChainAPI, len(dbs))
 
@@ -103,6 +182,9 @@ func bitcoinChainsForAPI(
 		}
 
 		result[chainID] = &controllers.BitcoinChainAPI{DB: dbs[chainID], BridgeScripts: scripts}
+
+		logger.Info("No conflict source for the bitcoin chain: the API reports a bitcoin deposit that is not "+
+			"confirmed as pending and never as failed", "chainID", chainID)
 	}
 
 	return result, nil

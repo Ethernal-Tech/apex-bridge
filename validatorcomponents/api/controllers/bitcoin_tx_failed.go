@@ -28,8 +28,9 @@ type BitcoinChainAPI struct {
 	// BridgeScripts are the pkScripts of the bridging addresses of the chain.
 	BridgeScripts [][]byte
 	// Conflicts is optional. Without it a deposit the validator has not confirmed is pending, with
-	// no time limit: nothing in the stores of this process records the inputs of an unconfirmed
-	// deposit, nor a confirmed spend of them that does not touch the bridge.
+	// no time limit, and is never reported as failed: nothing in the stores of this process records
+	// the inputs of an unconfirmed deposit, nor a confirmed spend of them that does not touch the
+	// bridge. Follow-up: AD-1310 (a production conflict source).
 	Conflicts BitcoinConflictSource
 }
 

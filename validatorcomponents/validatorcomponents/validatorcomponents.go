@@ -18,7 +18,6 @@ import (
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/eth"
 	ethtxhelper "github.com/Ethernal-Tech/apex-bridge/eth/txhelper"
-	bitcoinOracleCore "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
 	bitcoinOracle "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/oracle"
 	cardanoOracleCore "github.com/Ethernal-Tech/apex-bridge/oracle_cardano/core"
 	cardanoOracle "github.com/Ethernal-Tech/apex-bridge/oracle_cardano/oracle"
@@ -35,6 +34,7 @@ import (
 	"github.com/Ethernal-Tech/apex-bridge/validatorcomponents/core"
 	databaseaccess "github.com/Ethernal-Tech/apex-bridge/validatorcomponents/database_access"
 	relayerDbAccess "github.com/Ethernal-Tech/apex-bridge/validatorcomponents/database_access/relayer_imitator"
+	btcIndexer "github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
 	eventTrackerStore "github.com/Ethernal-Tech/blockchain-event-tracker/store"
 	"github.com/Ethernal-Tech/cardano-infrastructure/indexer"
 	indexerDb "github.com/Ethernal-Tech/cardano-infrastructure/indexer/db"
@@ -166,11 +166,6 @@ func NewValidatorComponents(
 		ethIndexerDbs[ethChainConfig.ChainID] = indexerDB
 	}
 
-	btcIndexerDbs, err := openBitcoinIndexerDbs(appConfig.Settings.DbsPath, oracleConfig.BitcoinChains)
-	if err != nil {
-		return nil, err
-	}
-
 	oracleDB, err := oracleCommonDA.NewDatabase(
 		filepath.Join(appConfig.Settings.DbsPath, "oracle.db"), oracleConfig)
 	if err != nil {
@@ -183,11 +178,11 @@ func NewValidatorComponents(
 	typeRegister := oracleCommonCore.NewTypeRegisterWithChains(
 		oracleConfig, reflect.TypeOf(cardanoOracleCore.CardanoTx{}),
 		reflect.TypeOf(ethOracleCore.EthTx{}), reflect.TypeOf(solanaOracleCore.SolanaTx{}))
-	oracleCommonCore.RegisterBitcoinChains(typeRegister, oracleConfig, reflect.TypeOf(bitcoinOracleCore.BitcoinTx{}))
 
 	bridgingAddressesManager, err := bam.NewBridgingAdressesManager(
 		ctx,
 		appConfig.CardanoChains,
+		appConfig.BitcoinChains,
 		appConfig.ChainIDConverter,
 		bridgeSmartContract,
 		logger,
@@ -249,20 +244,25 @@ func NewValidatorComponents(
 		}
 	}
 
-	var bitcoinOracleObj *bitcoinOracle.OracleImpl
+	bitcoinBridgeSubmitter := oracleCommonBridge.NewBridgeSubmitter(
+		ctx, oracleBridgeSmartContract, logger.Named("bridge_submitter_bitcoin"))
 
-	if len(oracleConfig.BitcoinChains) > 0 {
-		bitcoinBridgeSubmitter := oracleCommonBridge.NewBridgeSubmitter(
-			ctx, oracleBridgeSmartContract, logger.Named("bridge_submitter_bitcoin"))
-
-		bitcoinOracleObj, err = bitcoinOracle.NewBitcoinOracle(
-			ctx, oracleDB, typeRegister, oracleConfig, cardanoChainInfos, oracleBridgeSmartContract,
-			bitcoinBridgeSubmitter, logger.Named("oracle_bitcoin"), btcIndexerDbs.forOracle(),
-			bridgingRequestStateManager)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create oracle_bitcoin. err %w", err)
-		}
+	btc, err := buildBitcoinComponents(
+		appConfig.Settings.DbsPath, oracleConfig, batcherConfig, typeRegister,
+		func(dbs map[string]btcIndexer.Database) (*bitcoinOracle.OracleImpl, error) {
+			return bitcoinOracle.NewBitcoinOracle(
+				ctx, oracleDB, typeRegister, oracleConfig, cardanoChainInfos, oracleBridgeSmartContract,
+				bitcoinBridgeSubmitter, logger.Named("oracle_bitcoin"), dbs, bridgingRequestStateManager)
+		}, logger)
+	if err != nil {
+		return nil, err
 	}
+
+	for _, chainID := range btc.dropped {
+		delete(appConfig.BitcoinChains, chainID)
+	}
+
+	btcIndexerDbs, bitcoinOracleObj := btc.dbs, btc.oracle
 
 	logger.Info("Batcher configuration info", "address", wallet.GetAddress(), "bridge", appConfig.Bridge.NodeURL,
 		"contract", appConfig.Bridge.SmartContractAddress, "dynamicTx", appConfig.Bridge.DynamicTx)
@@ -270,7 +270,7 @@ func NewValidatorComponents(
 	batcherManager, err := batchermanager.NewBatcherManager(
 		ctx, batcherConfig, secretsManager, bridgeSmartContract,
 		cardanoIndexerDbs, ethIndexerDbs, solanaIndexerDbs,
-		btcIndexerDbs.forBatcher(),
+		btc.batcherDbs,
 		bridgingRequestStateManager, bridgingAddressesManager,
 		bridgingAddressesCoordinator, logger.Named("batcher"))
 	if err != nil {
@@ -296,7 +296,7 @@ func NewValidatorComponents(
 			return nil, err
 		}
 
-		bitcoinChainsAPI, err := bitcoinChainsForAPI(oracleConfig, btcIndexerDbs)
+		bitcoinChainsAPI, err := bitcoinChainsForAPI(oracleConfig, btcIndexerDbs, apiLogger.Named("bitcoin"))
 		if err != nil {
 			return nil, fmt.Errorf("failed to prepare the bitcoin chains for the api: %w", err)
 		}

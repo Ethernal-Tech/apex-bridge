@@ -11,14 +11,14 @@ import (
 
 type SettingsResponse struct {
 	// For each chain, the minimum fee required to cover the submission of the currency transaction
-	// on the destination chain
+	// on the destination chain. Bitcoin: wei (a whole number of satoshis times 10^10)
 	MinChainFeeForBridging map[string]string `json:"minChainFeeForBridging"`
 	// For each chain, the minimum fee required to cover the submission of the native token transaction
 	// on the destination chain
 	MinChainFeeForBridgingTokens map[string]uint64 `json:"minChainFeeForBridgingTokens"`
-	// For each chain, the minimum fee required to cover operational costs
+	// For each chain, the minimum fee required to cover operational costs. Bitcoin: satoshis
 	MinOperationFee map[string]string `json:"minOperationFee"`
-	// For each chain, the minimum allowed UTXO value
+	// For each chain, the minimum allowed UTXO value. Bitcoin: satoshis, the dust limit of the bridging (taproot) output
 	MinUtxoChainValue map[string]uint64 `json:"minUtxoChainValue"`
 	// For each chain, the direction config
 	DirectionConfig map[string]common.DirectionConfig `json:"directionConfig"`
@@ -30,7 +30,7 @@ type SettingsResponse struct {
 	MaxAmountAllowedToBridge string `json:"maxAmountAllowedToBridge"`
 	// Maximum amount of native tokens allowed to be bridged
 	MaxTokenAmountAllowedToBridge string `json:"maxTokenAmountAllowedToBridge"`
-	// Minimum amount of colored tokens allowed to be bridged for each chain
+	// Minimum amount of colored tokens allowed to be bridged for each chain. Bitcoin: satoshis
 	MinColCoinsAllowedToBridge map[string]string `json:"minColCoinsAllowedToBridge"`
 	// Maximum number of receivers allowed in a bridging request
 	MaxReceiversPerBridgingRequest int `json:"maxReceiversPerBridgingRequest"`

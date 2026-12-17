@@ -49,6 +49,7 @@ func TestBridgingAddressesManager(t *testing.T) {
 	bridgingAddressesManager, err := NewBridgingAdressesManager(
 		context.Background(),
 		cardanoChains,
+		nil,
 		chainIDConverter,
 		bridgeSmartContractMock,
 		hclog.NewNullLogger(),

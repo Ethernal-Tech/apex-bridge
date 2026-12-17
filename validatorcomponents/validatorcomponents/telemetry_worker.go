@@ -30,7 +30,8 @@ type BitcoinTelemetryStore interface {
 type BitcoinBaseRateFn func(ctx context.Context) (rate int64, ok bool, err error)
 
 const (
-	bitcoinTelemetryTimeout   = time.Minute
+	// bitcoinRateTimeout bounds the node call of the base rate of one chain
+	bitcoinRateTimeout        = 10 * time.Second
 	bitcoinBridgingMetricName = "bitcoinBridging"
 	feeMetricName             = "fee"
 	multisigMetricName        = "multisig"
@@ -46,6 +47,7 @@ type TelemetryWorker struct {
 	solanaDBs                          map[string]solanaTrackerStore.StorageHandler
 	bitcoinDBs                         map[string]BitcoinTelemetryStore
 	bitcoinBaseRates                   map[string]BitcoinBaseRateFn
+	bitcoinRateTimeout                 time.Duration
 	latestBitcoinConfirmed             map[string]int64
 	latestBitcoinFeeMultisig           map[string]int64
 	latestBitcoinBridging              map[string]int64
@@ -79,6 +81,7 @@ func NewTelemetryWorker(
 		solanaDBs:                          solanaDBs,
 		bitcoinDBs:                         bitcoinDBs,
 		bitcoinBaseRates:                   bitcoinBaseRates,
+		bitcoinRateTimeout:                 bitcoinRateTimeout,
 		latestBitcoinConfirmed:             map[string]int64{},
 		latestBitcoinFeeMultisig:           map[string]int64{},
 		latestBitcoinBridging:              map[string]int64{},
@@ -101,12 +104,15 @@ func (ti *TelemetryWorker) Start(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-time.After(ti.waitTime):
-			ti.execute()
+			ti.execute(ctx)
 		}
 	}
 }
 
-func (ti *TelemetryWorker) execute() {
+func (ti *TelemetryWorker) execute(ctx context.Context) {
+	// the Bitcoin metrics come last and have their own timeouts, so they cannot hold up the others
+	defer ti.executeBitcoin(ctx)
+
 	for chainID, db := range ti.cardanoDBs {
 		bp, err := db.GetLatestBlockPoint()
 		if err != nil {
@@ -154,8 +160,6 @@ func (ti *TelemetryWorker) execute() {
 			telemetry.UpdateIndexersFinalizedBlockCounter(chainID, 1)
 		}
 	}
-
-	ti.executeBitcoin(context.Background())
 
 	ethTxHelper, err := ti.etxHelperWrapper.GetEthHelper()
 	if err != nil {
@@ -255,9 +259,6 @@ func (ti *TelemetryWorker) getHotWalletStateForNativeToken(
 // the balance of the bridging and fee addresses (satoshis) and the base fee rate. Every metric is
 // independent, a failure of one is logged and does not stop the others.
 func (ti *TelemetryWorker) executeBitcoin(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, bitcoinTelemetryTimeout)
-	defer cancel()
-
 	for chainID, db := range ti.bitcoinDBs {
 		point, err := db.GetLatestConfirmedPoint()
 		if err != nil {
@@ -282,16 +283,21 @@ func (ti *TelemetryWorker) executeBitcoin(ctx context.Context) {
 
 		telemetry.UpdateIndexersBitcoinHeights(chainID, point.Height, head)
 
+		// the balances only change with the confirmed view: read the UTXOs when its height changed (and
+		// again after a failed read)
 		if cache, ok := ti.latestBitcoinConfirmed[chainID]; !ok || cache != point.Height {
-			ti.latestBitcoinConfirmed[chainID] = point.Height
+			if ti.updateBitcoinBalances(db, chainID, point.Height) {
+				ti.latestBitcoinConfirmed[chainID] = point.Height
 
-			telemetry.UpdateIndexersBlockCounter(chainID, 1)
+				telemetry.UpdateIndexersBlockCounter(chainID, 1)
+			}
 		}
 
-		ti.updateBitcoinBalances(db, chainID, point.Height)
-
 		if baseRate := ti.bitcoinBaseRates[chainID]; baseRate != nil {
-			rate, ok, err := baseRate(ctx)
+			rateCtx, cancel := context.WithTimeout(ctx, ti.bitcoinRateTimeout)
+			rate, ok, err := baseRate(rateCtx)
+
+			cancel()
 
 			switch {
 			case err != nil:
@@ -304,8 +310,10 @@ func (ti *TelemetryWorker) executeBitcoin(ctx context.Context) {
 }
 
 // updateBitcoinBalances reports the UTXO count and balance of the bridging address and the balance of
-// the fee address, as of the confirmed height.
-func (ti *TelemetryWorker) updateBitcoinBalances(db BitcoinTelemetryStore, chainID string, height int64) {
+// the fee address, as of the confirmed height. The balances are in satoshis, in the high/low gauge
+// split of UpdateHotWalletState (hotwallet_bitcoinBridging_* and hotwallet_fee_*), not in the DFM of
+// the other chains. It returns false when a read failed.
+func (ti *TelemetryWorker) updateBitcoinBalances(db BitcoinTelemetryStore, chainID string, height int64) bool {
 	var (
 		count int
 		sum   int64
@@ -316,7 +324,7 @@ func (ti *TelemetryWorker) updateBitcoinBalances(db BitcoinTelemetryStore, chain
 		if err != nil {
 			ti.logger.Warn("failed to retrieve utxos of the bitcoin bridging address", "chain", chainID, "err", err)
 
-			return
+			return false
 		}
 
 		count += len(utxos)
@@ -335,14 +343,14 @@ func (ti *TelemetryWorker) updateBitcoinBalances(db BitcoinTelemetryStore, chain
 
 	feeAddr := ti.config.GetFeeMultisigAddress(chainID)
 	if feeAddr == "" {
-		return
+		return true
 	}
 
 	utxos, err := db.GetUTXOsByAddress(feeAddr, height)
 	if err != nil {
 		ti.logger.Warn("failed to retrieve utxos of the bitcoin fee address", "chain", chainID, "err", err)
 
-		return
+		return false
 	}
 
 	var feeSum int64
@@ -354,4 +362,6 @@ func (ti *TelemetryWorker) updateBitcoinBalances(db BitcoinTelemetryStore, chain
 		ti.latestBitcoinFeeMultisig[chainID] = feeSum
 		telemetry.UpdateHotWalletState(chainID, feeMetricName, uint64(feeSum))
 	}
+
+	return true
 }

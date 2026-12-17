@@ -162,7 +162,7 @@ func (c *OracleStateControllerImpl) getState(w http.ResponseWriter, r *http.Requ
 }
 
 // @Summary Get transaction failure status
-// @Description Returns whether the transaction failed. On Cardano, EVM and Solana a transaction is considered failed if it is not found on Oracle and if its TTL has expired. On Bitcoin the ttl is ignored: a deposit is failed only when every one of its inputs is spent by a confirmed transaction without a bridge output; a deposit that is not seen is pending, and a replacement that pays the bridge with a valid SKY note is not a failure.
+// @Description Returns whether the transaction failed. On Cardano, EVM and Solana a transaction is considered failed if it is not found on Oracle and if its TTL has expired. On Bitcoin the ttl is ignored: a deposit is failed only when every one of its inputs is spent by a confirmed transaction without a bridge output; a deposit that is not seen is pending, and until a conflict source is configured (follow-up AD-1310) a Bitcoin deposit is never reported as failed; a replacement that pays the bridge with a valid SKY note is not a failure.
 // @Tags OracleState
 // @Produce json
 // @Param chainId query string true "Source chain ID"

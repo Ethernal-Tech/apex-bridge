@@ -33,9 +33,11 @@ func TestParseTxHashToBytesBitcoin(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, wire, hex.EncodeToString(got), "the txid is kept in wire order, as the oracle stores it")
 
-		withPrefix, err := ParseTxHashToBytes(conv, chain, "0x"+display)
-		require.NoError(t, err)
-		require.Equal(t, got, withPrefix)
+		for _, prefix := range []string{"0x", "0X"} {
+			withPrefix, err := ParseTxHashToBytes(conv, chain, prefix+display)
+			require.NoError(t, err)
+			require.Equal(t, got, withPrefix)
+		}
 	}
 
 	for _, bad := range []string{"", "00", display[1:], display + "0", strings.Repeat("zz", 32)} {

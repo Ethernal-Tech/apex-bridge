@@ -20,13 +20,9 @@ type BridgingRequestStateResponse struct {
 	IsRefund bool `json:"isRefund"`
 } // @name BridgingRequestStateResponse
 
-func NewBridgingRequestStateResponse(state *common.BridgingRequestState) *BridgingRequestStateResponse {
-	return NewBridgingRequestStateResponseForChains(state, nil)
-}
-
-// NewBridgingRequestStateResponseForChains is NewBridgingRequestStateResponse with the tx hashes
-// rendered the way their chain shows them: a Bitcoin txid (source or destination) in display order.
-func NewBridgingRequestStateResponseForChains(
+// NewBridgingRequestStateResponse renders the tx hashes the way their chain shows them: a Bitcoin txid
+// (source or destination) in display order.
+func NewBridgingRequestStateResponse(
 	state *common.BridgingRequestState, converter *common.ChainIDConverter,
 ) *BridgingRequestStateResponse {
 	return &BridgingRequestStateResponse{
