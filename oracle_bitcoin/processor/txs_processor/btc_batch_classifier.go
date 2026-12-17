@@ -677,6 +677,15 @@ func (c *classifier) verifyOlderSettlement(
 	}
 
 	settled, err := c.r.settledTxVerifier.VerifySettledTx(c.chainID, batchID, isCancel, claimedTxID)
+	if errors.Is(err, core.ErrValidatorSetChanged) {
+		// never accept on a quorum that is not the one the oracle started with
+		c.alert(true, telemetry.BitcoinAlertValidatorSetChanged,
+			"validator set changed, older-batch verification unsafe: deferring the tx",
+			"txHash", txHash, "batchId", batchID, "err", err)
+
+		return outcomeDeferred, true
+	}
+
 	if err != nil {
 		// the bridge cannot be asked: never accept, the tx is looked at again. The alert is raised on
 		// the first failure of a run, the following ones are only logged

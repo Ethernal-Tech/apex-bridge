@@ -137,3 +137,32 @@ func TestClaimVotesVerifier(t *testing.T) {
 		require.False(t, ok)
 	})
 }
+
+// AD-1309 (Codex round 1): the quorum read at startup is the reference; another quorum later is never accepted.
+func TestClaimVotesVerifierPinnedQuorum(t *testing.T) {
+	t.Parallel()
+
+	converter := testutil.NewTestChainIDConverter()
+	key, _ := claimHash(false, 7, converter.ToChainIDNum(common.ChainIDStrBitcoin), testTxID())
+	votes := &fakeVotes{quorum: 3, votes: map[[32]byte]uint8{key: 3}}
+	verifier := NewClaimVotesVerifier(t.Context(), votes, converter)
+
+	require.NoError(t, verifier.PinQuorum())
+
+	ok, err := verifier.VerifySettledTx(common.ChainIDStrBitcoin, 7, false, testTxID())
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// a lower quorum would accept the votes: it must not
+	votes.quorum = 2
+
+	ok, err = verifier.VerifySettledTx(common.ChainIDStrBitcoin, 7, false, testTxID())
+	require.ErrorIs(t, err, core.ErrValidatorSetChanged)
+	require.False(t, ok)
+
+	votes.quorum = 4
+
+	ok, err = verifier.VerifySettledTx(common.ChainIDStrBitcoin, 7, false, testTxID())
+	require.ErrorIs(t, err, core.ErrValidatorSetChanged)
+	require.False(t, ok)
+}

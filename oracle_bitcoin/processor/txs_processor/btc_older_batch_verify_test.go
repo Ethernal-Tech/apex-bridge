@@ -304,3 +304,19 @@ func TestPayoutsOfAnchorValue(t *testing.T) {
 	require.Len(t, payoutsOf([]indexer.TxOutput{{PkScript: script, Value: txbuilder.AnchorValue + 1}}, nil, nil), 1)
 	require.Len(t, payoutsOf([]indexer.TxOutput{{PkScript: script, Value: 0}}, nil, nil), 1)
 }
+
+// AD-1309 (Codex round 1): a changed validator set is a critical alert and the tx is deferred.
+func TestReceiverOlderBatchValidatorSetChanged(t *testing.T) {
+	t.Parallel()
+
+	f := newReceiverFixture(t)
+	f.receiver.WithSettledTxVerifier(&fakeSettledVerifier{err: core.ErrValidatorSetChanged, settled: true})
+	f.resolver.lookups[3] = olderBatch(core.BatchStatusExecuted)
+	tx := f.taggedSpend(55, 90, 3)
+
+	require.Empty(t, f.feed(tx))
+	require.Nil(t, f.processed(tx))
+	require.Equal(t, 1, f.alerts[telemetry.BitcoinAlertValidatorSetChanged])
+	require.Zero(t, f.alerts[telemetry.BitcoinAlertHistoricalBatch])
+	require.Contains(t, f.logs.String(), "CRITICAL ALERT")
+}

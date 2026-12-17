@@ -130,6 +130,9 @@ const (
 	// verifying a spend for an older settled batch: the tx is deferred, and deferrals can stall block
 	// submission.
 	BitcoinAlertOlderBatchVerifyFailed = "older_batch_verify_failed"
+	// BitcoinAlertValidatorSetChanged counts older-batch verifications refused because the quorum is not
+	// the one pinned at startup.
+	BitcoinAlertValidatorSetChanged = "validator_set_changed"
 	// BitcoinAlertOlderCancelUnverifiable counts cancels of an older failed batch that cannot be verified:
 	// the oracle has no record of that batch to check the cancel against. Nothing is claimed.
 	BitcoinAlertOlderCancelUnverifiable = "older_cancel_unverifiable"

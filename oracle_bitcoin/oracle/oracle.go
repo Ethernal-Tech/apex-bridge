@@ -350,7 +350,12 @@ func newSettledTxVerifier(
 			logger.Error("The quorum of the validators contract could not be checked against the bridge's validators")
 		}
 
-		return bridge.NewClaimVotesVerifier(ctx, votes, appConfig.ChainIDConverter), nil
+		verifier := bridge.NewClaimVotesVerifier(ctx, votes, appConfig.ChainIDConverter)
+		if err := verifier.PinQuorum(); err != nil {
+			return nil, err
+		}
+
+		return verifier, nil
 	}
 
 	if addressesSet {

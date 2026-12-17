@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/eth"
@@ -29,7 +30,15 @@ type claimTuple struct {
 // ClaimsHelper.numberOfVotes(keccak256(abi.encode("BEC"|"BEFC", claim))) >= quorum. The contracts
 // stop counting at the quorum and execute the batch once, so a claim with a quorum of votes is the
 // settlement the validators agreed on.
+//
+// The votes of an older batch were counted against the quorum of its time, but only the current quorum
+// can be read. Today they are the same: Validators.validatorsCount is written once, in initialize
+// (apex-bridge-smartcontracts, contracts/Validators.sol:92), and getQuorumNumberOfValidators is
+// validatorsCount*2/3+1 (Validators.sol:365-369). The quorum read at startup is pinned (PinQuorum);
+// if a later read differs the verifier returns core.ErrValidatorSetChanged and never accepts. If
+// validator rotation is ever added, this needs the immutable winning claim or a contract getter.
 type ClaimVotesVerifier struct {
+	pinned    atomic.Uint32 // quorum+1 read at startup; 0 when not pinned
 	ctx       context.Context
 	votes     eth.IClaimVotesReader
 	converter *common.ChainIDConverter
@@ -41,6 +50,22 @@ func NewClaimVotesVerifier(
 	ctx context.Context, votes eth.IClaimVotesReader, converter *common.ChainIDConverter,
 ) *ClaimVotesVerifier {
 	return &ClaimVotesVerifier{ctx: ctx, votes: votes, converter: converter}
+}
+
+// PinQuorum reads the quorum and keeps it as the reference of every later verification.
+func (v *ClaimVotesVerifier) PinQuorum() error {
+	quorum, err := v.votes.Quorum(v.ctx)
+	if err != nil {
+		return fmt.Errorf("failed to read the quorum to pin: %w", err)
+	}
+
+	if quorum == 0 {
+		return errors.New("the bridge reports a quorum of zero")
+	}
+
+	v.pinned.Store(uint32(quorum) + 1)
+
+	return nil
 }
 
 func (v *ClaimVotesVerifier) VerifySettledTx(
@@ -58,6 +83,10 @@ func (v *ClaimVotesVerifier) VerifySettledTx(
 
 	if quorum == 0 {
 		return false, errors.New("the bridge reports a quorum of zero")
+	}
+
+	if pinned := v.pinned.Load(); pinned != 0 && uint32(quorum)+1 != pinned {
+		return false, fmt.Errorf("%w: pinned quorum %d, now %d", core.ErrValidatorSetChanged, pinned-1, quorum)
 	}
 
 	votes, err := v.votes.NumberOfVotes(v.ctx, key)

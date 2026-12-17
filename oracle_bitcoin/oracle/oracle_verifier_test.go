@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
+	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/testutil"
 	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	cDatabaseaccess "github.com/Ethernal-Tech/apex-bridge/oracle_common/database_access"
@@ -190,4 +191,30 @@ func TestNewBitcoinOracleRefusesWithoutClaimVotes(t *testing.T) {
 		WithClaimVotes(votesStub{quorum: 4, validators: 5}))
 	require.NoError(t, err)
 	require.NoError(t, o.Dispose())
+}
+
+// AD-1309 (Codex round 1): the verifier the oracle builds is pinned to the quorum read at startup.
+func TestNewSettledTxVerifierPinsTheQuorum(t *testing.T) {
+	t.Parallel()
+
+	votes := &pinnableVotes{quorum: 4, validators: 5}
+
+	v, err := newSettledTxVerifier(t.Context(), newConfig(t), votes, hclog.NewNullLogger())
+	require.NoError(t, err)
+
+	votes.quorum = 3
+
+	_, err = v.VerifySettledTx(common.ChainIDStrBitcoin, 1, false, [32]byte{1})
+	require.ErrorIs(t, err, core.ErrValidatorSetChanged)
+}
+
+type pinnableVotes struct {
+	quorum     uint8
+	validators int
+}
+
+func (v *pinnableVotes) NumberOfVotes(context.Context, [32]byte) (uint8, error) { return 4, nil }
+func (v *pinnableVotes) Quorum(context.Context) (uint8, error)                  { return v.quorum, nil }
+func (v *pinnableVotes) ValidatorsCount(context.Context, uint8) (int, error) {
+	return v.validators, nil
 }

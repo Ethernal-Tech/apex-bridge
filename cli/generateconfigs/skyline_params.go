@@ -27,6 +27,8 @@ const (
 var defaultMaxTokenAmountAllowedToBridge = common.DfmToWei(new(big.Int).SetUint64(1_000_000_000_000))
 
 type skylineGenerateConfigsParams struct {
+	claimVotesParams
+
 	bridgeNodeURL   string
 	bridgeSCAddress string
 
@@ -56,6 +58,10 @@ func (p *skylineGenerateConfigsParams) validateFlags() error {
 
 	if p.bridgeSCAddress == "" {
 		return fmt.Errorf("missing %s", bridgeSCAddressFlag)
+	}
+
+	if err := p.claimVotesParams.validate(); err != nil {
+		return err
 	}
 
 	if p.validatorDataDir == "" && p.validatorConfig == "" {
@@ -106,6 +112,8 @@ func newTelemetryConfig(value string) telemetry.TelemetryConfig {
 }
 
 func (p *skylineGenerateConfigsParams) setFlags(cmd *cobra.Command) {
+	p.claimVotesParams.setFlags(cmd)
+
 	cmd.Flags().StringVar(
 		&p.bridgeNodeURL,
 		bridgeNodeURLFlag,
@@ -276,6 +284,8 @@ func (p *skylineGenerateConfigsParams) Execute(
 		},
 		Telemetry: telemetryConfig,
 	}
+
+	vcConfig.Bridge = p.claimVotesParams.apply(vcConfig.Bridge)
 
 	rConfig := &rCore.RelayerManagerConfiguration{
 		RunMode: common.SkylineMode,

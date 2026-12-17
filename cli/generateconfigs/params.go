@@ -22,8 +22,11 @@ import (
 )
 
 const (
-	bridgeNodeURLFlag   = "bridge-node-url"
-	bridgeSCAddressFlag = "bridge-sc-address"
+	bridgeNodeURLFlag               = "bridge-node-url"
+	bridgeSCAddressFlag             = "bridge-sc-address"
+	claimsHelperAddressFlag         = "claims-helper-address"
+	validatorsAddressFlag           = "validators-address"
+	allowUnverifiedOlderBatchesFlag = "allow-unverified-older-batches"
 
 	validatorDataDirFlag = "validator-data-dir"
 	validatorConfigFlag  = "validator-config"
@@ -45,8 +48,13 @@ const (
 	relayerDataDirFlag    = "relayer-data-dir"
 	relayerConfigPathFlag = "relayer-config"
 
-	bridgeNodeURLFlagDesc   = "(mandatory) node URL of bridge chain"
-	bridgeSCAddressFlagDesc = "(mandatory) bridging smart contract address on bridge chain"
+	bridgeNodeURLFlagDesc       = "(mandatory) node URL of bridge chain"
+	bridgeSCAddressFlagDesc     = "(mandatory) bridging smart contract address on bridge chain"
+	claimsHelperAddressFlagDesc = "ClaimsHelper smart contract address (with " + validatorsAddressFlag +
+		"; needed by the Bitcoin oracle to verify older settled batches)"
+	validatorsAddressFlagDesc           = "Validators smart contract address (with " + claimsHelperAddressFlag + ")"
+	allowUnverifiedOlderBatchesFlagDesc = "dev and regtest only: start the Bitcoin oracle without verifying " +
+		"the txid of a spend for an older settled batch (refused on mainnet)"
 
 	validatorDataDirFlagDesc = "path to bridge chain data directory when using local secrets manager"
 	validatorConfigFlagDesc  = "path to to bridge chain secrets manager config file"
@@ -87,7 +95,40 @@ var (
 	defaultMaxAmountAllowedToBridge = common.DfmToWei(new(big.Int).SetUint64(1_000_000_000_000))
 )
 
+// claimVotesParams are the flags of the claim votes contracts, shared by both generate-configs flows.
+type claimVotesParams struct {
+	claimsHelperAddress         string
+	validatorsAddress           string
+	allowUnverifiedOlderBatches bool
+}
+
+func (c *claimVotesParams) validate() error {
+	_, err := c.apply(oCore.BridgeConfig{}).ValidateClaimVotesAddresses()
+	if err != nil {
+		return fmt.Errorf("%w (flags %s, %s)", err, claimsHelperAddressFlag, validatorsAddressFlag)
+	}
+
+	return nil
+}
+
+func (c *claimVotesParams) apply(cfg oCore.BridgeConfig) oCore.BridgeConfig {
+	cfg.ClaimsHelperAddress = c.claimsHelperAddress
+	cfg.ValidatorsAddress = c.validatorsAddress
+	cfg.AllowUnverifiedOlderBatches = c.allowUnverifiedOlderBatches
+
+	return cfg
+}
+
+func (c *claimVotesParams) setFlags(cmd *cobra.Command) {
+	cmd.Flags().StringVar(&c.claimsHelperAddress, claimsHelperAddressFlag, "", claimsHelperAddressFlagDesc)
+	cmd.Flags().StringVar(&c.validatorsAddress, validatorsAddressFlag, "", validatorsAddressFlagDesc)
+	cmd.Flags().BoolVar(&c.allowUnverifiedOlderBatches, allowUnverifiedOlderBatchesFlag, false,
+		allowUnverifiedOlderBatchesFlagDesc)
+}
+
 type generateConfigsParams struct {
+	claimVotesParams
+
 	bridgeNodeURL   string
 	bridgeSCAddress string
 
@@ -116,6 +157,10 @@ func (p *generateConfigsParams) validateFlags() error {
 		return fmt.Errorf("missing %s", bridgeSCAddressFlag)
 	}
 
+	if err := p.claimVotesParams.validate(); err != nil {
+		return err
+	}
+
 	if p.validatorDataDir == "" && p.validatorConfig == "" {
 		return fmt.Errorf("specify at least one of: %s, %s", validatorDataDirFlag, validatorConfigFlag)
 	}
@@ -136,6 +181,8 @@ func (p *generateConfigsParams) validateFlags() error {
 }
 
 func (p *generateConfigsParams) setFlags(cmd *cobra.Command) {
+	p.claimVotesParams.setFlags(cmd)
+
 	cmd.Flags().StringVar(
 		&p.bridgeNodeURL,
 		bridgeNodeURLFlag,
@@ -304,6 +351,8 @@ func (p *generateConfigsParams) Execute(
 		},
 		Telemetry: telemetryConfig,
 	}
+
+	vcConfig.Bridge = p.claimVotesParams.apply(vcConfig.Bridge)
 
 	rConfig := &rCore.RelayerManagerConfiguration{
 		RunMode: common.ReactorMode,
