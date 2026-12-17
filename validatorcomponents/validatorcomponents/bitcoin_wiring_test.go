@@ -460,7 +460,9 @@ func TestBuildBitcoinComponents(t *testing.T) {
 	logger := hclog.New(&hclog.LoggerOptions{Output: &out, Level: hclog.Debug})
 	register := common.NewTypeRegister()
 
-	btc, err := buildBitcoinComponents(t.TempDir(), oracleConfig, batcherConfig, register,
+	appConfig := &core.AppConfig{BitcoinChains: bitcoinConfigs("bitcoin", "bitcoin2")}
+
+	btc, err := buildBitcoinComponents(t.TempDir(), appConfig, oracleConfig, batcherConfig, register,
 		func(dbs map[string]indexer.Database) (*bitcoinOracle.OracleImpl, error) {
 			oracleSeen = dbs
 
@@ -473,6 +475,8 @@ func TestBuildBitcoinComponents(t *testing.T) {
 	require.Equal(t, []string{"bitcoin2"}, btc.dropped)
 	require.Contains(t, out.String(), "[ERROR]")
 	require.Len(t, oracleConfig.BitcoinChains, 1)
+	require.Len(t, appConfig.BitcoinChains, 1, "the app config is pruned by the same function")
+	require.Contains(t, appConfig.BitcoinChains, "bitcoin")
 	require.Len(t, batcherConfig.Chains, 2)
 	require.NotNil(t, btc.oracle)
 
@@ -489,7 +493,7 @@ func TestBuildBitcoinComponents(t *testing.T) {
 		t.Parallel()
 
 		empty := &oracleCore.AppConfig{ChainIDConverter: conv, BridgingAddressesManager: manager}
-		got, err := buildBitcoinComponents(t.TempDir(), empty, &batcherCore.BatcherManagerConfiguration{}, register,
+		got, err := buildBitcoinComponents(t.TempDir(), &core.AppConfig{}, empty, &batcherCore.BatcherManagerConfiguration{}, register,
 			func(map[string]indexer.Database) (*bitcoinOracle.OracleImpl, error) {
 				require.FailNow(t, "no oracle expected")
 
@@ -505,10 +509,17 @@ func TestBuildBitcoinComponents(t *testing.T) {
 		cfg := &oracleCore.AppConfig{
 			ChainIDConverter: conv, BridgingAddressesManager: manager, BitcoinChains: bitcoinConfigs("bitcoin"),
 		}
-		_, err := buildBitcoinComponents(t.TempDir(), cfg, &batcherCore.BatcherManagerConfiguration{}, register,
+		dir := t.TempDir()
+
+		_, err := buildBitcoinComponents(dir, &core.AppConfig{}, cfg, &batcherCore.BatcherManagerConfiguration{}, register,
 			func(map[string]indexer.Database) (*bitcoinOracle.OracleImpl, error) {
 				return nil, errors.New("boom")
 			}, hclog.NewNullLogger())
 		require.ErrorContains(t, err, "failed to create oracle_bitcoin")
+
+		// the databases were closed: bbolt locks the file, so opening it again only works then
+		reopened, err := openBitcoinIndexerDbs(dir, cfg.BitcoinChains)
+		require.NoError(t, err)
+		require.NoError(t, reopened.close())
 	})
 }

@@ -16,6 +16,7 @@ import (
 	btcutils "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/utils"
 	oracleCommonCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	"github.com/Ethernal-Tech/apex-bridge/validatorcomponents/api/controllers"
+	"github.com/Ethernal-Tech/apex-bridge/validatorcomponents/core"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
 	indexerbbolt "github.com/Ethernal-Tech/bitcoin-infrastructure/indexer/db/bbolt"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/provider"
@@ -45,6 +46,7 @@ type newBitcoinOracleFn func(dbs map[string]indexer.Database) (*bitcoinOracle.Or
 // built over them by newOracle. The caller closes the databases.
 func buildBitcoinComponents(
 	dbsPath string,
+	appConfig *core.AppConfig,
 	oracleConfig *oracleCommonCore.AppConfig,
 	batcherConfig *batcherCore.BatcherManagerConfiguration,
 	typeRegister common.TypeRegister,
@@ -61,7 +63,11 @@ func buildBitcoinComponents(
 		logger.Error("The bitcoin chain has no bridging address, it is left out and requests toward it are refunded",
 			"chainID", chainID)
 
+		// one place owns the whole drop: the oracle, the app (relayer imitator) and the batcher configs.
+		// A request toward the chain then finds no destination config (GetChainConfigResult is empty), is
+		// invalid and refunded, see oracle_cardano/.../bridging_requested_processor_skyline.go
 		delete(oracleConfig.BitcoinChains, chainID)
+		delete(appConfig.BitcoinChains, chainID)
 		result.dropped = append(result.dropped, chainID)
 
 		batcherConfig.Chains = slices.DeleteFunc(batcherConfig.Chains, func(c batcherCore.ChainConfig) bool {

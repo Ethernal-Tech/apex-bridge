@@ -244,22 +244,18 @@ func NewValidatorComponents(
 		}
 	}
 
-	bitcoinBridgeSubmitter := oracleCommonBridge.NewBridgeSubmitter(
-		ctx, oracleBridgeSmartContract, logger.Named("bridge_submitter_bitcoin"))
-
 	btc, err := buildBitcoinComponents(
-		appConfig.Settings.DbsPath, oracleConfig, batcherConfig, typeRegister,
+		appConfig.Settings.DbsPath, appConfig, oracleConfig, batcherConfig, typeRegister,
 		func(dbs map[string]btcIndexer.Database) (*bitcoinOracle.OracleImpl, error) {
+			bitcoinBridgeSubmitter := oracleCommonBridge.NewBridgeSubmitter(
+				ctx, oracleBridgeSmartContract, logger.Named("bridge_submitter_bitcoin"))
+
 			return bitcoinOracle.NewBitcoinOracle(
 				ctx, oracleDB, typeRegister, oracleConfig, cardanoChainInfos, oracleBridgeSmartContract,
 				bitcoinBridgeSubmitter, logger.Named("oracle_bitcoin"), dbs, bridgingRequestStateManager)
 		}, logger)
 	if err != nil {
 		return nil, err
-	}
-
-	for _, chainID := range btc.dropped {
-		delete(appConfig.BitcoinChains, chainID)
 	}
 
 	btcIndexerDbs, bitcoinOracleObj := btc.dbs, btc.oracle
