@@ -1688,14 +1688,17 @@ func TestStuckTxPackageChildRejectionIsNotMaskedByAKnownParent(t *testing.T) {
 	node.hideEntry = map[chainhash.Hash]bool{rig.fx.b.TxHash(): true} // the boost goes as a package
 
 	node.packageResult = func(txs []*wire.MsgTx) (*provider.PackageResult, error) {
-		return &provider.PackageResult{Message: "transaction failed", Txs: []provider.PackageTxResult{
+		result := &provider.PackageResult{Message: "transaction failed", Txs: []provider.PackageTxResult{
 			{Txid: txs[0].TxHash(), Error: "txn-already-known"},
 			{Txid: txs[1].TxHash(), Error: "bad-txns-in-belowout"},
-		}}, errors.Join(
+		}}
+		err := errors.Join(
 			fmt.Errorf("%w: transaction failed", provider.ErrPackageRejected),
 			fmt.Errorf("%w: %w", provider.ErrRejected, provider.ErrAlreadyKnown),
 			fmt.Errorf("%w: bad-txns-in-belowout", provider.ErrRejected),
 		)
+
+		return result, err
 	}
 
 	rig.step(hSubmit + 3)
