@@ -3,6 +3,8 @@ package validatorcomponents
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
@@ -52,18 +54,26 @@ func (ri *RelayerImitatorImpl) Start(ctx context.Context) {
 		case <-time.After(waitTime):
 		}
 
-		for chainID := range ri.config.CardanoChains {
-			if err := ri.execute(ctx, chainID); err != nil {
-				ri.logger.Error("execute failed", "err", err)
-			}
-		}
-
-		for chainID := range ri.config.EthChains {
+		for _, chainID := range ri.chainIDs() {
 			if err := ri.execute(ctx, chainID); err != nil {
 				ri.logger.Error("execute failed", "err", err)
 			}
 		}
 	}
+}
+
+// chainIDs returns the ids of every destination chain of the config: Cardano, EVM, Solana and
+// Bitcoin.
+func (ri *RelayerImitatorImpl) chainIDs() []string {
+	cfg := ri.config
+	ids := make([]string, 0, len(cfg.CardanoChains)+len(cfg.EthChains)+len(cfg.SolanaChains)+len(cfg.BitcoinChains))
+
+	ids = slices.AppendSeq(ids, maps.Keys(cfg.CardanoChains))
+	ids = slices.AppendSeq(ids, maps.Keys(cfg.EthChains))
+	ids = slices.AppendSeq(ids, maps.Keys(cfg.SolanaChains))
+	ids = slices.AppendSeq(ids, maps.Keys(cfg.BitcoinChains))
+
+	return ids
 }
 
 func (ri *RelayerImitatorImpl) execute(ctx context.Context, chainID string) error {

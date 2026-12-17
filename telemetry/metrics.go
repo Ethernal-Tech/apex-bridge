@@ -84,6 +84,25 @@ func UpdateIndexersFinalizedBlockCounter(chain string, cnt int) {
 	metrics.IncrCounter([]string{indexersMetricsPrefix, "finalized_block_counter", chain}, float32(cnt))
 }
 
+// UpdateIndexersBitcoinHeights records the latest confirmed height of a Bitcoin indexer and the
+// height of its head view (the newest block the fee statistics cover, at or above the confirmed one).
+func UpdateIndexersBitcoinHeights(chain string, confirmed, head int64) {
+	metrics.SetGauge([]string{indexersMetricsPrefix, "bitcoin_confirmed_height", chain}, float32(confirmed))
+	metrics.SetGauge([]string{indexersMetricsPrefix, "bitcoin_head_height", chain}, float32(head))
+}
+
+// UpdateBitcoinBridgeUtxoCount records how many unspent outputs the bridging address of a Bitcoin
+// chain has in the confirmed view.
+func UpdateBitcoinBridgeUtxoCount(chain string, count int) {
+	metrics.SetGauge([]string{batcherMetricsPrefix, "bitcoin_bridge_utxo_count", chain}, float32(count))
+}
+
+// UpdateBitcoinBaseRate records the base fee rate, in sat/kvB, the batcher of a Bitcoin chain
+// builds its batches with.
+func UpdateBitcoinBaseRate(chain string, satPerKvB int64) {
+	metrics.SetGauge([]string{batcherMetricsPrefix, "bitcoin_base_rate_sat_per_kvb", chain}, float32(satPerKvB))
+}
+
 func UpdateHotWalletState(chain string, typeWallet string, val uint64) {
 	stateLow := fmt.Sprintf("%s_%s_low", hotWalletMetricsPrefix, typeWallet)
 	stateHigh := fmt.Sprintf("%s_%s_high", hotWalletMetricsPrefix, typeWallet)

@@ -18,6 +18,8 @@ import (
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/eth"
 	ethtxhelper "github.com/Ethernal-Tech/apex-bridge/eth/txhelper"
+	bitcoinOracleCore "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
+	bitcoinOracle "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/oracle"
 	cardanoOracleCore "github.com/Ethernal-Tech/apex-bridge/oracle_cardano/core"
 	cardanoOracle "github.com/Ethernal-Tech/apex-bridge/oracle_cardano/oracle"
 	oracleCommonBridge "github.com/Ethernal-Tech/apex-bridge/oracle_common/bridge"
@@ -54,9 +56,11 @@ type ValidatorComponentsImpl struct {
 	db                           core.Database
 	cardanoIndexerDbs            map[string]indexer.Database
 	solanaIndexerDbs             map[string]solanaStore.StorageHandler
+	bitcoinIndexerDbs            bitcoinIndexerDbs
 	oracle                       *cardanoOracle.OracleImpl
 	ethOracle                    *ethOracle.OracleImpl
 	solanaOracle                 *solanaOracle.OracleImpl
+	bitcoinOracle                *bitcoinOracle.OracleImpl
 	batcherManager               batcherCore.BatcherManager
 	relayerImitator              core.RelayerImitator
 	api                          apiCore.API
@@ -162,6 +166,11 @@ func NewValidatorComponents(
 		ethIndexerDbs[ethChainConfig.ChainID] = indexerDB
 	}
 
+	btcIndexerDbs, err := openBitcoinIndexerDbs(appConfig.Settings.DbsPath, oracleConfig.BitcoinChains)
+	if err != nil {
+		return nil, err
+	}
+
 	oracleDB, err := oracleCommonDA.NewDatabase(
 		filepath.Join(appConfig.Settings.DbsPath, "oracle.db"), oracleConfig)
 	if err != nil {
@@ -174,6 +183,7 @@ func NewValidatorComponents(
 	typeRegister := oracleCommonCore.NewTypeRegisterWithChains(
 		oracleConfig, reflect.TypeOf(cardanoOracleCore.CardanoTx{}),
 		reflect.TypeOf(ethOracleCore.EthTx{}), reflect.TypeOf(solanaOracleCore.SolanaTx{}))
+	oracleCommonCore.RegisterBitcoinChains(typeRegister, oracleConfig, reflect.TypeOf(bitcoinOracleCore.BitcoinTx{}))
 
 	bridgingAddressesManager, err := bam.NewBridgingAdressesManager(
 		ctx,
@@ -239,13 +249,28 @@ func NewValidatorComponents(
 		}
 	}
 
+	var bitcoinOracleObj *bitcoinOracle.OracleImpl
+
+	if len(oracleConfig.BitcoinChains) > 0 {
+		bitcoinBridgeSubmitter := oracleCommonBridge.NewBridgeSubmitter(
+			ctx, oracleBridgeSmartContract, logger.Named("bridge_submitter_bitcoin"))
+
+		bitcoinOracleObj, err = bitcoinOracle.NewBitcoinOracle(
+			ctx, oracleDB, typeRegister, oracleConfig, cardanoChainInfos, oracleBridgeSmartContract,
+			bitcoinBridgeSubmitter, logger.Named("oracle_bitcoin"), btcIndexerDbs.forOracle(),
+			bridgingRequestStateManager)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create oracle_bitcoin. err %w", err)
+		}
+	}
+
 	logger.Info("Batcher configuration info", "address", wallet.GetAddress(), "bridge", appConfig.Bridge.NodeURL,
 		"contract", appConfig.Bridge.SmartContractAddress, "dynamicTx", appConfig.Bridge.DynamicTx)
 
 	batcherManager, err := batchermanager.NewBatcherManager(
 		ctx, batcherConfig, secretsManager, bridgeSmartContract,
 		cardanoIndexerDbs, ethIndexerDbs, solanaIndexerDbs,
-		nil, // Bitcoin indexer DBs: wired together with the Bitcoin oracle (touchpoint D6)
+		btcIndexerDbs.forBatcher(),
 		bridgingRequestStateManager, bridgingAddressesManager,
 		bridgingAddressesCoordinator, logger.Named("batcher"))
 	if err != nil {
@@ -260,18 +285,28 @@ func NewValidatorComponents(
 
 	var apiObj *api.APIImpl
 
+	btcBaseRates, failedBaseRates := bitcoinBaseRates(oracleConfig.BitcoinChains, btcIndexerDbs)
+	for chainID, err := range failedBaseRates {
+		logger.Warn("No base rate metric for the bitcoin chain", "chain", chainID, "err", err)
+	}
+
 	if shouldRunAPI {
 		apiLogger, err := utils.NewAPILogger(appConfig)
 		if err != nil {
 			return nil, err
 		}
 
+		bitcoinChainsAPI, err := bitcoinChainsForAPI(oracleConfig, btcIndexerDbs)
+		if err != nil {
+			return nil, fmt.Errorf("failed to prepare the bitcoin chains for the api: %w", err)
+		}
+
 		apiControllers := []apiCore.APIController{
 			controllers.NewBridgingRequestStateController(
-				bridgingRequestStateManager, apiLogger.Named("bridging_request_state_controller")),
+				bridgingRequestStateManager, appConfig.ChainIDConverter, apiLogger.Named("bridging_request_state_controller")),
 			controllers.NewOracleStateController(
 				appConfig, bridgingRequestStateManager, cardanoIndexerDbs, ethIndexerDbs, solanaIndexerDbs,
-				getAddressesMap(oracleConfig), apiLogger.Named("oracle_state")),
+				bitcoinChainsAPI, getAddressesMap(oracleConfig), apiLogger.Named("oracle_state")),
 			controllers.NewSettingsController(appConfig, apiLogger.Named("settings_controller")),
 			controllers.NewBridgingAddressController(
 				bridgingAddressesCoordinator, bridgingAddressesManager,
@@ -291,15 +326,18 @@ func NewValidatorComponents(
 		db:                db,
 		cardanoIndexerDbs: cardanoIndexerDbs,
 		solanaIndexerDbs:  solanaIndexerDbs,
+		bitcoinIndexerDbs: btcIndexerDbs,
 		oracle:            cardanoOracleObj,
 		ethOracle:         ethOracleObj,
 		solanaOracle:      solanaOracleObj,
+		bitcoinOracle:     bitcoinOracleObj,
 		batcherManager:    batcherManager,
 		relayerImitator:   relayerImitator,
 		api:               apiObj,
 		telemetry:         telemetry.NewTelemetry(appConfig.Telemetry, logger.Named("telemetry")),
 		telemetryWorker: NewTelemetryWorker(
-			ethHelper, cardanoIndexerDbs, ethIndexerDbs, solanaIndexerDbs, oracleConfig,
+			ethHelper, cardanoIndexerDbs, ethIndexerDbs, solanaIndexerDbs,
+			btcIndexerDbs.forTelemetry(), btcBaseRates, oracleConfig,
 			appConfig.Telemetry.PullTime, logger.Named("telemetry_worker")),
 		logger:                       logger,
 		bridgingAddressesManager:     bridgingAddressesManager,
@@ -326,6 +364,13 @@ func (v *ValidatorComponentsImpl) Start() error {
 		err = v.solanaOracle.Start()
 		if err != nil {
 			return fmt.Errorf("failed to start oracle_solana. error: %w", err)
+		}
+	}
+
+	if v.bitcoinOracle != nil {
+		err = v.bitcoinOracle.Start()
+		if err != nil {
+			return fmt.Errorf("failed to start oracle_bitcoin. error: %w", err)
 		}
 	}
 
@@ -390,6 +435,15 @@ func (v *ValidatorComponentsImpl) Dispose() error {
 		}
 	}
 
+	// the Bitcoin oracle's Dispose returns once nothing of it uses its databases any more; the
+	// Bitcoin indexer databases are closed only after the API (which reads them) is disposed below
+	if v.bitcoinOracle != nil {
+		if err := v.bitcoinOracle.Dispose(); err != nil {
+			v.logger.Error("error while disposing oracle_bitcoin", "err", err)
+			errs = append(errs, fmt.Errorf("error while disposing oracle_bitcoin. err: %w", err))
+		}
+	}
+
 	err := v.oracleDB.Close()
 	if err != nil {
 		v.logger.Error("Failed to close oracle db", "err", err)
@@ -401,6 +455,11 @@ func (v *ValidatorComponentsImpl) Dispose() error {
 			v.logger.Error("error while disposing api", "err", err)
 			errs = append(errs, fmt.Errorf("error while disposing api. err: %w", err))
 		}
+	}
+
+	if err := v.bitcoinIndexerDbs.close(); err != nil {
+		v.logger.Error("Failed to close bitcoin indexer dbs", "err", err)
+		errs = append(errs, err)
 	}
 
 	if err := v.db.Close(); err != nil {

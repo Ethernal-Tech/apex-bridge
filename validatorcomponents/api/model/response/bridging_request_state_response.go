@@ -2,6 +2,7 @@ package response
 
 import (
 	"github.com/Ethernal-Tech/apex-bridge/common"
+	"github.com/Ethernal-Tech/apex-bridge/validatorcomponents/api/utils"
 )
 
 type BridgingRequestStateResponse struct {
@@ -20,11 +21,19 @@ type BridgingRequestStateResponse struct {
 } // @name BridgingRequestStateResponse
 
 func NewBridgingRequestStateResponse(state *common.BridgingRequestState) *BridgingRequestStateResponse {
+	return NewBridgingRequestStateResponseForChains(state, nil)
+}
+
+// NewBridgingRequestStateResponseForChains is NewBridgingRequestStateResponse with the tx hashes
+// rendered the way their chain shows them: a Bitcoin txid (source or destination) in display order.
+func NewBridgingRequestStateResponseForChains(
+	state *common.BridgingRequestState, converter *common.ChainIDConverter,
+) *BridgingRequestStateResponse {
 	return &BridgingRequestStateResponse{
 		SourceChainID:      state.SourceChainID,
-		SourceTxHash:       common.TxHashBytesToString(state.SourceTxHash),
+		SourceTxHash:       utils.TxHashBytesToString(converter, state.SourceChainID, state.SourceTxHash),
 		DestinationChainID: state.DestinationChainID,
-		DestinationTxHash:  common.TxHashBytesToString(state.DestinationTxHash),
+		DestinationTxHash:  utils.TxHashBytesToString(converter, state.DestinationChainID, state.DestinationTxHash),
 		Status:             state.Status,
 		IsRefund:           state.IsRefund,
 	}

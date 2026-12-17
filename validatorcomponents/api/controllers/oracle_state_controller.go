@@ -30,6 +30,7 @@ type OracleStateControllerImpl struct {
 	cardanoIndexerDBs           map[string]indexer.Database
 	ethIndexerDBs               map[string]eventTrackerStore.EventTrackerStore
 	solanaIndexerDBs            map[string]solanaTrackerStore.StorageHandler
+	bitcoinChains               map[string]*BitcoinChainAPI
 	adressesMap                 map[string][]string
 	logger                      hclog.Logger
 }
@@ -42,6 +43,7 @@ func NewOracleStateController(
 	cardanoIndexerDBs map[string]indexer.Database,
 	ethIndexerDBs map[string]eventTrackerStore.EventTrackerStore,
 	solanaIndexerDBs map[string]solanaTrackerStore.StorageHandler,
+	bitcoinChains map[string]*BitcoinChainAPI,
 	adressesMap map[string][]string,
 	logger hclog.Logger,
 ) *OracleStateControllerImpl {
@@ -51,6 +53,7 @@ func NewOracleStateController(
 		cardanoIndexerDBs:           cardanoIndexerDBs,
 		ethIndexerDBs:               ethIndexerDBs,
 		solanaIndexerDBs:            solanaIndexerDBs,
+		bitcoinChains:               bitcoinChains,
 		adressesMap:                 adressesMap,
 		logger:                      logger,
 	}
@@ -159,7 +162,7 @@ func (c *OracleStateControllerImpl) getState(w http.ResponseWriter, r *http.Requ
 }
 
 // @Summary Get transaction failure status
-// @Description Returns whether the transaction failed. A transaction is considered failed if it is not found on Oracle and if its TTL has expired.
+// @Description Returns whether the transaction failed. On Cardano, EVM and Solana a transaction is considered failed if it is not found on Oracle and if its TTL has expired. On Bitcoin the ttl is ignored: a deposit is failed only when every one of its inputs is spent by a confirmed transaction without a bridge output; a deposit that is not seen is pending, and a replacement that pays the bridge with a valid SKY note is not a failure.
 // @Tags OracleState
 // @Produce json
 // @Param chainId query string true "Source chain ID"
@@ -228,9 +231,14 @@ func (c *OracleStateControllerImpl) getHasTxFailed(w http.ResponseWriter, r *htt
 func (c *OracleStateControllerImpl) hasTxFailed(
 	chainID string, txHash string, ttl *big.Int,
 ) (bool, error) {
-	cardanoConfig, ethConfig, solanaConfig := vcUtils.GetChainConfig(c.appConfig, chainID)
-	if cardanoConfig == nil && ethConfig == nil && solanaConfig == nil {
+	cardanoConfig, ethConfig, solanaConfig, bitcoinConfig := vcUtils.GetChainConfig(c.appConfig, chainID)
+	if cardanoConfig == nil && ethConfig == nil && solanaConfig == nil && bitcoinConfig == nil {
 		return true, fmt.Errorf("invalid chainID: %s", chainID)
+	}
+
+	if bitcoinConfig != nil {
+		// the ttl is not used: a Bitcoin deposit has no expiry, it is failed only by a confirmed conflict
+		return c.hasBitcoinTxFailed(chainID, txHash)
 	}
 
 	findTxFunc := c.findCardanoTx

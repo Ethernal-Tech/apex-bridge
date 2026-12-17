@@ -8,6 +8,9 @@ definitions:
       destinationTxHash:
         description: Destination transaction hash
         type: string
+      isRefund:
+        description: Is in refund phase
+        type: boolean
       sourceChainId:
         description: Source chain ID
         type: string
@@ -59,7 +62,7 @@ definitions:
       tokens:
         description: List of tokens including their name, policy ID, and amount
         items:
-          $ref: '#/definitions/wallet.TokenAmount'
+          $ref: '#/definitions/github_com_Ethernal-Tech_cardano-infrastructure_wallet.TokenAmount'
         type: array
     type: object
   ErrorResponse:
@@ -92,6 +95,29 @@ definitions:
     type: object
   SettingsResponse:
     properties:
+      bitcoinConfirmationBlockCount:
+        additionalProperties:
+          type: integer
+        description: For each Bitcoin chain, the number of blocks after which a deposit
+          or a payout is confirmed
+        type: object
+      bitcoinMaxAmountAllowedToBridgeSats:
+        additionalProperties:
+          format: int64
+          type: integer
+        description: For each Bitcoin chain, the maximum amount, in satoshis, allowed
+          to be bridged in one transfer
+        type: object
+      directionConfig:
+        additionalProperties:
+          $ref: '#/definitions/common.DirectionConfig'
+        description: For each chain, the direction config
+        type: object
+      ecosystemTokens:
+        description: All defined tokens across the whole ecosystem
+        items:
+          $ref: '#/definitions/common.EcosystemToken'
+        type: array
       maxAmountAllowedToBridge:
         description: Maximum amount of currency allowed to be bridged
         type: string
@@ -103,18 +129,34 @@ definitions:
         type: string
       minChainFeeForBridging:
         additionalProperties:
+          type: string
+        description: |-
+          For each chain, the minimum fee required to cover the submission of the currency transaction
+          on the destination chain
+        type: object
+      minChainFeeForBridgingTokens:
+        additionalProperties:
+          format: int64
           type: integer
-        description: For each chain, the minimum fee required to cover the submission
-          of the transaction on the destination chain
+        description: |-
+          For each chain, the minimum fee required to cover the submission of the native token transaction
+          on the destination chain
+        type: object
+      minColCoinsAllowedToBridge:
+        additionalProperties:
+          type: string
+        description: Minimum amount of colored tokens allowed to be bridged for each
+          chain
         type: object
       minOperationFee:
         additionalProperties:
-          type: integer
+          type: string
         description: For each chain, the minimum fee required to cover operational
           costs
         type: object
       minUtxoChainValue:
         additionalProperties:
+          format: int64
           type: integer
         description: For each chain, the minimum allowed UTXO value
         type: object
@@ -122,7 +164,49 @@ definitions:
         description: Minimum value allowed to be bridged
         type: integer
     type: object
-  wallet.TokenAmount:
+  common.DirectionConfig:
+    properties:
+      alwaysTrackCurrencyAndWrappedCurrency:
+        type: boolean
+      destChain:
+        additionalProperties:
+          items:
+            $ref: '#/definitions/common.TokenPair'
+          type: array
+        type: object
+      tokens:
+        additionalProperties:
+          $ref: '#/definitions/common.Token'
+        type: object
+    type: object
+  common.EcosystemToken:
+    properties:
+      id:
+        type: integer
+      name:
+        type: string
+    type: object
+  common.Token:
+    properties:
+      chainSpecific:
+        type: string
+      isWrappedCurrency:
+        type: boolean
+      lockUnlock:
+        type: boolean
+    type: object
+  common.TokenPair:
+    properties:
+      dstTokenID:
+        type: integer
+      srcTokenID:
+        type: integer
+      trackDestination:
+        type: boolean
+      trackSource:
+        type: boolean
+    type: object
+  github_com_Ethernal-Tech_cardano-infrastructure_wallet.TokenAmount:
     properties:
       nam:
         description: Human-readable name of the token
@@ -256,8 +340,12 @@ paths:
       - OracleState
   /OracleState/GetHasTxFailed:
     get:
-      description: Returns whether the transaction failed. A transaction is considered
-        failed if it is not found on Oracle and if its TTL has expired.
+      description: 'Returns whether the transaction failed. On Cardano, EVM and Solana
+        a transaction is considered failed if it is not found on Oracle and if its
+        TTL has expired. On Bitcoin the ttl is ignored: a deposit is failed only when
+        every one of its inputs is spent by a confirmed transaction without a bridge
+        output; a deposit that is not seen is pending, and a replacement that pays
+        the bridge with a valid SKY note is not a failure.'
       parameters:
       - description: Source chain ID
         in: query

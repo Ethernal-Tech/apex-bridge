@@ -5,6 +5,8 @@ import (
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/validatorcomponents/core"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/txbuilder"
+	"github.com/btcsuite/btcd/txscript/v2"
 )
 
 type SettingsResponse struct {
@@ -32,6 +34,10 @@ type SettingsResponse struct {
 	MinColCoinsAllowedToBridge map[string]string `json:"minColCoinsAllowedToBridge"`
 	// Maximum number of receivers allowed in a bridging request
 	MaxReceiversPerBridgingRequest int `json:"maxReceiversPerBridgingRequest"`
+	// For each Bitcoin chain, the number of blocks after which a deposit or a payout is confirmed
+	BitcoinConfirmationBlockCount map[string]uint `json:"bitcoinConfirmationBlockCount"`
+	// For each Bitcoin chain, the maximum amount, in satoshis, allowed to be bridged in one transfer
+	BitcoinMaxAmountAllowedToBridgeSats map[string]uint64 `json:"bitcoinMaxAmountAllowedToBridgeSats"`
 } // @name SettingsResponse
 
 func NewSettingsResponse(
@@ -42,6 +48,9 @@ func NewSettingsResponse(
 	minFeeForBridgingTokensMap := make(map[string]uint64)
 	minOperationFeeMap := make(map[string]string)
 	minColCoinsAllowedToBridgeMap := make(map[string]string)
+
+	confirmationsMap := make(map[string]uint)
+	maxAmountSatsMap := make(map[string]uint64)
 
 	var maxUtxoValue uint64 = 0
 
@@ -69,6 +78,18 @@ func NewSettingsResponse(
 		minColCoinsAllowedToBridgeMap[chainID] = fmt.Sprintf("%v", solConfig.MinColCoinsAllowedToBridge)
 	}
 
+	// a Bitcoin chain: the minimum fees as configured (the bridging fee in wei, the operation fee and
+	// the colored coins minimum in satoshis), the dust limit of the bridging (taproot) output as the
+	// minimum UTXO value, and the confirmation depth
+	for chainID, btcConfig := range appConfig.BitcoinChains {
+		minFeeForBridgingMap[chainID] = fmt.Sprintf("%v", btcConfig.MinFeeForBridging)
+		minOperationFeeMap[chainID] = fmt.Sprintf("%d", btcConfig.MinOperationFee)
+		minColCoinsAllowedToBridgeMap[chainID] = fmt.Sprintf("%d", btcConfig.MinColCoinsAllowedToBridge)
+		minUtxoMap[chainID] = uint64(BitcoinBridgeDustSats()) //nolint:gosec
+		confirmationsMap[chainID] = btcConfig.ConfirmationBlockCount
+		maxAmountSatsMap[chainID] = btcConfig.MaxAmountAllowedToBridgeSats
+	}
+
 	return &SettingsResponse{
 		MinChainFeeForBridging:         minFeeForBridgingMap,
 		MinChainFeeForBridgingTokens:   minFeeForBridgingTokensMap,
@@ -81,5 +102,16 @@ func NewSettingsResponse(
 		MaxTokenAmountAllowedToBridge:  appConfig.BridgingSettings.MaxTokenAmountAllowedToBridge.String(),
 		MinColCoinsAllowedToBridge:     minColCoinsAllowedToBridgeMap,
 		MaxReceiversPerBridgingRequest: appConfig.BridgingSettings.MaxReceiversPerBridgingRequest,
+
+		BitcoinConfirmationBlockCount:       confirmationsMap,
+		BitcoinMaxAmountAllowedToBridgeSats: maxAmountSatsMap,
 	}
+}
+
+// BitcoinBridgeDustSats is the dust limit, in satoshis, of an output to the bridging address (a
+// taproot output: 330).
+func BitcoinBridgeDustSats() int64 {
+	taprootScript := append([]byte{txscript.OP_1, txscript.OP_DATA_32}, make([]byte, 32)...) //nolint:mnd
+
+	return txbuilder.DustThreshold(taprootScript)
 }

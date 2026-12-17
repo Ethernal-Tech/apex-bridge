@@ -16,16 +16,20 @@ import (
 
 type BridgingRequestStateControllerImpl struct {
 	bridgingRequestStateManager core.BridgingRequestStateManager
+	chainIDConverter            *common.ChainIDConverter
 	logger                      hclog.Logger
 }
 
 var _ apiCore.APIController = (*BridgingRequestStateControllerImpl)(nil)
 
 func NewBridgingRequestStateController(
-	bridgingRequestStateManager core.BridgingRequestStateManager, logger hclog.Logger,
+	bridgingRequestStateManager core.BridgingRequestStateManager,
+	chainIDConverter *common.ChainIDConverter,
+	logger hclog.Logger,
 ) *BridgingRequestStateControllerImpl {
 	return &BridgingRequestStateControllerImpl{
 		bridgingRequestStateManager: bridgingRequestStateManager,
+		chainIDConverter:            chainIDConverter,
 		logger:                      logger,
 	}
 }
@@ -77,7 +81,7 @@ func (c *BridgingRequestStateControllerImpl) get(w http.ResponseWriter, r *http.
 
 	chainID := chainIDArr[0]
 
-	txHashBytes, err := utils.ParseTxHashToBytes(chainID, txHashArr[0])
+	txHashBytes, err := utils.ParseTxHashToBytes(c.chainIDConverter, chainID, txHashArr[0])
 	if err != nil {
 		apiUtils.WriteErrorResponse(
 			w, r, http.StatusBadRequest,
@@ -103,7 +107,8 @@ func (c *BridgingRequestStateControllerImpl) get(w http.ResponseWriter, r *http.
 		return
 	}
 
-	apiUtils.WriteResponse(w, r, http.StatusOK, response.NewBridgingRequestStateResponse(state), c.logger)
+	apiUtils.WriteResponse(w, r, http.StatusOK,
+		response.NewBridgingRequestStateResponseForChains(state, c.chainIDConverter), c.logger)
 }
 
 // @Summary Get states of multiple bridging requests
@@ -136,7 +141,7 @@ func (c *BridgingRequestStateControllerImpl) getMultiple(w http.ResponseWriter, 
 	txHashes := make([][]byte, len(txHashesStrs))
 
 	for i, x := range txHashesStrs {
-		txHashBytes, err := utils.ParseTxHashToBytes(chainID, x)
+		txHashBytes, err := utils.ParseTxHashToBytes(c.chainIDConverter, chainID, x)
 		if err != nil {
 			apiUtils.WriteErrorResponse(
 				w, r, http.StatusBadRequest,
@@ -159,8 +164,8 @@ func (c *BridgingRequestStateControllerImpl) getMultiple(w http.ResponseWriter, 
 
 	statesResponse := make(map[string]*response.BridgingRequestStateResponse, len(states))
 	for _, state := range states {
-		statesResponse[common.TxHashBytesToString(state.SourceTxHash)] =
-			response.NewBridgingRequestStateResponse(state)
+		statesResponse[utils.TxHashBytesToString(c.chainIDConverter, state.SourceChainID, state.SourceTxHash)] =
+			response.NewBridgingRequestStateResponseForChains(state, c.chainIDConverter)
 	}
 
 	apiUtils.WriteResponse(w, r, http.StatusOK, statesResponse, c.logger)
