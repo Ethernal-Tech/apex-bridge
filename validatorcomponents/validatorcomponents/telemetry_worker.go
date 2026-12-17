@@ -48,7 +48,7 @@ type TelemetryWorker struct {
 	bitcoinDBs                         map[string]BitcoinTelemetryStore
 	bitcoinBaseRates                   map[string]BitcoinBaseRateFn
 	bitcoinRateTimeout                 time.Duration
-	latestBitcoinConfirmed             map[string]int64
+	latestBitcoinConfirmed             map[string]btcIndexer.BlockPoint
 	latestBitcoinFeeMultisig           map[string]int64
 	latestBitcoinBridging              map[string]int64
 	config                             *oracleCommonCore.AppConfig
@@ -82,7 +82,7 @@ func NewTelemetryWorker(
 		bitcoinDBs:                         bitcoinDBs,
 		bitcoinBaseRates:                   bitcoinBaseRates,
 		bitcoinRateTimeout:                 bitcoinRateTimeout,
-		latestBitcoinConfirmed:             map[string]int64{},
+		latestBitcoinConfirmed:             map[string]btcIndexer.BlockPoint{},
 		latestBitcoinFeeMultisig:           map[string]int64{},
 		latestBitcoinBridging:              map[string]int64{},
 		config:                             config,
@@ -285,9 +285,10 @@ func (ti *TelemetryWorker) executeBitcoin(ctx context.Context) {
 
 		// the balances only change with the confirmed view: read the UTXOs when its height changed (and
 		// again after a failed read)
-		if cache, ok := ti.latestBitcoinConfirmed[chainID]; !ok || cache != point.Height {
+		// (the hash too: a reorg to a block at the same height changes the view)
+		if cache, ok := ti.latestBitcoinConfirmed[chainID]; !ok || cache != *point {
 			if ti.updateBitcoinBalances(db, chainID, point.Height) {
-				ti.latestBitcoinConfirmed[chainID] = point.Height
+				ti.latestBitcoinConfirmed[chainID] = *point
 
 				telemetry.UpdateIndexersBlockCounter(chainID, 1)
 			}

@@ -289,9 +289,8 @@ func TestIntegrationBitcoinWiring(t *testing.T) {
 
 	unseen := "00000000000000000000000000000000000000000000000000000000000000aa"
 
-	require.Equal(t, http.StatusOK, getJSON(
-		"/OracleState/GetHasTxFailed?chainId=bitcoin&ttl=1&txHash="+unseen, &failed))
-	require.False(t, failed.Failed, "not seen is pending")
+	status := getJSON("/OracleState/GetHasTxFailed?chainId=bitcoin&ttl=1&txHash="+unseen, &failed)
+	require.Equal(t, http.StatusNotImplemented, status, "no conflict source: unknown is not reported as false")
 
 	require.Equal(t, http.StatusBadRequest, getJSON(
 		"/OracleState/GetHasTxFailed?chainId=bitcoin&ttl=1&txHash=abcd", nil))

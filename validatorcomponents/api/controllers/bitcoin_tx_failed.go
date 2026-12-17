@@ -27,20 +27,27 @@ type BitcoinChainAPI struct {
 	DB indexer.StorageHandler
 	// BridgeScripts are the pkScripts of the bridging addresses of the chain.
 	BridgeScripts [][]byte
-	// Conflicts is optional. Without it a deposit the validator has not confirmed is pending, with
-	// no time limit, and is never reported as failed: nothing in the stores of this process records
-	// the inputs of an unconfirmed deposit, nor a confirmed spend of them that does not touch the
-	// bridge. Follow-up: AD-1310 (a production conflict source).
+	// Conflicts is optional. Without it the API cannot tell whether a deposit the bridge does not
+	// know and the indexer has not confirmed failed, and answers 501 (never false): nothing in the stores of this
+	// process records the inputs of an unconfirmed deposit, nor a confirmed spend of them that does not
+	// touch the bridge. Follow-up: AD-1310 (a production conflict source).
 	Conflicts BitcoinConflictSource
 }
+
+// ErrBitcoinFailureDetectionUnavailable is returned for a Bitcoin deposit that is neither known to the
+// bridge nor confirmed when the chain has no conflict source: whether it failed cannot be told.
+var ErrBitcoinFailureDetectionUnavailable = errors.New(
+	"bitcoin failure detection not available yet (AD-1310)")
 
 // hasBitcoinTxFailed is the Bitcoin "tx failed" rule (the ttl of the other chains is not used):
 //
 //   - the deposit is known to the oracle (it has a bridging request state) or is in the confirmed
 //     view of the indexer: not failed;
-//   - the deposit is not seen: pending, so not failed, however long ago it was sent;
-//   - failed only when every input of the deposit is spent by a confirmed transaction other than
-//     the deposit that has no bridge output, so the deposit can never confirm;
+//   - the deposit is not seen: pending, so not failed, however long ago it was sent (with a conflict
+//     source; see above);
+//   - failed when any input of the deposit is spent by a confirmed transaction other than the
+//     deposit that is not a valid bridging replacement, so the deposit can never confirm. This needs
+//     a conflict source; without one the answer is ErrBitcoinFailureDetectionUnavailable, never false;
 //   - an input spent by a confirmed transaction that has a bridge output and a valid SKY payload is a
 //     full-RBF replacement of the deposit that bridges anyway: not failed. The request then lives
 //     under the txid of the replacement, and the link from the old txid to it needs the oracle's
@@ -74,23 +81,21 @@ func (c *OracleStateControllerImpl) hasBitcoinTxFailed(chainID, txHash string) (
 		return false, fmt.Errorf("couldn't fetch indexer tx. err: %w", err)
 	}
 
-	return chain.allInputsSpentWithoutBridge(txid)
+	return chain.anyInputConflicted(txid)
 }
 
-// allInputsSpentWithoutBridge reports whether the deposit can never confirm: it has inputs and
-// every one is spent by a confirmed transaction that has no bridge output.
-func (b *BitcoinChainAPI) allInputsSpentWithoutBridge(txid indexer.Hash) (bool, error) {
+// anyInputConflicted reports whether the deposit can never confirm: one of its inputs is spent by a
+// confirmed transaction that is neither the deposit nor a valid bridging replacement (a bridge output
+// with a valid SKY note). One such input is enough, as a transaction cannot confirm once any input is
+// spent elsewhere. Without a conflict source the question cannot be answered.
+func (b *BitcoinChainAPI) anyInputConflicted(txid indexer.Hash) (bool, error) {
 	if b.Conflicts == nil {
-		return false, nil
+		return false, ErrBitcoinFailureDetectionUnavailable
 	}
 
 	inputs, err := b.Conflicts.DepositInputs(txid)
 	if err != nil {
 		return false, fmt.Errorf("couldn't fetch the deposit inputs. err: %w", err)
-	}
-
-	if len(inputs) == 0 {
-		return false, nil
 	}
 
 	for _, input := range inputs {
@@ -99,17 +104,17 @@ func (b *BitcoinChainAPI) allInputsSpentWithoutBridge(txid indexer.Hash) (bool, 
 			return false, fmt.Errorf("couldn't fetch the spender of %s. err: %w", input, err)
 		}
 
-		// an unspent input, or a spend that is not confirmed yet: the deposit may still confirm
+		// an unspent input, or a spend that is not confirmed yet, does not conflict (yet)
 		if spender == nil || spender.TxID == txid {
-			return false, nil
+			continue
 		}
 
-		if b.bridgesWithNote(spender) {
-			return false, nil
+		if !b.bridgesWithNote(spender) {
+			return true, nil
 		}
 	}
 
-	return true, nil
+	return false, nil
 }
 
 // bridgesWithNote reports whether tx pays a bridge address with a valid SKY note.

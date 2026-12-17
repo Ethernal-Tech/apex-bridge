@@ -162,7 +162,7 @@ func (c *OracleStateControllerImpl) getState(w http.ResponseWriter, r *http.Requ
 }
 
 // @Summary Get transaction failure status
-// @Description Returns whether the transaction failed. On Cardano, EVM and Solana a transaction is considered failed if it is not found on Oracle and if its TTL has expired. On Bitcoin the ttl is ignored: a deposit is failed only when every one of its inputs is spent by a confirmed transaction without a bridge output; a deposit that is not seen is pending, and until a conflict source is configured (follow-up AD-1310) a Bitcoin deposit is never reported as failed; a replacement that pays the bridge with a valid SKY note is not a failure.
+// @Description Returns whether the transaction failed. On Cardano, EVM and Solana a transaction is considered failed if it is not found on Oracle and if its TTL has expired. On Bitcoin the ttl is ignored: a deposit is failed when any one input spent by a confirmed transaction that is not a valid bridging replacement fails it; a deposit that is known to the bridge or confirmed is not failed; and until a conflict source is configured (follow-up AD-1310) any other Bitcoin deposit gets 501 Not Implemented, never false; a replacement that pays the bridge with a valid SKY note is not a failure.
 // @Tags OracleState
 // @Produce json
 // @Param chainId query string true "Source chain ID"
@@ -171,6 +171,7 @@ func (c *OracleStateControllerImpl) getState(w http.ResponseWriter, r *http.Requ
 // @Success 200 {object} response.HasTxFailedResponse "OK - Returns transaction failure status."
 // @Failure 400 {object} response.ErrorResponse "Bad Request – One or more query parameters are missing or invalid, or the transaction could not be retrieved."
 // @Failure 401 {object} response.ErrorResponse "Unauthorized – API key missing or invalid."
+// @Failure 501 {object} response.ErrorResponse "Not Implemented – Bitcoin failure detection is not available yet for a transaction that is neither known to the bridge nor confirmed."
 // @Security ApiKeyAuth
 // @Router /OracleState/GetHasTxFailed [get]
 func (c *OracleStateControllerImpl) getHasTxFailed(w http.ResponseWriter, r *http.Request) {
@@ -217,6 +218,12 @@ func (c *OracleStateControllerImpl) getHasTxFailed(w http.ResponseWriter, r *htt
 	}
 
 	hasFailed, err := c.hasTxFailed(chainID, txHash, ttl)
+	if errors.Is(err, ErrBitcoinFailureDetectionUnavailable) {
+		apiUtils.WriteErrorResponse(w, r, http.StatusNotImplemented, err, c.logger)
+
+		return
+	}
+
 	if err != nil {
 		apiUtils.WriteErrorResponse(
 			w, r, http.StatusBadRequest,

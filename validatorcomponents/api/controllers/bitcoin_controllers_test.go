@@ -186,19 +186,25 @@ func TestGetHasTxFailedBitcoin(t *testing.T) {
 		return &BitcoinChainAPI{DB: store, BridgeScripts: [][]byte{bridgeScript}, Conflicts: src}
 	}
 
-	t.Run("not seen is pending, whatever the ttl", func(t *testing.T) {
+	t.Run("AD-1310: no conflict source, an unknown tx is 501, never false", func(t *testing.T) {
 		t.Parallel()
 
 		failed, code := hasFailed(t, newOracleStateController(nil, chainWith(nil)), depositDisplay)
-		require.Equal(t, http.StatusOK, code)
+		require.Equal(t, http.StatusNotImplemented, code)
 		require.False(t, failed)
 	})
 
-	t.Run("0x prefix is accepted", func(t *testing.T) {
+	t.Run("no conflict source: a known or confirmed tx is still false", func(t *testing.T) {
 		t.Parallel()
 
-		_, code := hasFailed(t, newOracleStateController(nil, chainWith(nil)), "0x"+depositDisplay)
+		states := map[string]*common.BridgingRequestState{btcChain + string(txid[:]): {}}
+		failed, code := hasFailed(t, newOracleStateController(states, chainWith(nil)), depositDisplay)
 		require.Equal(t, http.StatusOK, code)
+		require.False(t, failed)
+
+		failed, code = hasFailed(t, newOracleStateController(nil, chainWith(nil, &indexer.Tx{TxID: txid})), "0x"+depositDisplay)
+		require.Equal(t, http.StatusOK, code)
+		require.False(t, failed)
 	})
 
 	t.Run("a known bridging request is not failed, even when every input is conflicted", func(t *testing.T) {
@@ -221,7 +227,7 @@ func TestGetHasTxFailedBitcoin(t *testing.T) {
 		require.False(t, failed)
 	})
 
-	t.Run("all inputs spent by confirmed txs without a bridge output is failed", func(t *testing.T) {
+	t.Run("every input spent by a conflicting tx is failed", func(t *testing.T) {
 		t.Parallel()
 
 		src := &fakeConflicts{
@@ -233,7 +239,7 @@ func TestGetHasTxFailedBitcoin(t *testing.T) {
 		require.True(t, failed)
 	})
 
-	t.Run("one input still unspent is pending", func(t *testing.T) {
+	t.Run("one conflicting input is enough, the other still unspent", func(t *testing.T) {
 		t.Parallel()
 
 		src := &fakeConflicts{
@@ -242,10 +248,20 @@ func TestGetHasTxFailedBitcoin(t *testing.T) {
 		}
 
 		failed, _ := hasFailed(t, newOracleStateController(nil, chainWith(src)), depositDisplay)
+		require.True(t, failed)
+	})
+
+	t.Run("no input conflicted is pending", func(t *testing.T) {
+		t.Parallel()
+
+		src := &fakeConflicts{inputs: []indexer.Outpoint{in1, in2}}
+
+		failed, code := hasFailed(t, newOracleStateController(nil, chainWith(src)), depositDisplay)
+		require.Equal(t, http.StatusOK, code)
 		require.False(t, failed)
 	})
 
-	t.Run("a spender without a SKY note does not make a replacement", func(t *testing.T) {
+	t.Run("a spender with a bridge output but no SKY note is a conflict", func(t *testing.T) {
 		t.Parallel()
 
 		src := &fakeConflicts{
@@ -268,12 +284,19 @@ func TestGetHasTxFailedBitcoin(t *testing.T) {
 			},
 		}
 		src := &fakeConflicts{
-			inputs:   []indexer.Outpoint{in1, in2},
-			spenders: map[indexer.Outpoint]*indexer.Tx{in1: sweep, in2: replacement},
+			inputs:   []indexer.Outpoint{in2},
+			spenders: map[indexer.Outpoint]*indexer.Tx{in2: replacement},
 		}
 
 		failed, _ := hasFailed(t, newOracleStateController(nil, chainWith(src)), depositDisplay)
 		require.False(t, failed)
+
+		// but a conflicting spend of another input still fails the deposit
+		src.inputs = []indexer.Outpoint{in1, in2}
+		src.spenders[in1] = sweep
+
+		failed, _ = hasFailed(t, newOracleStateController(nil, chainWith(src)), depositDisplay)
+		require.True(t, failed)
 	})
 
 	t.Run("a deposit that spends its own inputs is not conflicted with itself", func(t *testing.T) {
@@ -286,7 +309,7 @@ func TestGetHasTxFailedBitcoin(t *testing.T) {
 		require.False(t, failed)
 	})
 
-	t.Run("an unknown deposit has no inputs: pending", func(t *testing.T) {
+	t.Run("a source that knows no inputs of the tx: pending", func(t *testing.T) {
 		t.Parallel()
 
 		failed, _ := hasFailed(t, newOracleStateController(nil, chainWith(&fakeConflicts{})), depositDisplay)

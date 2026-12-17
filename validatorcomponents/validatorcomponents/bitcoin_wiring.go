@@ -189,8 +189,8 @@ func bitcoinChainsForAPI(
 
 		result[chainID] = &controllers.BitcoinChainAPI{DB: dbs[chainID], BridgeScripts: scripts}
 
-		logger.Info("No conflict source for the bitcoin chain: the API reports a bitcoin deposit that is not "+
-			"confirmed as pending and never as failed", "chainID", chainID)
+		logger.Info("No conflict source for the bitcoin chain: the API answers 501 for a bitcoin deposit that is "+
+			"neither known to the bridge nor confirmed", "chainID", chainID)
 	}
 
 	return result, nil

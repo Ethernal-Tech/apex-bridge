@@ -390,6 +390,12 @@ func TestTelemetryWorkerBitcoinReadsUtxosOnlyWhenTheHeightChanges(t *testing.T) 
 
 	w.executeBitcoin(t.Context())
 	require.Equal(t, 2*first, store.reads)
+
+	// a reorg to another block at the same height
+	store.confirmed = &indexer.BlockPoint{Height: 121, Hash: indexer.Hash{1}}
+
+	w.executeBitcoin(t.Context())
+	require.Equal(t, 3*first, store.reads, "same height, other hash: read again")
 }
 
 // AD-1278: a batch whose destination is a Solana chain moves its requests to SubmittedToDestination.
