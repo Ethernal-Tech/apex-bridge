@@ -763,3 +763,27 @@ func TestBitcoinGenerate_DrainedFeePoolRecoversWithTheFirstTopUp(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, spendsOutpoint(again, want))
 }
+
+// AD-1306 (Codex): the first top-up after a drained pool can be above the rounded tip: the settlement at 61,
+// the top-up at 67 and the tip at 68, which rounds down to 66. H is not below the block of F, so the
+// UTXO set the batch is built from has F: no missing-F alert, no wait for the next rounding window.
+func TestBitcoinGenerate_TopUpAboveTheRoundedTipIsInTheReferenceView(t *testing.T) {
+	t.Parallel()
+
+	s := drainedFeePool(t)
+	topUp := s.topUp(6, 40_000, 67)
+	s.store.tip = 68
+
+	ops := s.opsFor(s.confirmed())
+	logs := captureLogs(ops)
+
+	rounded, err := ops.getRoundedHeight()
+	require.NoError(t, err)
+	require.Equal(t, uint64(66), rounded)
+
+	next, err := btcGenerate(ops, s.env.simpleTxs()[1:], 2)
+	require.NoError(t, err)
+	require.Zero(t, logs.count("must spend is not in the fee UTXO set"), "no missing-F alert")
+	require.True(t, spendsOutpoint(next, topUp))
+	require.Equal(t, uint32(67), next.Tx.LockTime, "H is the block of F")
+}

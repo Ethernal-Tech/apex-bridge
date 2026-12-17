@@ -244,8 +244,16 @@ func (bco *BitcoinChainOperations) GenerateBatchTransaction(
 		return nil, err
 	}
 
-	// H is never below the block that settled the previous batch, or its change would be missing
+	// H is never below the block that settled the previous batch, or its change would be missing, nor below
+	// the block that created the chosen F: after a settlement that drained the fee pool F is the first top-up
+	// after it, which can be above the settlement and above the rounded tip. Every validator picks the same
+	// coin (the first one by height, txid and vout in its confirmed view) and one whose view does not have it
+	// yet waits, so a validator that builds uses the same H and builds the same batch.
 	height := max(rounded, prev.height)
+	if prev.feeChange != nil && prev.feeChange.BlockHeight > 0 {
+		height = max(height, uint64(prev.feeChange.BlockHeight))
+	}
+
 	if height > math.MaxUint32 {
 		return nil, fmt.Errorf("reference height %d is not a block height", height)
 	}
