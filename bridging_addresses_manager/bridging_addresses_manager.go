@@ -3,8 +3,10 @@ package bridgingaddressmanager
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
+	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
 	cardano "github.com/Ethernal-Tech/apex-bridge/cardano"
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/eth"
@@ -63,12 +65,15 @@ func NewBridgingAdressesManager(
 		registeredChainID := registeredChain.Id
 		chainIDStr := chainIDConverter.ToChainIDStr(registeredChainID)
 
-		// Bitcoin wiring, still open: Bitcoin chains are skipped, so GetAllPaymentAddresses and
-		// GetFeeMultisigAddress return nothing for them yet, and the oracles refuse (refund) every
-		// request toward Bitcoin. When the Bitcoin addresses are filled in here they must come from
-		// the same bitcointx.DeriveBridgeScripts result the Bitcoin batcher uses (on-chain validator
-		// keys), with the fee address in canonical lower-case bech32m (the string the batcher
-		// compares a fee receiver with), and a test must assert that equality.
+		if chainIDConverter.IsBitcoinChainID(chainIDStr) && registeredChain.ChainType == common.ChainTypeBitcoin {
+			if err := manager.buildBitcoinAddresses(ctx, registeredChainID, chainIDStr, chainIDConverter,
+				bridgeSmartContract, logger); err != nil {
+				return nil, err
+			}
+
+			continue
+		}
+
 		if !chainIDConverter.IsExistingChainID(chainIDStr) || registeredChain.ChainType != 0 {
 			continue
 		}
@@ -320,4 +325,45 @@ func getBridgingAddressesCount(
 	})
 
 	return count, err
+}
+
+// buildBitcoinAddresses fills in the bridging and the fee address of a Bitcoin chain. They are the
+// ones the Bitcoin batcher derives (bitcointx.DeriveBridgeScripts on the on-chain validator keys,
+// the fee address in canonical lower-case bech32m), so the oracles, the batcher and the API agree.
+// A Bitcoin chain has one bridging address and no stake or custodial address.
+func (b *BridgingAddressesManagerImpl) buildBitcoinAddresses(
+	ctx context.Context,
+	chainID uint8,
+	chainIDStr string,
+	chainIDConverter *common.ChainIDConverter,
+	bridgeSmartContract eth.IBridgeSmartContract,
+	logger hclog.Logger,
+) error {
+	network, ok := chainIDConverter.BitcoinNetworks[chainIDStr]
+	if !ok {
+		return fmt.Errorf("bitcoin chain %s has no valid bitcoinNetwork in the chain ids config", chainIDStr)
+	}
+
+	validatorsData, err := getValidatorsChainData(ctx, bridgeSmartContract, chainIDStr, logger)
+	if err != nil {
+		return fmt.Errorf("error while RetryForever of GetValidatorsChainData for %s. err: %w", chainIDStr, err)
+	}
+
+	scripts, err := bitcointx.DeriveBridgeScripts(validatorsData)
+	if err != nil {
+		return fmt.Errorf("failed to derive the bitcoin bridge scripts for %s. err: %w", chainIDStr, err)
+	}
+
+	bridgeAddr, feeAddr, err := scripts.Addresses(network)
+	if err != nil {
+		return fmt.Errorf("failed to derive the bitcoin addresses for %s. err: %w", chainIDStr, err)
+	}
+
+	b.bridgingPaymentAddresses[chainID] = []string{bridgeAddr}
+	b.feeMultisigAddresses[chainID] = strings.ToLower(feeAddr)
+
+	logger.Debug("Bridging addresses manager initialized for bitcoin chain",
+		"chainID", chainIDStr, "bridge", bridgeAddr, "fee", feeAddr)
+
+	return nil
 }
