@@ -150,7 +150,7 @@ func (p *setUpgradeAuthorityParams) Execute(outputter common.OutputFormatter) (c
 	if p.privateKeyConfig != "" {
 		output, err = p.submitUpgradeAuthorityChange()
 	} else {
-		output, err = common.ExecuteCLICommand("solana", p.buildArgs(p.upgradeAuthorityKeyPath), ".")
+		output, err = common.ExecuteCLICommandByExitCode("solana", p.buildArgs(p.upgradeAuthorityKeyPath), ".")
 	}
 
 	if err != nil {

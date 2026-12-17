@@ -388,7 +388,7 @@ func (p *deployProgramParams) deployProgram(outputter common.OutputFormatter) (s
 		args = append(args, "--program-id", p.programID)
 	}
 
-	output, err := common.ExecuteCLICommand("solana", args, ".")
+	output, err := common.ExecuteCLICommandByExitCode("solana", args, ".")
 	if err != nil {
 		return "", fmt.Errorf("solana program deploy failed: %w", err)
 	}

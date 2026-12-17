@@ -33,8 +33,9 @@ Single test: `go test -tags testenv -race -run TestName ./batcher/batcher/`
 ## Lint rules
 
 `.golangci.yml` (golangci-lint v1 config) enables ruleguard with `gorules/rules.go`. Project
-rules include: no manual `panic(...)`, no `0777`/`os.ModePerm` file modes, and `time.Now()` must be
-`time.Now().UTC()`. New code must pass these.
+rules include: no manual `panic(...)`, no `0777`/`os.ModePerm` file modes, `time.Now()` must be
+`time.Now().UTC()`, and Solana CLI tools (`solana*`, `cargo-build-sbf`, `anchor`) run only through
+`common.ExecuteCLICommandByExitCode` (they write to stderr on success). New code must pass these.
 
 ## Architecture
 
