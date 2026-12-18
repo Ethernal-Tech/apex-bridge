@@ -175,14 +175,10 @@ func NewBitcoinChainOperations(
 
 	// MaxFeeRate of the node client is in sat/vB. It only has to admit every rate the fee reference
 	// can give.
-	client, err := provider.NewBitcoindClient(provider.BitcoindConfig{
-		URL:        cfg.NodeRPC.URL,
-		User:       cfg.NodeRPC.User,
-		Password:   cfg.NodeRPC.Password,
-		CookieFile: cfg.NodeRPC.CookieFile,
-		Network:    network,
-		MaxFeeRate: provider.FeeRate(float64(cfg.FeeRate.MaxFeeRateSatPerKvB) / 1000), //nolint:mnd
-	})
+	nodeCfg := cfg.NodeRPC.ProviderConfig(network)
+	nodeCfg.MaxFeeRate = provider.FeeRate(float64(cfg.FeeRate.MaxFeeRateSatPerKvB) / 1000) //nolint:mnd
+
+	client, err := provider.NewBitcoindClient(nodeCfg)
 	if err != nil {
 		return nil, fmt.Errorf("bitcoin node client: %w", err)
 	}

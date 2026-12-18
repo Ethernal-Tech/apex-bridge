@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
+	btccommon "github.com/Ethernal-Tech/bitcoin-infrastructure/common"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/provider"
 	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -352,4 +354,29 @@ func TestFeeRateRelayFeeLowerBound(t *testing.T) {
 	f = valid
 	f.IncrementalRelayFeeSatPerKvB = 0
 	require.ErrorContains(t, f.validate(), "incrementalRelayFeeSatPerKvB")
+}
+
+// AD-1278: every NodeRPC setting reaches the bitcoind client config, AllowInsecureHTTP included.
+func TestNodeRPCProviderConfig(t *testing.T) {
+	t.Parallel()
+
+	n := NodeRPC{URL: "http://10.0.0.5:8332", User: "u", Password: "p", CookieFile: "c", AllowInsecureHTTP: true}
+	cfg := n.ProviderConfig(btccommon.NetworkRegtest)
+
+	require.Equal(t, n.URL, cfg.URL)
+	require.Equal(t, "u", cfg.User)
+	require.Equal(t, "p", cfg.Password)
+	require.Equal(t, "c", cfg.CookieFile)
+	require.True(t, cfg.AllowInsecureHTTP)
+	require.Equal(t, btccommon.NetworkRegtest, cfg.Network)
+
+	// and the provider accepts an authenticated http node on a private network only with the flag
+	n.CookieFile = ""
+
+	_, err := provider.NewBitcoindClient(n.ProviderConfig(btccommon.NetworkRegtest))
+	require.NoError(t, err)
+
+	n.AllowInsecureHTTP = false
+	_, err = provider.NewBitcoindClient(n.ProviderConfig(btccommon.NetworkRegtest))
+	require.Error(t, err)
 }

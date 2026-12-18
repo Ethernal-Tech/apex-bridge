@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"time"
 
 	api "github.com/Ethernal-Tech/apex-bridge/api"
@@ -18,6 +19,7 @@ import (
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/eth"
 	ethtxhelper "github.com/Ethernal-Tech/apex-bridge/eth/txhelper"
+	bitcoinOracle "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/oracle"
 	cardanoOracleCore "github.com/Ethernal-Tech/apex-bridge/oracle_cardano/core"
 	cardanoOracle "github.com/Ethernal-Tech/apex-bridge/oracle_cardano/oracle"
 	oracleCommonBridge "github.com/Ethernal-Tech/apex-bridge/oracle_common/bridge"
@@ -33,6 +35,7 @@ import (
 	"github.com/Ethernal-Tech/apex-bridge/validatorcomponents/core"
 	databaseaccess "github.com/Ethernal-Tech/apex-bridge/validatorcomponents/database_access"
 	relayerDbAccess "github.com/Ethernal-Tech/apex-bridge/validatorcomponents/database_access/relayer_imitator"
+	btcIndexer "github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
 	eventTrackerStore "github.com/Ethernal-Tech/blockchain-event-tracker/store"
 	"github.com/Ethernal-Tech/cardano-infrastructure/indexer"
 	indexerDb "github.com/Ethernal-Tech/cardano-infrastructure/indexer/db"
@@ -45,18 +48,26 @@ import (
 const (
 	MainComponentName            = "validatorcomponents"
 	RelayerImitatorComponentName = "relayerimitator"
+
+	telemetryCloseTimeout = 10 * time.Second
 )
 
 type ValidatorComponentsImpl struct {
-	ctx                          context.Context
+	ctx context.Context
+	// cancel stops what runs on ctx, a context the components own (derived from the caller's)
+	cancel context.CancelFunc
+	// workers tracks the goroutines Start launched that read the databases
+	workers                      sync.WaitGroup
 	shouldRunAPI                 bool
 	oracleDB                     *bbolt.DB
 	db                           core.Database
 	cardanoIndexerDbs            map[string]indexer.Database
 	solanaIndexerDbs             map[string]solanaStore.StorageHandler
+	bitcoinIndexerDbs            bitcoinIndexerDbs
 	oracle                       *cardanoOracle.OracleImpl
 	ethOracle                    *ethOracle.OracleImpl
 	solanaOracle                 *solanaOracle.OracleImpl
+	bitcoinOracle                *bitcoinOracle.OracleImpl
 	batcherManager               batcherCore.BatcherManager
 	relayerImitator              core.RelayerImitator
 	api                          apiCore.API
@@ -75,6 +86,17 @@ func NewValidatorComponents(
 	shouldRunAPI bool,
 	logger hclog.Logger,
 ) (*ValidatorComponentsImpl, error) {
+	// the components run on a context of their own: Dispose cancels it, so nothing keeps reading the
+	// databases it closes, whether or not the caller ever cancels theirs
+	ctx, cancel := context.WithCancel(ctx)
+	created := false
+
+	defer func() {
+		if !created {
+			cancel()
+		}
+	}()
+
 	db, err := databaseaccess.NewDatabase(filepath.Join(appConfig.Settings.DbsPath, MainComponentName+".db"))
 	if err != nil {
 		return nil, fmt.Errorf("failed to open validator components database: %w", err)
@@ -178,6 +200,7 @@ func NewValidatorComponents(
 	bridgingAddressesManager, err := bam.NewBridgingAdressesManager(
 		ctx,
 		appConfig.CardanoChains,
+		appConfig.BitcoinChains,
 		appConfig.ChainIDConverter,
 		bridgeSmartContract,
 		logger,
@@ -239,13 +262,29 @@ func NewValidatorComponents(
 		}
 	}
 
+	btc, err := buildBitcoinComponents(
+		appConfig.Settings.DbsPath, appConfig, oracleConfig, batcherConfig, typeRegister,
+		func(dbs map[string]btcIndexer.Database) (*bitcoinOracle.OracleImpl, error) {
+			bitcoinBridgeSubmitter := oracleCommonBridge.NewBridgeSubmitter(
+				ctx, oracleBridgeSmartContract, logger.Named("bridge_submitter_bitcoin"))
+
+			return bitcoinOracle.NewBitcoinOracle(
+				ctx, oracleDB, typeRegister, oracleConfig, cardanoChainInfos, oracleBridgeSmartContract,
+				bitcoinBridgeSubmitter, logger.Named("oracle_bitcoin"), dbs, bridgingRequestStateManager)
+		}, logger)
+	if err != nil {
+		return nil, err
+	}
+
+	btcIndexerDbs, bitcoinOracleObj := btc.dbs, btc.oracle
+
 	logger.Info("Batcher configuration info", "address", wallet.GetAddress(), "bridge", appConfig.Bridge.NodeURL,
 		"contract", appConfig.Bridge.SmartContractAddress, "dynamicTx", appConfig.Bridge.DynamicTx)
 
 	batcherManager, err := batchermanager.NewBatcherManager(
 		ctx, batcherConfig, secretsManager, bridgeSmartContract,
 		cardanoIndexerDbs, ethIndexerDbs, solanaIndexerDbs,
-		nil, // Bitcoin indexer DBs: wired together with the Bitcoin oracle (touchpoint D6)
+		btc.batcherDbs,
 		bridgingRequestStateManager, bridgingAddressesManager,
 		bridgingAddressesCoordinator, logger.Named("batcher"))
 	if err != nil {
@@ -260,18 +299,28 @@ func NewValidatorComponents(
 
 	var apiObj *api.APIImpl
 
+	btcBaseRates, failedBaseRates := bitcoinBaseRates(oracleConfig.BitcoinChains, btcIndexerDbs)
+	for chainID, err := range failedBaseRates {
+		logger.Warn("No base rate metric for the bitcoin chain", "chain", chainID, "err", err)
+	}
+
 	if shouldRunAPI {
 		apiLogger, err := utils.NewAPILogger(appConfig)
 		if err != nil {
 			return nil, err
 		}
 
+		bitcoinChainsAPI, err := bitcoinChainsForAPI(oracleConfig, btcIndexerDbs, apiLogger.Named("bitcoin"))
+		if err != nil {
+			return nil, fmt.Errorf("failed to prepare the bitcoin chains for the api: %w", err)
+		}
+
 		apiControllers := []apiCore.APIController{
 			controllers.NewBridgingRequestStateController(
-				bridgingRequestStateManager, apiLogger.Named("bridging_request_state_controller")),
+				bridgingRequestStateManager, appConfig.ChainIDConverter, apiLogger.Named("bridging_request_state_controller")),
 			controllers.NewOracleStateController(
 				appConfig, bridgingRequestStateManager, cardanoIndexerDbs, ethIndexerDbs, solanaIndexerDbs,
-				getAddressesMap(oracleConfig), apiLogger.Named("oracle_state")),
+				bitcoinChainsAPI, getAddressesMap(oracleConfig), apiLogger.Named("oracle_state")),
 			controllers.NewSettingsController(appConfig, apiLogger.Named("settings_controller")),
 			controllers.NewBridgingAddressController(
 				bridgingAddressesCoordinator, bridgingAddressesManager,
@@ -284,22 +333,28 @@ func NewValidatorComponents(
 		}
 	}
 
+	created = true
+
 	return &ValidatorComponentsImpl{
 		ctx:               ctx,
+		cancel:            cancel,
 		shouldRunAPI:      shouldRunAPI,
 		oracleDB:          oracleDB,
 		db:                db,
 		cardanoIndexerDbs: cardanoIndexerDbs,
 		solanaIndexerDbs:  solanaIndexerDbs,
+		bitcoinIndexerDbs: btcIndexerDbs,
 		oracle:            cardanoOracleObj,
 		ethOracle:         ethOracleObj,
 		solanaOracle:      solanaOracleObj,
+		bitcoinOracle:     bitcoinOracleObj,
 		batcherManager:    batcherManager,
 		relayerImitator:   relayerImitator,
 		api:               apiObj,
 		telemetry:         telemetry.NewTelemetry(appConfig.Telemetry, logger.Named("telemetry")),
 		telemetryWorker: NewTelemetryWorker(
-			ethHelper, cardanoIndexerDbs, ethIndexerDbs, solanaIndexerDbs, oracleConfig,
+			ethHelper, cardanoIndexerDbs, ethIndexerDbs, solanaIndexerDbs,
+			btcIndexerDbs.forTelemetry(), btcBaseRates, oracleConfig,
 			appConfig.Telemetry.PullTime, logger.Named("telemetry_worker")),
 		logger:                       logger,
 		bridgingAddressesManager:     bridgingAddressesManager,
@@ -329,20 +384,27 @@ func (v *ValidatorComponentsImpl) Start() error {
 		}
 	}
 
+	if v.bitcoinOracle != nil {
+		err = v.bitcoinOracle.Start()
+		if err != nil {
+			return fmt.Errorf("failed to start oracle_bitcoin. error: %w", err)
+		}
+	}
+
 	v.batcherManager.Start()
 
 	if v.shouldRunAPI {
-		go v.api.Start()
+		v.goWorker(v.api.Start)
 	}
 
-	go v.relayerImitator.Start(v.ctx)
+	v.goWorker(func() { v.relayerImitator.Start(v.ctx) })
 
 	if v.telemetry.IsEnabled() {
 		if err := v.telemetry.Start(); err != nil {
 			return fmt.Errorf("failed to start telemetry. error: %w", err)
 		}
 
-		go v.telemetryWorker.Start(v.ctx)
+		v.goWorker(func() { v.telemetryWorker.Start(v.ctx) })
 	}
 
 	v.logger.Debug("Started ValidatorComponents")
@@ -350,10 +412,44 @@ func (v *ValidatorComponentsImpl) Start() error {
 	return nil
 }
 
+// goWorker runs a component that reads the databases on its own goroutine, tracked by workers.
+func (v *ValidatorComponentsImpl) goWorker(run func()) {
+	v.workers.Add(1)
+
+	go func() {
+		defer v.workers.Done()
+
+		run()
+	}()
+}
+
+// stopConsumers cancels the context of the components and returns once the consumers of the databases
+// that are not oracles (the API, the batchers, the relayer imitator and the telemetry worker) have
+// stopped, so the databases can be closed. The oracles are disposed by Dispose itself.
+func (v *ValidatorComponentsImpl) stopConsumers() []error {
+	errs := make([]error, 0)
+
+	if v.cancel != nil {
+		v.cancel()
+	}
+
+	if v.shouldRunAPI {
+		if err := v.api.Dispose(); err != nil {
+			v.logger.Error("error while disposing api", "err", err)
+			errs = append(errs, fmt.Errorf("error while disposing api. err: %w", err))
+		}
+	}
+
+	v.workers.Wait()
+	v.batcherManager.Wait()
+
+	return errs
+}
+
 func (v *ValidatorComponentsImpl) Dispose() error {
 	v.logger.Info("Disposing ValidatorComponents")
 
-	errs := make([]error, 0)
+	errs := v.stopConsumers()
 
 	for _, indexerDB := range v.cardanoIndexerDbs {
 		err := indexerDB.Close()
@@ -390,17 +486,24 @@ func (v *ValidatorComponentsImpl) Dispose() error {
 		}
 	}
 
+	// the Bitcoin oracle's Dispose returns once nothing of it uses its databases any more; the
+	// Bitcoin indexer databases are closed only after the API (which reads them) is disposed below
+	if v.bitcoinOracle != nil {
+		if err := v.bitcoinOracle.Dispose(); err != nil {
+			v.logger.Error("error while disposing oracle_bitcoin", "err", err)
+			errs = append(errs, fmt.Errorf("error while disposing oracle_bitcoin. err: %w", err))
+		}
+	}
+
 	err := v.oracleDB.Close()
 	if err != nil {
 		v.logger.Error("Failed to close oracle db", "err", err)
 		errs = append(errs, fmt.Errorf("failed to close oracle db. err %w", err))
 	}
 
-	if v.shouldRunAPI {
-		if err := v.api.Dispose(); err != nil {
-			v.logger.Error("error while disposing api", "err", err)
-			errs = append(errs, fmt.Errorf("error while disposing api. err: %w", err))
-		}
+	if err := v.bitcoinIndexerDbs.close(); err != nil {
+		v.logger.Error("Failed to close bitcoin indexer dbs", "err", err)
+		errs = append(errs, err)
 	}
 
 	if err := v.db.Close(); err != nil {
@@ -408,7 +511,11 @@ func (v *ValidatorComponentsImpl) Dispose() error {
 		errs = append(errs, fmt.Errorf("failed to close validatorcomponents db. err: %w", err))
 	}
 
-	if err := v.telemetry.Close(v.ctx); err != nil {
+	// v.ctx is cancelled by now, which would make the server shutdown give up at once
+	closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(v.ctx), telemetryCloseTimeout)
+	defer closeCancel()
+
+	if err := v.telemetry.Close(closeCtx); err != nil {
 		v.logger.Error("Failed to close telemetry", "err", err)
 		errs = append(errs, fmt.Errorf("failed to close telemetry. err: %w", err))
 	}

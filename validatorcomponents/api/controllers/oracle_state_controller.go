@@ -30,6 +30,7 @@ type OracleStateControllerImpl struct {
 	cardanoIndexerDBs           map[string]indexer.Database
 	ethIndexerDBs               map[string]eventTrackerStore.EventTrackerStore
 	solanaIndexerDBs            map[string]solanaTrackerStore.StorageHandler
+	bitcoinChains               map[string]*BitcoinChainAPI
 	adressesMap                 map[string][]string
 	logger                      hclog.Logger
 }
@@ -42,6 +43,7 @@ func NewOracleStateController(
 	cardanoIndexerDBs map[string]indexer.Database,
 	ethIndexerDBs map[string]eventTrackerStore.EventTrackerStore,
 	solanaIndexerDBs map[string]solanaTrackerStore.StorageHandler,
+	bitcoinChains map[string]*BitcoinChainAPI,
 	adressesMap map[string][]string,
 	logger hclog.Logger,
 ) *OracleStateControllerImpl {
@@ -51,6 +53,7 @@ func NewOracleStateController(
 		cardanoIndexerDBs:           cardanoIndexerDBs,
 		ethIndexerDBs:               ethIndexerDBs,
 		solanaIndexerDBs:            solanaIndexerDBs,
+		bitcoinChains:               bitcoinChains,
 		adressesMap:                 adressesMap,
 		logger:                      logger,
 	}
@@ -159,7 +162,7 @@ func (c *OracleStateControllerImpl) getState(w http.ResponseWriter, r *http.Requ
 }
 
 // @Summary Get transaction failure status
-// @Description Returns whether the transaction failed. A transaction is considered failed if it is not found on Oracle and if its TTL has expired.
+// @Description Returns whether the transaction failed. On Cardano, EVM and Solana a transaction is considered failed if it is not found on Oracle and if its TTL has expired. On Bitcoin the ttl is ignored: a deposit is failed when any one input spent by a confirmed transaction that is not a valid bridging replacement fails it; a deposit that is known to the bridge or confirmed is not failed; and until a conflict source is configured (follow-up AD-1310) any other Bitcoin deposit gets 501 Not Implemented, never false; a replacement that pays the bridge with a valid SKY note is not a failure.
 // @Tags OracleState
 // @Produce json
 // @Param chainId query string true "Source chain ID"
@@ -168,6 +171,7 @@ func (c *OracleStateControllerImpl) getState(w http.ResponseWriter, r *http.Requ
 // @Success 200 {object} response.HasTxFailedResponse "OK - Returns transaction failure status."
 // @Failure 400 {object} response.ErrorResponse "Bad Request – One or more query parameters are missing or invalid, or the transaction could not be retrieved."
 // @Failure 401 {object} response.ErrorResponse "Unauthorized – API key missing or invalid."
+// @Failure 501 {object} response.ErrorResponse "Not Implemented – Bitcoin failure detection is not available yet for a transaction that is neither known to the bridge nor confirmed."
 // @Security ApiKeyAuth
 // @Router /OracleState/GetHasTxFailed [get]
 func (c *OracleStateControllerImpl) getHasTxFailed(w http.ResponseWriter, r *http.Request) {
@@ -214,6 +218,12 @@ func (c *OracleStateControllerImpl) getHasTxFailed(w http.ResponseWriter, r *htt
 	}
 
 	hasFailed, err := c.hasTxFailed(chainID, txHash, ttl)
+	if errors.Is(err, ErrBitcoinFailureDetectionUnavailable) {
+		apiUtils.WriteErrorResponse(w, r, http.StatusNotImplemented, err, c.logger)
+
+		return
+	}
+
 	if err != nil {
 		apiUtils.WriteErrorResponse(
 			w, r, http.StatusBadRequest,
@@ -228,9 +238,14 @@ func (c *OracleStateControllerImpl) getHasTxFailed(w http.ResponseWriter, r *htt
 func (c *OracleStateControllerImpl) hasTxFailed(
 	chainID string, txHash string, ttl *big.Int,
 ) (bool, error) {
-	cardanoConfig, ethConfig, solanaConfig := vcUtils.GetChainConfig(c.appConfig, chainID)
-	if cardanoConfig == nil && ethConfig == nil && solanaConfig == nil {
+	cardanoConfig, ethConfig, solanaConfig, bitcoinConfig := vcUtils.GetChainConfig(c.appConfig, chainID)
+	if cardanoConfig == nil && ethConfig == nil && solanaConfig == nil && bitcoinConfig == nil {
 		return true, fmt.Errorf("invalid chainID: %s", chainID)
+	}
+
+	if bitcoinConfig != nil {
+		// the ttl is not used: a Bitcoin deposit has no expiry, it is failed only by a confirmed conflict
+		return c.hasBitcoinTxFailed(chainID, txHash)
 	}
 
 	findTxFunc := c.findCardanoTx

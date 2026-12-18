@@ -40,6 +40,8 @@ type BatchSignatures struct {
 
 type BatcherManager interface {
 	Start()
+	// Wait returns once every batcher has returned; they stop when the context of the manager is done
+	Wait()
 }
 
 type Batcher interface {

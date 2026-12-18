@@ -85,7 +85,15 @@ func (c *BridgingAddressControllerImpl) getBridgingAddressToBridgeTo(w http.Resp
 	chainIDStr := chainIDArr[0]
 	chainID := c.chainIDConverter.ToChainIDNum(chainIDStr)
 
-	bridgingAddress, err := c.bridgingAddressesCoordinator.GetAddressToBridgeTo(chainID, containsNativeTokens)
+	var bridgingAddress common.AddressAndAmount
+
+	if c.chainIDConverter.IsBitcoinChainID(chainIDStr) {
+		// a Bitcoin chain has one bridging address, the bech32m one of the validators' bridge script
+		bridgingAddress, err = c.getBitcoinBridgingAddress(chainID)
+	} else {
+		bridgingAddress, err = c.bridgingAddressesCoordinator.GetAddressToBridgeTo(chainID, containsNativeTokens)
+	}
+
 	if err != nil {
 		apiUtils.WriteErrorResponse(
 			w, r, http.StatusBadRequest,
@@ -96,6 +104,17 @@ func (c *BridgingAddressControllerImpl) getBridgingAddressToBridgeTo(w http.Resp
 
 	apiUtils.WriteResponse(w, r, http.StatusOK, response.NewBridgingAddressResponse(
 		chainIDStr, bridgingAddress), c.logger)
+}
+
+func (c *BridgingAddressControllerImpl) getBitcoinBridgingAddress(
+	chainID common.ChainIDNum,
+) (common.AddressAndAmount, error) {
+	addresses := c.bridgingAddressManager.GetAllPaymentAddresses(chainID)
+	if len(addresses) == 0 {
+		return common.AddressAndAmount{}, errors.New("no bridging address for the bitcoin chain")
+	}
+
+	return common.AddressAndAmount{Address: addresses[0], AddressIndex: 0}, nil
 }
 
 func (c *BridgingAddressControllerImpl) getAllBridgingAddresses(w http.ResponseWriter, r *http.Request) {
@@ -118,6 +137,8 @@ func (c *BridgingAddressControllerImpl) getAllBridgingAddresses(w http.ResponseW
 
 	switch {
 	case c.chainIDConverter.IsCardanoChainID(chainIDStr):
+		bridgingAddresses = c.bridgingAddressManager.GetAllPaymentAddresses(chainID)
+	case c.chainIDConverter.IsBitcoinChainID(chainIDStr):
 		bridgingAddresses = c.bridgingAddressManager.GetAllPaymentAddresses(chainID)
 	case c.chainIDConverter.IsEVMChainID(chainIDStr):
 		if cfg, ok := c.oracleConfig.EthChains[chainIDStr]; ok {

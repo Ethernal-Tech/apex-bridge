@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	btccommon "github.com/Ethernal-Tech/bitcoin-infrastructure/common"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/provider"
 	btcwallet "github.com/Ethernal-Tech/bitcoin-infrastructure/wallet"
 
 	"github.com/Ethernal-Tech/apex-bridge/common"
@@ -151,6 +152,21 @@ type NodeRPC struct {
 	// path can read them: set it only for a node on a trusted private network, and prefer https.
 	// Without it such an endpoint is refused. LOCAL.
 	AllowInsecureHTTP bool `json:"allowInsecureHttp,omitempty"`
+}
+
+// ProviderConfig is the bitcoind client config of the endpoint, with every setting of NodeRPC carried
+// over (the credentials, the cookie file and the AllowInsecureHTTP opt-in). The caller sets what is
+// its own (the logger, the fee rate cap). Every component that builds a bitcoind client uses it, so a
+// setting cannot be left out in one of them.
+func (n NodeRPC) ProviderConfig(network btccommon.Network) provider.BitcoindConfig {
+	return provider.BitcoindConfig{
+		URL:               n.URL,
+		User:              n.User,
+		Password:          n.Password,
+		CookieFile:        n.CookieFile,
+		AllowInsecureHTTP: n.AllowInsecureHTTP,
+		Network:           network,
+	}
 }
 
 func (n NodeRPC) String() string {
