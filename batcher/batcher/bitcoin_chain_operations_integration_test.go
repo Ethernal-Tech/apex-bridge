@@ -357,6 +357,69 @@ func TestIntegrationBitcoinBatchAcceptedByNode(t *testing.T) {
 	require.Equal(t, next.TxHash, nextSigned.TxHash().String())
 }
 
+// AD-1306: the chain settles batch 1 with a version of it signed by the fee keys that pays other receivers
+// (a foreign spend of F, the oracle fails the batch). The batcher recovers: batch 2 is built by every
+// validator the same way, spends the oldest fee coin as of the settlement (not the fee change of the foreign
+// tx), and the node accepts it.
+func TestIntegrationBitcoinBatchAfterForeignSettlement(t *testing.T) {
+	f := newRegtestFixture(t, 0, []int64{1_000_000, 1_000_000, 1_000_000, 1_000_000})
+
+	recorded := []eth.ConfirmedTransaction{
+		btcTx(1, common.BridgingConfirmedTxType, btcRecv(f.node.NewAddress(t), 300_000)),
+	}
+	other := []eth.ConfirmedTransaction{
+		btcTx(7, common.BridgingConfirmedTxType, btcRecv(f.node.NewAddress(t), 250_000)),
+	}
+	next := []eth.ConfirmedTransaction{
+		btcTx(2, common.BridgingConfirmedTxType, btcRecv(f.node.NewAddress(t), 150_000)),
+	}
+
+	// what Blade confirmed, and what the chain mines instead: the same required fee input F, other receivers
+	first, _, _, _ := f.round(nil, recorded, 1) //nolint:dogsled
+	foreign, _, foreignSigned, _ := f.round(nil, other, 1)
+	require.NotEqual(t, first.TxHash, foreign.TxHash)
+
+	height := f.confirm(foreignSigned, foreign.TxHash)
+
+	// the coins of the fee address as of the settlement: the change of the foreign tx and the one it left
+	utxos, err := f.db.GetUTXOsByAddress(f.feeAd, height)
+	require.NoError(t, err)
+
+	var left *wire.OutPoint
+
+	for _, u := range utxos {
+		if u.TxID != foreignSigned.TxHash() {
+			left = &wire.OutPoint{Hash: u.TxID, Index: u.Vout}
+		}
+	}
+
+	require.NotNil(t, left, "a fee coin the foreign tx did not spend")
+
+	_, nextBatch, nextSigned, _ := f.round(&eth.ConfirmedBatch{ID: 1, RawTransaction: first.TxRaw}, next, 2)
+	require.True(t, spendsOutpoint(nextBatch, *left), "batch 2 spends the oldest fee coin as of the settlement")
+
+	change := f.feeChangeOf(foreignSigned)
+	require.False(t, spendsOutpoint(nextBatch, change) && !spendsOutpoint(nextBatch, *left),
+		"the fee change of a foreign spend is not F")
+
+	accept := testMempoolAccept(t, f.node, nextSigned)
+	require.True(t, accept.Allowed, "batch 2 after the foreign settlement: %s", accept.RejectReason)
+}
+
+func (f *regtestFixture) feeChangeOf(tx *wire.MsgTx) wire.OutPoint {
+	f.t.Helper()
+
+	for i, out := range tx.TxOut {
+		if bytes.Equal(out.PkScript, f.scripts.Fee.PkScript()) {
+			return wire.OutPoint{Hash: tx.TxHash(), Index: uint32(i)}
+		}
+	}
+
+	require.FailNow(f.t, "no fee output")
+
+	return wire.OutPoint{}
+}
+
 // A payout that needs more coins than one batch may spend is preceded by a consolidation batch: it
 // merges the largest bridging coins into one, the node accepts it like any batch (b, and cancel_b after
 // its lock time), and once it has confirmed the payout is built over the merged coin.

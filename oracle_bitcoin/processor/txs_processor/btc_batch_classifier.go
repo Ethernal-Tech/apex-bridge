@@ -4,11 +4,13 @@ import (
 	"errors"
 	"fmt"
 
+	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
 	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	"github.com/Ethernal-Tech/apex-bridge/telemetry"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/wallet"
 )
 
 // The batch part of the classifier: which confirmed tx settles which batch (batch_settlement.go has
@@ -270,7 +272,12 @@ func (c *classifier) required(b *inFlightBatch) error {
 		lookup = c.r.txLookup
 	}
 
-	f, err := requiredFeeInput(b.batch, b.id, lookup)
+	prev, err := c.previousSettlement(b)
+	if err != nil {
+		return err
+	}
+
+	f, err := bitcointx.RequiredFeeInput(b.batch, b.id, lookup, prev)
 	if err != nil {
 		return err
 	}
@@ -285,10 +292,46 @@ func (c *classifier) required(b *inFlightBatch) error {
 	return nil
 }
 
+// previousSettlement is the record of batch b.id-1 and the tx the oracle settled it with, which the choice
+// of F of b depends on (see bitcointx.RequiredFeeInput). It is read from the oracle's own database, so it
+// is the same after a restart; nil when b is batch 1 or there is none (the batch was settled before the
+// oracle kept the record, or its settling tx is not in the indexer store): F is then unknown, which defers
+// a spend of a fee input of b.
+func (c *classifier) previousSettlement(b *inFlightBatch) (*bitcointx.PreviousSettlement, error) {
+	if b.id <= 1 || c.r.txLookup == nil {
+		return nil, nil
+	}
+
+	settled, err := c.r.db.GetSettledBatch(c.chainID, b.id-1)
+	if err != nil {
+		return nil, fmt.Errorf("get the settlement of batch %d: %w", b.id-1, err)
+	}
+
+	if settled == nil || len(settled.Expected.Record) == 0 {
+		return nil, nil
+	}
+
+	record, err := wallet.DecodeBatch(settled.Expected.Record)
+	if err != nil {
+		return nil, fmt.Errorf("record of batch %d: %w", b.id-1, err)
+	}
+
+	tx, err := c.r.txLookup.GetTx(settled.Processed.TxID)
+	if errors.Is(err, indexer.ErrNotFound) {
+		return nil, nil
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("settling tx of batch %d: %w", b.id-1, err)
+	}
+
+	return &bitcointx.PreviousSettlement{Batch: record, Tx: tx}, nil
+}
+
 // kindOf classifies tx against b. A batch stored without its record is matched by txid and tag.
 func (c *classifier) kindOf(tx *indexer.Tx, b *inFlightBatch) (settlement, error) {
 	if b.batch == nil {
-		if tx.TxID == b.expected.Hash && readTags(tx).onlyBatch(b.id) {
+		if tx.TxID == b.expected.Hash && readTags(tx).OnlyBatch(b.id) {
 			return settledExecuted, nil
 		}
 
@@ -316,7 +359,7 @@ func (c *classifier) settle(
 
 	if b.batch == nil && kind != settledExecuted {
 		// an expected tx without its record: the txid is the batch's, the tag is another id
-		c.batchMismatch(txHash, readTags(tx).first(), "an expected batch has the same txid and another batch id")
+		c.batchMismatch(txHash, readTags(tx).First(), "an expected batch has the same txid and another batch id")
 
 		return btcTx, outcomeIgnored, nil
 	}
@@ -412,7 +455,7 @@ func (c *classifier) classifyControlledSpend(
 
 	tags := readTags(tx)
 
-	if !tags.any() {
+	if !tags.Any() {
 		if spendsBridge {
 			c.unknownSpend(tx, txHash, false, 0)
 
@@ -428,7 +471,7 @@ func (c *classifier) classifyControlledSpend(
 		return btcTx, outcomeIgnored, nil
 	}
 
-	batchID, isCancel, ok := tags.single()
+	batchID, isCancel, ok := tags.Single()
 	if !ok {
 		c.tagMismatch(txHash, tags, "more than one batch or cancel tag")
 
@@ -655,7 +698,7 @@ func (c *classifier) tagMismatch(txHash string, tags txTags, reason string) {
 	c.alert(true, telemetry.BitcoinAlertBatchTagMismatch,
 		"a spend of bridge or fee UTXOs carries a batch or cancel tag but settles no in-flight batch, "+
 			"nothing is claimed",
-		"txHash", txHash, "batchTags", tags.batch, "cancelTags", tags.cancel, "reason", reason)
+		"txHash", txHash, "batchTags", tags.Batch, "cancelTags", tags.Cancel, "reason", reason)
 }
 
 // doubleSettlement is the alert for a second, different settlement of one batch. On one chain the

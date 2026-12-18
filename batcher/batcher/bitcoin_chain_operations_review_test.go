@@ -178,6 +178,11 @@ func TestBitcoinGenerate_UnexpectedSettlementIsCritical(t *testing.T) {
 	foreign := func(env *btcEnv, store *fakeBtcStore, first *btcwallet.Batch, tag []byte, payRecorded, other bool) {
 		tx := wire.NewMsgTx(2)
 		tx.AddTxIn(wire.NewTxIn(&first.Tx.TxIn[len(first.Tx.TxIn)-1].PreviousOutPoint, nil, nil))
+
+		if _, isBatchTag := txbuilder.ParseBatchTag(tag); isBatchTag { // a version pays from bridge coins
+			tx.AddTxIn(wire.NewTxIn(&first.Tx.TxIn[0].PreviousOutPoint, nil, nil))
+		}
+
 		tx.AddTxOut(wire.NewTxOut(50_000, env.scripts.Fee.PkScript()))
 
 		if payRecorded {
@@ -199,6 +204,7 @@ func TestBitcoinGenerate_UnexpectedSettlementIsCritical(t *testing.T) {
 		}
 
 		if tag != nil {
+			tx.AddTxOut(wire.NewTxOut(txbuilder.AnchorValue, txbuilder.AnchorScript()))
 			tx.AddTxOut(wire.NewTxOut(0, tag))
 		}
 
@@ -209,19 +215,20 @@ func TestBitcoinGenerate_UnexpectedSettlementIsCritical(t *testing.T) {
 		tag   []byte
 		pays  bool // it pays the receivers of the recorded b
 		other bool // it pays another receiver, instead of or in addition
-		ok    bool
+		ok    bool // the oracle settles it, so batching goes on
+		alert bool // ... after the CRITICAL ALERT of a settlement the batcher did not build
 	}{
-		"no tag":                         {nil, true, false, false},
-		"another id":                     {txbuilder.BatchTagScript(7), true, false, false},
-		"a cancel of 7":                  {txbuilder.CancelTagScript(7), false, false, false},
-		"tag of batch 1, same receivers": {txbuilder.BatchTagScript(1), true, false, true},
+		"no tag, same receivers (executed)":     {nil, true, false, true, true},
+		"another id, same receivers (executed)": {txbuilder.BatchTagScript(7), true, false, true, true},
+		"a cancel of 7, no receivers (foreign)": {txbuilder.CancelTagScript(7), false, false, true, true},
+		"tag of batch 1, same receivers":        {txbuilder.BatchTagScript(1), true, false, true, false},
 		// AD-1273 (security review): the tag alone is not enough, a transaction that copies it but
 		// pays other receivers is not a version of the batch Blade confirmed
-		"tag of batch 1, other receivers":                         {txbuilder.BatchTagScript(1), false, true, false},
-		"grown set: a version with an extra receiver (hard stop)": {txbuilder.BatchTagScript(1), true, true, false},
-		"consolidation version of a payout record (hard stop)":    {txbuilder.BatchTagScript(1), false, false, false},
-		"cancel tag of 1, no receivers":                           {txbuilder.CancelTagScript(1), false, false, true},
-		"cancel tag of 1 that pays someone":                       {txbuilder.CancelTagScript(1), false, true, false},
+		"tag of batch 1, other receivers (foreign)":                                {txbuilder.BatchTagScript(1), false, true, true, true},
+		"grown set: a version with an extra receiver, partial overlap (hard stop)": {txbuilder.BatchTagScript(1), true, true, false, false},
+		"consolidation version of a payout record (foreign)":                       {txbuilder.BatchTagScript(1), false, false, true, true},
+		"cancel tag of 1, no receivers":                                            {txbuilder.CancelTagScript(1), false, false, true, false},
+		"cancel tag of 1 that pays someone (foreign)":                              {txbuilder.CancelTagScript(1), false, true, true, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -244,7 +251,12 @@ func TestBitcoinGenerate_UnexpectedSettlementIsCritical(t *testing.T) {
 			_, err = btcGenerate(ops, env.simpleTxs()[1:], 2)
 			if tc.ok {
 				require.NoError(t, err)
-				require.Zero(t, logs.count("CRITICAL"))
+
+				if tc.alert {
+					require.Equal(t, 1, logs.count("CRITICAL ALERT"))
+				} else {
+					require.Zero(t, logs.count("CRITICAL"))
+				}
 
 				return
 			}
@@ -255,8 +267,9 @@ func TestBitcoinGenerate_UnexpectedSettlementIsCritical(t *testing.T) {
 	}
 }
 
-// AD-1273: two different transactions spending the fee inputs of one batch is an inconsistent view.
-func TestBitcoinGenerate_ConflictingSettlementsAreCritical(t *testing.T) {
+// AD-1306: two different transactions spending two fee inputs of one batch: the spender of the required fee
+// input settles it, the other one is a CRITICAL ALERT (unexpected fee input spend) that changes nothing.
+func TestBitcoinGenerate_SpenderOfAnotherFeeInputIsAnAlertNotAStop(t *testing.T) {
 	t.Parallel()
 
 	env := newBtcEnv(t, func(c *bitcointx.BitcoinChainConfig) { c.MaxFeeUtxoCount = 2 })
@@ -288,8 +301,8 @@ func TestBitcoinGenerate_ConflictingSettlementsAreCritical(t *testing.T) {
 	logs := captureLogs(ops)
 
 	_, err = btcGenerate(ops, env.simpleTxs()[1:], 2)
-	require.ErrorIs(t, err, errBitcoinPreviousBatchConflict)
-	require.Equal(t, 1, logs.count("CRITICAL ALERT"))
+	require.NoError(t, err)
+	require.Equal(t, 1, logs.count("unexpected fee input spend"))
 }
 
 // AD-1273: a previous batch that stays unsettled escalates after some confirmed blocks (not rounds),
@@ -398,7 +411,10 @@ func TestBitcoinGenerate_SettlementIsCached(t *testing.T) {
 
 	_, err = btcGenerate(ops, env.simpleTxs()[1:], 2)
 	require.NoError(t, err)
-	require.Equal(t, 2, lookups()-before, "only the two UTXO reads of the selection: no search")
+	require.NotNil(t, ops.settled, "the classification and the fee input are cached")
+	// the spender is looked for again every round (a second spender of a fee input must be seen), so the
+	// reads are more than the two of the selection, but the cache is kept
+	require.Greater(t, lookups()-before, 2)
 
 	// a reorg removes the settling transaction: the cache is dropped and the lookup runs again
 	delete(store.txs, first.TxHash())
@@ -819,4 +835,235 @@ func TestBitcoinGenerate_TrucLimitRetryUsesTheLargestCoins(t *testing.T) {
 		[]eth.ConfirmedTransaction{btcTx(1, common.BridgingConfirmedTxType, btcRecv(env.receiverAddr(1), 2_900_000))}, 1)
 	require.NoError(t, err)
 	require.Equal(t, eth.BatchTypeNormal, data.BatchType)
+}
+
+// AD-1306: the oracle settles a batch with an exact (untagged) payout of its receivers (executed) and with
+// a foreign spend of its required fee input that pays none of them (failed). The batcher accepts exactly
+// those, raises the CRITICAL ALERT, and builds the next batch: it spends the fee change of the settling
+// tx only when that tx is tagged with the batch id and has one fee output; any other settling tx leaves
+// the oldest non-coinbase fee UTXO as of its height as the required fee input, and the oracle (the same
+// shared function on the next record) derives the same one.
+func TestBitcoinGenerate_RecoversAfterForeignSettlement(t *testing.T) {
+	t.Parallel()
+
+	const settleAt = 61
+
+	type form struct {
+		tag       []byte
+		payRecord bool // pays the receivers of the recorded b
+		feeOuts   int  // outputs to the fee script
+		alert     bool
+		change    bool // the next batch spends the fee change of the settling tx
+		onlyF     bool // the settling tx spends only the required fee input, not the top-up
+	}
+
+	for name, tc := range map[string]form{
+		"tagged version, one fee change (control)":           {txbuilder.BatchTagScript(1), true, 1, false, true, false},
+		"exact untagged payout with fee change":              {nil, true, 1, true, false, false},
+		"foreign spend with fee change":                      {nil, false, 1, true, false, false},
+		"foreign spend without fee change":                   {nil, false, 0, true, false, false},
+		"tagged foreign spend with fee change (not trusted)": {txbuilder.CancelTagScript(1), false, 1, true, false, false},
+		"tagged version with two fee outputs":                {txbuilder.BatchTagScript(1), true, 2, true, false, false},
+		"tagged foreign spend without a fee output":          {txbuilder.BatchTagScript(1), false, 0, true, false, false},
+		"exact untagged payout with two fee outputs":         {nil, true, 2, true, false, false},
+		"foreign spend with two fee outputs, untagged":       {nil, false, 2, true, false, false},
+		"foreign spend of F only, with fee change":           {nil, false, 1, true, false, true},
+		"exact payout spending F only, no fee change":        {nil, true, 0, true, false, true},
+		"tagged version spending F only, one change":         {txbuilder.BatchTagScript(1), true, 1, false, true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			env := newBtcEnv(t, func(c *bitcointx.BitcoinChainConfig) { c.MaxFeeUtxoCount = 2 })
+			store := env.newStore(btcActiveTip)
+			store.utxos = store.utxos[:5]
+			store.utxos = append(store.utxos,
+				env.utxo(env.feeAddr, 1, 8_000, 5), env.utxo(env.feeAddr, 2, 7_500, 10),
+				env.utxo(env.feeAddr, 3, 6_000, 20), env.utxo(env.feeAddr, 4, 6_500, 30))
+
+			for _, u := range store.utxos[5:] {
+				store.addTx(u.txid, u.height, nil, nil, nil)
+			}
+
+			ops0, _ := env.ops(0, store.clone(), btcFeeRef(60, 12_000), nil)
+			first, err := btcGenerate(ops0, env.simpleTxs(), 1)
+			require.NoError(t, err)
+			require.Equal(t, 2, countGroup(first, btcwallet.GroupFee))
+
+			record, err := btcwallet.EncodeBatch(first)
+			require.NoError(t, err)
+
+			// the settling tx spends both fee inputs of the record, or only the required one (the oldest)
+			tx := wire.NewMsgTx(2)
+			oldestFee := env.utxo(env.feeAddr, 1, 0, 0)
+
+			for _, in := range first.Tx.TxIn[len(first.Tx.TxIn)-2:] {
+				if tc.onlyF && in.PreviousOutPoint != (wire.OutPoint{Hash: oldestFee.txid, Index: oldestFee.vout}) {
+					continue
+				}
+
+				tx.AddTxIn(wire.NewTxIn(&in.PreviousOutPoint, nil, nil))
+			}
+
+			if tc.tag != nil { // a version pays from bridge coins, as the library builds it
+				tx.AddTxIn(wire.NewTxIn(&first.Tx.TxIn[0].PreviousOutPoint, nil, nil))
+			}
+
+			if tc.payRecord {
+				for _, out := range first.Tx.TxOut {
+					if !bytes.Equal(out.PkScript, env.scripts.Bridge.PkScript()) &&
+						!bytes.Equal(out.PkScript, env.scripts.Fee.PkScript()) &&
+						!bytes.Equal(out.PkScript, txbuilder.AnchorScript()) && out.Value > 0 {
+						tx.AddTxOut(wire.NewTxOut(out.Value, out.PkScript))
+					}
+				}
+			} else {
+				pk, err := btcwallet.PkScriptFromAddress(env.receiverAddr(9), btccommon.NetworkRegtest)
+				require.NoError(t, err)
+				tx.AddTxOut(wire.NewTxOut(70_000, pk))
+			}
+
+			for i := range tc.feeOuts {
+				tx.AddTxOut(wire.NewTxOut(int64(5_000+i), env.scripts.Fee.PkScript()))
+			}
+
+			if tc.tag != nil {
+				tx.AddTxOut(wire.NewTxOut(txbuilder.AnchorValue, txbuilder.AnchorScript()))
+				tx.AddTxOut(wire.NewTxOut(0, tc.tag))
+			}
+
+			env.settle(store, tx, settleAt)
+
+			// the oldest fee coin as of the settlement is the one that was not spent: height 20, or the top-up
+			// (height 10) when the settling tx spent only F
+			expected := env.utxo(env.feeAddr, 3, 0, 0)
+			if tc.onlyF {
+				expected = env.utxo(env.feeAddr, 2, 0, 0)
+			}
+
+			required := wire.OutPoint{Hash: expected.txid, Index: expected.vout}
+
+			if tc.change {
+				required = wire.OutPoint{Hash: tx.TxHash(), Index: 0}
+				for i, out := range tx.TxOut {
+					if bytes.Equal(out.PkScript, env.scripts.Fee.PkScript()) {
+						required.Index = uint32(i)
+
+						break
+					}
+				}
+			}
+
+			ops, _ := env.ops(0, store, btcFeeRef(60, 12_000), &eth.ConfirmedBatch{ID: 1, RawTransaction: record})
+			logs := captureLogs(ops)
+
+			next, err := btcGenerate(ops, env.simpleTxs()[1:], 2)
+			require.NoError(t, err)
+			require.True(t, spendsOutpoint(next, required), "the next batch spends the expected fee input")
+			require.GreaterOrEqual(t, countGroup(next, btcwallet.GroupFee), 1)
+			require.Equal(t, uint32(settleAt), next.Tx.LockTime, "H is not below the block of the settlement")
+
+			if tc.alert {
+				require.Equal(t, 1, logs.count("CRITICAL ALERT"))
+			} else {
+				require.Zero(t, logs.count("CRITICAL"))
+			}
+
+			// the oracle derives the same F from the next record and the indexer's view
+			settling, err := store.GetTx(tx.TxHash())
+			require.NoError(t, err)
+
+			f, err := bitcointx.RequiredFeeInput(next, 2, store,
+				&bitcointx.PreviousSettlement{Batch: first, Tx: settling})
+			require.NoError(t, err)
+			require.NotNil(t, f)
+			require.Equal(t, required, *f)
+		})
+	}
+}
+
+// AD-1306: a spend of the required fee input that pays only some of the receivers settles nothing for the
+// oracle (the batch stays in flight), so the batcher stops with the CRITICAL ALERT, as for a spend of a
+// top-up only.
+func TestBitcoinGenerate_PartialOverlapDoesNotSettle(t *testing.T) {
+	t.Parallel()
+
+	env := newBtcEnv(t)
+	store := env.newStore(btcActiveTip)
+
+	ops0, _ := env.ops(0, store.clone(), btcFeeRef(60, 12_000), nil)
+	first, err := btcGenerate(ops0, env.simpleTxs(), 1)
+	require.NoError(t, err)
+
+	record, err := btcwallet.EncodeBatch(first)
+	require.NoError(t, err)
+
+	var receivers []*wire.TxOut
+
+	for _, out := range first.Tx.TxOut {
+		if !bytes.Equal(out.PkScript, env.scripts.Bridge.PkScript()) &&
+			!bytes.Equal(out.PkScript, env.scripts.Fee.PkScript()) &&
+			!bytes.Equal(out.PkScript, txbuilder.AnchorScript()) && out.Value > 0 {
+			receivers = append(receivers, out)
+		}
+	}
+
+	require.Greater(t, len(receivers), 1, "the fixture pays several receivers")
+
+	tx := wire.NewMsgTx(2)
+	tx.AddTxIn(wire.NewTxIn(&first.Tx.TxIn[len(first.Tx.TxIn)-1].PreviousOutPoint, nil, nil))
+	tx.AddTxOut(wire.NewTxOut(receivers[0].Value, receivers[0].PkScript)) // only some of them
+	tx.AddTxOut(wire.NewTxOut(50_000, env.scripts.Fee.PkScript()))
+	env.settle(store, tx, 61)
+
+	ops, _ := env.ops(0, store, btcFeeRef(60, 12_000), &eth.ConfirmedBatch{ID: 1, RawTransaction: record})
+	logs := captureLogs(ops)
+
+	_, err = btcGenerate(ops, env.simpleTxs()[1:], 2)
+	require.ErrorIs(t, err, errBitcoinUnexpectedSettlement)
+	require.Equal(t, 1, logs.count("CRITICAL ALERT"))
+}
+
+// AD-1306: a foreign spend of a top-up only (not of the required fee input) settles nothing for the oracle,
+// since a version that spends the required fee input may still confirm: the batcher waits for the spender of
+// F, with the CRITICAL ALERT for the spend that is none.
+func TestBitcoinGenerate_SpendOfATopUpOnlyDoesNotSettle(t *testing.T) {
+	t.Parallel()
+
+	env := newBtcEnv(t, func(c *bitcointx.BitcoinChainConfig) { c.MaxFeeUtxoCount = 2 })
+	store := env.newStore(btcActiveTip)
+	store.utxos = store.utxos[:5]
+	store.utxos = append(store.utxos, env.utxo(env.feeAddr, 1, 8_000, 5), env.utxo(env.feeAddr, 2, 7_500, 10))
+
+	for _, u := range store.utxos[5:] {
+		store.addTx(u.txid, u.height, nil, nil, nil)
+	}
+
+	ops0, _ := env.ops(0, store.clone(), btcFeeRef(60, 12_000), nil)
+	first, err := btcGenerate(ops0, env.simpleTxs(), 1)
+	require.NoError(t, err)
+	require.Equal(t, 2, countGroup(first, btcwallet.GroupFee))
+
+	record, err := btcwallet.EncodeBatch(first)
+	require.NoError(t, err)
+
+	oldest := env.utxo(env.feeAddr, 1, 0, 0)
+	topUp := wire.OutPoint{Hash: env.utxo(env.feeAddr, 2, 0, 0).txid, Index: env.utxo(env.feeAddr, 2, 0, 0).vout}
+	require.True(t, spendsOutpoint(first, topUp))
+	require.True(t, spendsOutpoint(first, wire.OutPoint{Hash: oldest.txid, Index: oldest.vout}))
+
+	pk, err := btcwallet.PkScriptFromAddress(env.receiverAddr(9), btccommon.NetworkRegtest)
+	require.NoError(t, err)
+
+	tx := wire.NewMsgTx(2)
+	tx.AddTxIn(wire.NewTxIn(&topUp, nil, nil))
+	tx.AddTxOut(wire.NewTxOut(70_000, pk))
+	env.settle(store, tx, 61)
+
+	ops, _ := env.ops(0, store, btcFeeRef(60, 12_000), &eth.ConfirmedBatch{ID: 1, RawTransaction: record})
+	logs := captureLogs(ops)
+
+	_, err = btcGenerate(ops, env.simpleTxs()[1:], 2)
+	require.ErrorIs(t, err, errBitcoinPreviousBatchNotIndexed, "F is not spent: the batch is still in flight")
+	require.Equal(t, 1, logs.count("unexpected fee input spend"))
 }

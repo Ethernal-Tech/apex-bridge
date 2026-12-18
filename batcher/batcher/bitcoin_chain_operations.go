@@ -17,6 +17,7 @@ import (
 	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/eth"
+	btcoracle "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
 	"github.com/Ethernal-Tech/apex-bridge/telemetry"
 	btccommon "github.com/Ethernal-Tech/bitcoin-infrastructure/common"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
@@ -51,6 +52,9 @@ var (
 	// errBitcoinUnexpectedSettlement means the transaction that spent the fee input of the previous
 	// batch is neither its b, its cancel_b nor a transaction that carries the tag of that batch.
 	errBitcoinUnexpectedSettlement = errors.New("the previous batch's fee input was spent by an unknown transaction")
+	// errBitcoinOracleMismatch means what this batcher holds (its pin, or the spender it found) differs
+	// from the settlement the oracle of the same validator stored: nothing is built until it is looked at.
+	errBitcoinOracleMismatch = errors.New("the batcher and the oracle disagree on the previous batch's settlement")
 	// errBitcoinRequiredFeeInputMissing means the fee change of the previous batch (the input batch N
 	// must spend) is not in the UTXO set as of H; the round is skipped.
 	errBitcoinRequiredFeeInputMissing = errors.New("the fee input the batch must spend is not available")
@@ -110,6 +114,34 @@ type BitcoinChainOperations struct {
 	unresolvedAlertBlocks int64
 	// settled caches the settlement of the previous batch, which is confirmed history
 	settled *settledCache
+	// settlements is the oracle's store of settled batches (nil: not wired, see SetSettledBatchLookup)
+	settlements BitcoinSettledBatchLookup
+}
+
+// BitcoinSettledBatchLookup is the read-only part of the Bitcoin oracle's database the batcher needs: the
+// settlement the oracle of the same validator stored for a batch (its record and the settling tx), nil when
+// there is none yet. It is the authority for the required fee input of a batch the batcher did not build
+// itself (after a restart): the bridge creates batch N only after the oracle quorum settled N-1, so the
+// local oracle has it or will have it soon, and the batcher waits for it, never guesses.
+type BitcoinSettledBatchLookup interface {
+	GetSettledBatch(chainID string, batchID uint64) (*btcoracle.SettledBatch, error)
+}
+
+// SettledBatchLookup is what SetSettledBatchLookup set, nil when none.
+func (bco *BitcoinChainOperations) SettledBatchLookup() BitcoinSettledBatchLookup {
+	bco.mu.Lock()
+	defer bco.mu.Unlock()
+
+	return bco.settlements
+}
+
+// SetSettledBatchLookup sets the oracle's settlements the batcher follows after a restart. Without it
+// (nil) a batch whose required fee input cannot be derived from its own record waits.
+func (bco *BitcoinChainOperations) SetSettledBatchLookup(l BitcoinSettledBatchLookup) {
+	bco.mu.Lock()
+	defer bco.mu.Unlock()
+
+	bco.settlements = l
 }
 
 // bitcoinUnresolvedAlertBlocks is how many confirmed blocks the previous batch may stay unsettled
@@ -244,8 +276,16 @@ func (bco *BitcoinChainOperations) GenerateBatchTransaction(
 		return nil, err
 	}
 
-	// H is never below the block that settled the previous batch, or its change would be missing
+	// H is never below the block that settled the previous batch, or its change would be missing, nor below
+	// the block that created the chosen F: after a settlement that drained the fee pool F is the first top-up
+	// after it, which can be above the settlement and above the rounded tip. Every validator picks the same
+	// coin (the first one by height, txid and vout in its confirmed view) and one whose view does not have it
+	// yet waits, so a validator that builds uses the same H and builds the same batch.
 	height := max(rounded, prev.height)
+	if prev.feeChange != nil && prev.feeChange.BlockHeight > 0 {
+		height = max(height, uint64(prev.feeChange.BlockHeight))
+	}
+
 	if height > math.MaxUint32 {
 		return nil, fmt.Errorf("reference height %d is not a block height", height)
 	}
@@ -274,6 +314,18 @@ func (bco *BitcoinChainOperations) GenerateBatchTransaction(
 	}
 
 	required, others, err := bco.requiredFeeInput(prev, feeUtxos, feeCoinbase, bco.pinnedFeeInput(batchNonceID))
+	if errors.Is(err, errBitcoinRequiredFeeInputMissing) {
+		// F (the pinned oldest coin of batch 1, the fee change of the previous batch, or the oldest fee coin
+		// after an unexpected settlement) is not among the fee UTXOs as of H: spent after the settlement,
+		// or at another fee address (rotation). Every round derives the same coin, so the batch is never
+		// built.
+		telemetry.UpdateBatcherBitcoinRequiredFeeInputMissing(destinationChain, batchNonceID)
+		bco.alertOnce("feeInputMissing", batchNonceID, "CRITICAL ALERT: the fee input that Bitcoin batch must "+
+			"spend is not in the fee UTXO set as of its reference height (it was spent by a transaction that is "+
+			"not the batch, or the fee address changed): the batch cannot be built until an upgrade, see the "+
+			"runbook (nextFeeInput)", "batchID", batchNonceID, "err", err)
+	}
+
 	if err != nil {
 		return nil, bco.wrapBuildError(destinationChain, batchNonceID, err)
 	}
@@ -391,7 +443,7 @@ func largestUtxos(utxos []provider.Utxo, n int) []provider.Utxo {
 			return c
 		}
 
-		return compareOutPoints(a.OutPoint, b.OutPoint)
+		return bitcointx.CompareOutPoints(a.OutPoint, b.OutPoint)
 	})
 
 	return sorted[:min(n, len(sorted))]

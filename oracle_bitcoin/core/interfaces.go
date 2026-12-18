@@ -45,8 +45,17 @@ type BitcoinTxsDB interface {
 	UpdateTxs(data *BitcoinUpdateTxsData, chainIDConverter *common.ChainIDConverter) error
 }
 
+// SettledBatch is a batch the oracle settled: its expected tx (with the record) and the processed tx
+// of the confirmed tx that settled it.
+type SettledBatch struct {
+	Expected  *BridgeExpectedBitcoinTx
+	Processed *ProcessedBitcoinTx
+}
+
 type BitcoinTxsProcessorDB interface {
 	BitcoinTxsDB
+	// GetSettledBatch is the settlement the oracle claimed for the batch, nil when there is none.
+	GetSettledBatch(chainID string, batchID uint64) (*SettledBatch, error)
 	BridgeExpectedBitcoinTxsDB
 	oCore.BlockSubmitterDB
 }
