@@ -12,6 +12,7 @@ import (
 	"github.com/Ethernal-Tech/apex-bridge/oracle_solana/core"
 	sendtx "github.com/Ethernal-Tech/solana-infrastructure/sendtx"
 	solanaTxsStore "github.com/Ethernal-Tech/solana-infrastructure/tracker/store"
+	bin "github.com/gagliardetto/binary"
 	"github.com/gagliardetto/solana-go"
 	"github.com/hashicorp/go-hclog"
 )
@@ -54,11 +55,9 @@ func (df *SolanaBridgeDataFetcherImpl) FetchExpectedTx(chainID string) (*core.Br
 				return nil, nil
 			}
 
-			var payload sendtx.SolanaPayload
-
-			err := payload.Unmarshal(lastBatchRawTx)
+			payload, hasExpirySlot, err := unmarshalLastBatchPayload(lastBatchRawTx)
 			if err != nil {
-				return nil, fmt.Errorf("failed to unmarshal payload: %w", err)
+				return nil, err
 			}
 
 			expectedTxMetadata := core.BatchExecutedSolMetadata{
@@ -97,8 +96,10 @@ func (df *SolanaBridgeDataFetcherImpl) FetchExpectedTx(chainID string) (*core.Br
 			// The TTL below is safe only if the batch expires BatchTTL slots after the blockhash's block,
 			// so a signed expiry slot from another batch TTL config is rejected instead of trusted.
 			batchTTL := df.appConfig.SolanaChains[chainID].BatchTTL()
-			if err := checkExpirySlot(indexerDB, payload, batchTTL); err != nil {
-				return nil, err
+			if hasExpirySlot {
+				if err := checkExpirySlot(indexerDB, payload, batchTTL); err != nil {
+					return nil, err
+				}
 			}
 
 			hash := sha256.Sum256(lastBatchRawTx)
@@ -139,6 +140,50 @@ func (df *SolanaBridgeDataFetcherImpl) GetBatchTransactions(chainID string, batc
 	df.logger.Info("Batch transactions retrieved", "chainID", chainID, "batchID", batchID, "txs", len(txs))
 
 	return txs, nil
+}
+
+// legacySolanaPayload is the payload layout batches were signed in before ExpirySlot was added.
+// After an upgrade the last batch on the bridge contract stays in this layout until the batcher
+// creates the next batch. Without a fallback the oracle would fail on it every tick and, if that
+// batch was still pending, never add its expected tx, so it would never be declared failed.
+// Remove it once every network has created a batch in the current layout.
+type legacySolanaPayload struct {
+	Blockhash [32]byte
+	Receivers []sendtx.PayloadReceiver
+	FeeAmount uint64
+	BatchID   uint64
+}
+
+// unmarshalLastBatchPayload decodes the current payload layout and falls back to the legacy one.
+// The returned bool reports whether the payload carries an expiry slot.
+func unmarshalLastBatchPayload(raw []byte) (sendtx.SolanaPayload, bool, error) {
+	var payload sendtx.SolanaPayload
+
+	err := payload.Unmarshal(raw)
+	if err == nil {
+		return payload, true, nil
+	}
+
+	var legacy legacySolanaPayload
+
+	dec := bin.NewBinDecoder(raw)
+
+	legacyErr := dec.Decode(&legacy)
+	if legacyErr == nil && dec.Remaining() != 0 {
+		legacyErr = fmt.Errorf("%d trailing bytes", dec.Remaining())
+	}
+
+	if legacyErr != nil {
+		return sendtx.SolanaPayload{}, false, fmt.Errorf(
+			"failed to unmarshal payload: %w (legacy layout: %w)", err, legacyErr)
+	}
+
+	return sendtx.SolanaPayload{
+		Blockhash: legacy.Blockhash,
+		Receivers: legacy.Receivers,
+		FeeAmount: legacy.FeeAmount,
+		BatchID:   legacy.BatchID,
+	}, false, nil
 }
 
 // checkExpirySlot checks that the batch expires batchTTL slots after the slot of its blockhash's block.

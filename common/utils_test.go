@@ -270,3 +270,51 @@ func TestIsValidSolanaReceiverAddress(t *testing.T) {
 	require.False(t, IsValidSolanaReceiverAddress("invalid_address"))
 	require.False(t, IsValidSolanaReceiverAddress(""))
 }
+
+func TestExecuteCLICommandByExitCode(t *testing.T) {
+	t.Parallel()
+
+	t.Run("stderr with exit 0 succeeds and returns stdout", func(t *testing.T) {
+		t.Parallel()
+
+		output, err := ExecuteCLICommandByExitCode(
+			"sh", []string{"-c", "echo deployed; echo recovery note >&2"}, t.TempDir())
+
+		require.NoError(t, err)
+		require.Equal(t, "deployed\n", output)
+	})
+
+	t.Run("non-zero exit fails and carries stderr", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := ExecuteCLICommandByExitCode(
+			"sh", []string{"-c", "echo partial; echo Error: insufficient funds >&2; exit 1"}, t.TempDir())
+
+		require.ErrorContains(t, err, "exit status 1")
+		require.ErrorContains(t, err, "Error: insufficient funds")
+	})
+
+	t.Run("non-zero exit without stderr fails", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := ExecuteCLICommandByExitCode("sh", []string{"-c", "exit 3"}, t.TempDir())
+
+		require.ErrorContains(t, err, "exit status 3")
+	})
+
+	t.Run("missing binary fails", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := ExecuteCLICommandByExitCode("apex-bridge-no-such-binary", nil, t.TempDir())
+
+		require.Error(t, err)
+	})
+
+	t.Run("old helper still fails on stderr with exit 0", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := ExecuteCLICommand("sh", []string{"-c", "echo recovery note >&2"}, t.TempDir())
+
+		require.ErrorContains(t, err, "recovery note")
+	})
+}
