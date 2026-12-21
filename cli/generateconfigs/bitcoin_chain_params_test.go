@@ -70,7 +70,8 @@ func TestBitcoinChainParams_DefaultsAndOutput(t *testing.T) {
 	require.Equal(t, "regtest", chain["network"])
 	require.EqualValues(t, 6, chain["confirmationBlockCount"])
 	require.EqualValues(t, 1, chain["maxFeeUtxoCount"])
-	require.EqualValues(t, 10_000_000_000_000, chain["minFeeForBridging"]) // 1000 sat in wei
+	require.EqualValues(t, 10_000_000_000_000, chain["minFeeForBridging"])     // 1000 sat in wei
+	require.EqualValues(t, 100_000_000, chain["maxAmountAllowedToBridgeSats"]) // 1 BTC
 
 	feeRate := chain["feeRate"].(map[string]any)
 	require.EqualValues(t, 120, feeRate["batchMultiplierPct"])
@@ -357,6 +358,25 @@ func TestBitcoinChainParams_FeeAddrBridgingAmount(t *testing.T) {
 	require.NoError(t, newBitcoinParams(t, t.TempDir(), "--"+btcFeeAddrBridgingAmountFlag, "330").validateFlags())
 }
 
+// AD-1287: the oracle refused to start because generate-configs never wrote the per-transfer cap.
+func TestBitcoinChainParams_MaxAmountSats(t *testing.T) {
+	t.Parallel()
+
+	require.ErrorContains(t, newBitcoinParams(t, t.TempDir(), "--"+btcMaxAmountSatsFlag, "0").validateFlags(),
+		btcMaxAmountSatsFlag)
+
+	dir := t.TempDir()
+	p := newBitcoinParams(t, dir, "--"+btcMaxAmountSatsFlag, "2500000")
+	require.NoError(t, p.validateFlags())
+
+	_, err := p.Execute(nil)
+	require.NoError(t, err)
+
+	vc := readJSONFile(t, filepath.Join(dir, "vc.json"))
+	chain := vc["bitcoinChains"].(map[string]any)["bitcoin"].(map[string]any)
+	require.EqualValues(t, 2_500_000, chain["maxAmountAllowedToBridgeSats"])
+}
+
 // AD-1270: the output loads through the validator components loader and passes the network
 // cross-check against the chain ids config (the one prepareBitcoinChain does at startup).
 func TestBitcoinChainParams_OutputLoadsInValidatorComponents(t *testing.T) {
@@ -383,6 +403,7 @@ func TestBitcoinChainParams_OutputLoadsInValidatorComponents(t *testing.T) {
 
 	btc.ApplyDefaults()
 	require.NoError(t, btc.Validate())
+	require.NoError(t, btc.ValidateOracleSettings(), "the Bitcoin oracle starts with the generated config")
 
 	network, err := btc.ParsedNetwork()
 	require.NoError(t, err)
