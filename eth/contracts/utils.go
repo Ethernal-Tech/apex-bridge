@@ -23,6 +23,7 @@ type IEthContractUtils interface {
 		ctx context.Context,
 		artifact *Artifact,
 		proxyArtifact *Artifact,
+		constructorArgs []any,
 		initParams ...interface{},
 	) (ethtxhelper.TxDeployInfo, ethtxhelper.TxDeployInfo, error)
 	Upgrade(
@@ -65,13 +66,16 @@ func NewEthContractUtils(
 	}
 }
 
+// DeployWithProxy deploys the implementation with constructorArgs, then a proxy that calls
+// initialize(initParams...) on it.
 func (ecu *ethContractUtils) DeployWithProxy(
 	ctx context.Context,
 	artifact *Artifact,
 	proxyArtifact *Artifact,
+	constructorArgs []any,
 	initParams ...interface{},
 ) (proxyTx ethtxhelper.TxDeployInfo, tx ethtxhelper.TxDeployInfo, err error) {
-	tx, err = ecu.deploy(ctx, artifact)
+	tx, err = ecu.deploy(ctx, artifact, constructorArgs...)
 	if err != nil {
 		return proxyTx, tx, err
 	}

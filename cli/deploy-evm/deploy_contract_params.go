@@ -230,7 +230,7 @@ func (ip *deployContractParams) Execute(
 	ethContractUtils := ethcontracts.NewEthContractUtils(txHelper, wallet, defaultGasLimitMultiplier, ip.gasLimit)
 
 	proxyTx, tx, err := ethContractUtils.DeployWithProxy(
-		ctx, artifacts[ip.contractName], artifacts[ercProxyContractName], ip.getInitParams()...)
+		ctx, artifacts[ip.contractName], artifacts[ercProxyContractName], nil, ip.getInitParams()...)
 	if err != nil {
 		return nil, fmt.Errorf("deploy %s has been failed: %w", ip.contractName, err)
 	}

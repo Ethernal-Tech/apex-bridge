@@ -76,8 +76,8 @@ const (
 	chainIDsConfigFlagDesc         = "path to the chain IDs config file"
 
 	treasuryAddressFlagDesc = "evm treasury address"
-	currencyTokenFlagDesc   = "address of the ERC20 currency token, for a chain without a native coin (tempo). required when the gateway contracts take one" //nolint:lll
-	decimalsFlagDesc        = "decimals of the chain currency (6 for tempo). with other than 18, --min-fee must be set in the chain's units"                 //nolint:lll
+	currencyTokenFlagDesc   = "address of the ERC20 currency token, for a chain without a native coin (tempo). required when the gateway contracts take one"                        //nolint:lll
+	decimalsFlagDesc        = "decimals of the chain currency and of the tokens TokenFactory creates (6 for tempo). with other than 18, --min-fee must be set in the chain's units" //nolint:lll
 
 	defaultEVMChainID = common.ChainIDStrNexus
 
@@ -502,7 +502,8 @@ func (ip *deployEVMParams) Execute(
 		}
 
 		proxyTx, tx, err := ethContractUtils.DeployWithProxy(
-			ctx, artifacts[contractName], artifacts[ercProxyContractName], initParams...)
+			ctx, artifacts[contractName], artifacts[ercProxyContractName],
+			ip.getConstructorArgs(contractName, artifacts[contractName]), initParams...)
 		if err != nil {
 			return nil, fmt.Errorf("deploy %s has been failed: %w", contractName, err)
 		}
@@ -745,6 +746,18 @@ func (ip *deployEVMParams) getInitParams(
 	default:
 		return nil, fmt.Errorf("unknown contract: %s", contractName)
 	}
+}
+
+// getConstructorArgs returns the constructor arguments of a contract's implementation. On the Tempo
+// branch of the gateway contracts MyToken takes the decimals of the tokens that TokenFactory creates,
+// which are the chain's decimals (uint8); on the other branches it takes none.
+func (ip *deployEVMParams) getConstructorArgs(contractName string, artifact *ethcontracts.Artifact) []any {
+	inputs := artifact.Abi.Constructor.Inputs
+	if contractName == MyToken && len(inputs) == 1 && inputs[0].Type.String() == "uint8" {
+		return []any{ip.decimals}
+	}
+
+	return nil
 }
 
 // validateCurrencyToken checks the currency token against the NativeTokenWallet being deployed:

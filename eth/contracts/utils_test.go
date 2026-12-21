@@ -122,7 +122,7 @@ func TestEthContractUtils_DeployWithProxy(t *testing.T) {
 		require.NoError(t, err)
 
 		_, _, err = NewEthContractUtils(txHelper, wallet, 1.1, deployGasLimit).DeployWithProxy(
-			context.Background(), implementation, proxy, big.NewInt(7))
+			context.Background(), implementation, proxy, nil, big.NewInt(7))
 		require.NoError(t, err)
 		require.Len(t, node.sentTxs, 2)
 
@@ -158,6 +158,28 @@ func TestEthContractUtils_DeployWithProxy(t *testing.T) {
 		require.NotContains(t, node.methods, "eth_estimateGas")
 		require.NotContains(t, node.methods, "eth_getTransactionReceipt")
 	})
+}
+
+func TestEthContractUtils_DeployWithProxyConstructorArgs(t *testing.T) {
+	implementation := newTestArtifact(t, `[{"type":"constructor","stateMutability":"nonpayable",
+		"inputs":[{"name":"decimals_","type":"uint8"}]},
+		{"type":"function","name":"initialize","stateMutability":"nonpayable","inputs":[],"outputs":[]}]`)
+	proxy := newTestArtifact(t, `[{"type":"constructor","stateMutability":"payable",
+		"inputs":[{"name":"implementation","type":"address"},{"name":"_data","type":"bytes"}]}]`)
+
+	for _, deployGasLimit := range []uint64{0, 7_000_000} {
+		node := &fakeDeployNode{t: t}
+
+		_, _, err := newTestContractUtils(t, node, deployGasLimit).DeployWithProxy(
+			context.Background(), implementation, proxy, []any{uint8(6)})
+		require.NoError(t, err)
+		require.Len(t, node.sentTxs, 2)
+
+		constructorArgs, err := implementation.Abi.Pack("", uint8(6))
+		require.NoError(t, err)
+		require.Equal(t, append(append([]byte{}, implementation.Bytecode...), constructorArgs...),
+			node.sentTxs[0].Data(), "gas limit %d", deployGasLimit)
+	}
 }
 
 func newTestContractUtils(t *testing.T, node *fakeDeployNode, deployGasLimit uint64) IEthContractUtils {
@@ -227,7 +249,7 @@ func TestEthContractUtils_FailedImplementation(t *testing.T) {
 
 	node := &fakeDeployNode{t: t, failedReceipt: true}
 
-	_, _, err := newTestContractUtils(t, node, 0).DeployWithProxy(context.Background(), implementation, proxy)
+	_, _, err := newTestContractUtils(t, node, 0).DeployWithProxy(context.Background(), implementation, proxy, nil)
 	require.ErrorContains(t, err, "implementation deployment")
 	require.Len(t, node.sentTxs, 1) // the proxy is not sent
 }

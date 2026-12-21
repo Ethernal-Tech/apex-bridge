@@ -123,3 +123,39 @@ func TestDeployEVMParams_CurrencyToken(t *testing.T) {
 		require.Nil(t, params)
 	})
 }
+
+func TestDeployEVMParams_ConstructorArgs(t *testing.T) {
+	myToken := func(t *testing.T, constructorInputs string) *ethcontracts.Artifact {
+		t.Helper()
+
+		parsed, err := abi.JSON(strings.NewReader(
+			`[{"type":"constructor","stateMutability":"nonpayable","inputs":[` + constructorInputs + `]}]`))
+		require.NoError(t, err)
+
+		return &ethcontracts.Artifact{Abi: &parsed}
+	}
+
+	p := newValidDeployEVMParams(t)
+	p.decimals = 6
+
+	t.Run("tempo MyToken takes the chain decimals", func(t *testing.T) {
+		args := p.getConstructorArgs(MyToken, myToken(t, `{"name":"decimals_","type":"uint8"}`))
+		require.Equal(t, []any{uint8(6)}, args)
+
+		packed, err := myToken(t, `{"name":"decimals_","type":"uint8"}`).Abi.Pack("", args...)
+		require.NoError(t, err)
+		require.Len(t, packed, 32)
+	})
+
+	t.Run("skyline MyToken takes no arguments", func(t *testing.T) {
+		require.Nil(t, p.getConstructorArgs(MyToken, myToken(t, ``)))
+	})
+
+	t.Run("MyToken with another constructor argument does not get the decimals", func(t *testing.T) {
+		require.Nil(t, p.getConstructorArgs(MyToken, myToken(t, `{"name":"owner","type":"address"}`)))
+	})
+
+	t.Run("other contracts take no arguments", func(t *testing.T) {
+		require.Nil(t, p.getConstructorArgs(TokenFactory, myToken(t, ``)))
+	})
+}
