@@ -264,6 +264,49 @@ func TestBitcoinDestinationAuthNeedsItsURL(t *testing.T) {
 	require.ErrorContains(t, p.validateDestinationURLFlags(), "--btc-node-auth-dst")
 }
 
+// AD-1287: the node url of an EVM or a Solana source was taken for a destination url, so neither
+// could send to Bitcoin.
+func TestBitcoinDestinationAcceptsTheSourceURL(t *testing.T) {
+	t.Parallel()
+
+	const url = "http://127.0.0.1:8545"
+
+	for name, tc := range map[string]struct {
+		txType  string
+		mutate  func(p *sendSkylineTxParams)
+		refused bool
+	}{
+		"evm source rpc url":       {common.ChainTypeEVMStr, func(p *sendSkylineTxParams) { p.rpcURL = url }, false},
+		"solana source url":        {common.ChainTypeSolanaStr, func(p *sendSkylineTxParams) { p.solanaURL = url }, false},
+		"evm with rpc url dst":     {common.ChainTypeEVMStr, func(p *sendSkylineTxParams) { p.rpcURLDst = url }, true},
+		"evm with solana url":      {common.ChainTypeEVMStr, func(p *sendSkylineTxParams) { p.solanaURL = url }, true},
+		"evm with ogmios dst":      {common.ChainTypeEVMStr, func(p *sendSkylineTxParams) { p.ogmiosURLDst = url }, true},
+		"solana with rpc url":      {common.ChainTypeSolanaStr, func(p *sendSkylineTxParams) { p.rpcURL = url }, true},
+		"cardano with rpc url":     {common.ChainTypeCardanoStr, func(p *sendSkylineTxParams) { p.rpcURL = url }, true},
+		"cardano with solana url":  {common.ChainTypeCardanoStr, func(p *sendSkylineTxParams) { p.solanaURL = url }, true},
+		"default type and rpc url": {"", func(p *sendSkylineTxParams) { p.rpcURL = url }, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			chainIDsConfig, err := common.LoadChainIDsConfig(chainIDsConfigFile(t), "")
+			require.NoError(t, err)
+
+			p := &sendSkylineTxParams{
+				txType: tc.txType, chainIDDst: "bitcoin", chainIDConverter: chainIDsConfig.ToChainIDConverter(),
+			}
+			tc.mutate(p)
+
+			err = p.validateDestinationURLFlags()
+			if tc.refused {
+				require.ErrorContains(t, err, "--btc-node-url-dst")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestNegativeReceiverAmount(t *testing.T) {
 	t.Parallel()
 

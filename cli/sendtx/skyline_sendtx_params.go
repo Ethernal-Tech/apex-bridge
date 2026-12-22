@@ -306,17 +306,19 @@ func (p *sendSkylineTxParams) validateDestinationURLFlags() error {
 		return fmt.Errorf("--%s should only be used for a Bitcoin destination", clibitcoin.URLFlagName(btcDstSuffix))
 	}
 
+	// these two flags name the node of the source when the source is a chain of their type
+	solanaURLIsDestFlag := p.txType != common.ChainTypeSolanaStr
+	rpcURLIsDestFlag := p.txType != common.ChainTypeEVMStr
+
 	if p.chainIDConverter.IsBitcoinChainID(p.chainIDDst) {
-		if p.ogmiosURLDst != "" || p.rpcURL != "" || p.rpcURLDst != "" || p.solanaURL != "" {
+		if p.ogmiosURLDst != "" || p.rpcURLDst != "" ||
+			(rpcURLIsDestFlag && p.rpcURL != "") || (solanaURLIsDestFlag && p.solanaURL != "") {
 			return fmt.Errorf("a Bitcoin destination is watched with --%s, not with another chain's url",
 				clibitcoin.URLFlagName(btcDstSuffix))
 		}
 
 		return nil
 	}
-
-	solanaURLIsDestFlag := p.txType != common.ChainTypeSolanaStr
-	rpcURLIsDestFlag := p.txType != common.ChainTypeEVMStr
 
 	switch {
 	case p.chainIDConverter.IsEVMChainID(p.chainIDDst):
