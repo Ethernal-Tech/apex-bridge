@@ -30,6 +30,7 @@ const (
 	btcMaxBoostFeeSatsFlag       = "btc-max-boost-fee-sats"
 	btcMinFeeForBridgingFlag     = "btc-min-fee-for-bridging"
 	btcFeeAddrBridgingAmountFlag = "btc-fee-addr-bridging-amount"
+	btcMaxAmountSatsFlag         = "btc-max-amount-allowed-to-bridge-sats"
 	btcBatchMultiplierFlag       = "btc-batch-multiplier-pct"
 	btcCancelMultiplierFlag      = "btc-cancel-multiplier-pct"
 	btcBoostAfterBlocksFlag      = "btc-boost-after-blocks"
@@ -69,6 +70,7 @@ const (
 	btcMaxBoostFeeSatsFlagDesc         = "(mandatory) most satoshis a single CPFP boost may pay"
 	btcMinFeeForBridgingFlagDesc       = "minimal bridging fee for the bitcoin chain in satoshis"
 	btcFeeAddrBridgingAmountFlagDesc   = "fee address bridging amount for the bitcoin chain in satoshis, at least 330 (P2TR dust limit)" //nolint:lll
+	btcMaxAmountSatsFlagDesc           = "per-transfer cap of the bitcoin chain in satoshis (maxAmountAllowedToBridgeSats), above 0"     //nolint:lll
 	btcBatchMultiplierFlagDesc         = "batch fee rate multiplier in percent (0 = default 120)"
 	btcCancelMultiplierFlagDesc        = "cancel fee rate multiplier in percent, not below the batch multiplier (0 = default 175)"      //nolint:lll
 	btcBoostAfterBlocksFlagDesc        = "blocks after which the relayer boosts an unconfirmed batch with a CPFP child (0 = default 3)" //nolint:lll
@@ -83,6 +85,7 @@ const (
 	chainIDsConfigFlagDesc             = "path to the chain IDs config file to add (or update) the bitcoin chain entry with its bitcoinNetwork" //nolint:lll
 	defaultBtcMinFeeForBridgingSats    = uint64(1000)
 	defaultBtcFeeAddrBridgingAmountSat = uint64(10_000)
+	defaultBtcMaxAmountSats            = uint64(100_000_000) // 1 BTC
 )
 
 type bitcoinChainGenerateConfigsParams struct {
@@ -101,6 +104,7 @@ type bitcoinChainGenerateConfigsParams struct {
 	maxBoostFeeSats       int64
 	minFeeForBridging     uint64
 	feeAddrBridgingAmount uint64
+	maxAmountSats         uint64
 
 	batchMultiplierPct  int64
 	cancelMultiplierPct int64
@@ -256,6 +260,11 @@ func (p *bitcoinChainGenerateConfigsParams) validateFlags() error {
 			btcFeeAddrBridgingAmountFlag, btcMinFeeAddrBridgingAmount)
 	}
 
+	// the oracle refuses to start without a per-transfer cap
+	if p.maxAmountSats == 0 {
+		return fmt.Errorf("invalid %s: must be above 0", btcMaxAmountSatsFlag)
+	}
+
 	p.chainIDsFile = nil
 
 	if p.chainIDsConfig != "" {
@@ -303,6 +312,7 @@ func (p *bitcoinChainGenerateConfigsParams) setFlags(cmd *cobra.Command) {
 		btcMinFeeForBridgingFlagDesc)
 	cmd.Flags().Uint64Var(&p.feeAddrBridgingAmount, btcFeeAddrBridgingAmountFlag, defaultBtcFeeAddrBridgingAmountSat,
 		btcFeeAddrBridgingAmountFlagDesc)
+	cmd.Flags().Uint64Var(&p.maxAmountSats, btcMaxAmountSatsFlag, defaultBtcMaxAmountSats, btcMaxAmountSatsFlagDesc)
 	cmd.Flags().Int64Var(&p.batchMultiplierPct, btcBatchMultiplierFlag, bitcointx.DefaultBatchMultiplierPct,
 		btcBatchMultiplierFlagDesc)
 	cmd.Flags().Int64Var(&p.cancelMultiplierPct, btcCancelMultiplierFlag, bitcointx.DefaultCancelMultiplierPct,
@@ -386,10 +396,11 @@ func (p *bitcoinChainGenerateConfigsParams) Execute(_ common.OutputFormatter) (c
 	}
 
 	vcConfig.BitcoinChains[p.chainIDString] = &oCore.BitcoinChainConfig{
-		BitcoinChainConfig:    *p.chainConfig,
-		ChainID:               p.chainIDString,
-		FeeAddrBridgingAmount: p.feeAddrBridgingAmount,
-		TreasuryAddress:       p.treasuryAddress,
+		BitcoinChainConfig:           *p.chainConfig,
+		ChainID:                      p.chainIDString,
+		FeeAddrBridgingAmount:        p.feeAddrBridgingAmount,
+		TreasuryAddress:              p.treasuryAddress,
+		MaxAmountAllowedToBridgeSats: p.maxAmountSats,
 	}
 
 	if vcConfig.Bridge.SubmitConfig.EmptyBlocksThreshold == nil {
