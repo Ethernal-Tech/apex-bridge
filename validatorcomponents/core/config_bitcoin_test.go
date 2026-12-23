@@ -168,3 +168,29 @@ func TestValidateBitcoinPairsTracked(t *testing.T) {
 		require.ErrorContains(t, cfg.ValidateDirectionConfig(), "must track the source token")
 	})
 }
+
+// AD-1280: until the batcher supports runes (AD-1281) a validator does not start with one.
+func TestValidateDirectionConfigRefusesRune(t *testing.T) {
+	t.Parallel()
+
+	const btc = common.ChainIDStrBitcoin
+
+	for chainSpecific, want := range map[string]string{
+		"840000:3": "the batcher does not support runes yet",
+		"lovelace": "invalid bitcoin token",
+	} {
+		cfg := bitcoinTestAppConfig()
+
+		require.NoError(t, cfg.SetupDirectionConfig(&common.DirectionConfigFile{
+			EcosystemTokens: []common.EcosystemToken{{ID: 1, Name: "BTC"}, {ID: 2, Name: "btcAP3X"}},
+			Directions: map[string]common.DirectionConfig{
+				btc: {Tokens: map[uint16]common.Token{
+					1: {ChainSpecific: bitcointx.CurrencyTokenName},
+					2: {ChainSpecific: chainSpecific, LockUnlock: true, IsWrappedCurrency: true},
+				}},
+			},
+		}))
+
+		require.ErrorContains(t, cfg.ValidateDirectionConfig(), want)
+	}
+}

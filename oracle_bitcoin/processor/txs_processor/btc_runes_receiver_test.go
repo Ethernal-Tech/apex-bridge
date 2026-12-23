@@ -71,6 +71,8 @@ func TestReceiverRunes(t *testing.T) {
 			want: refunded, wantRunes: 700},
 		{name: "fund with runes", paid: 100_000, note: note(sendtx.TypeFund, 0), runes: at(0, 700), want: refunded, wantRunes: 700},
 		{name: "no note, only the postage", paid: 330, runes: at(0, 6_000_000), want: refunded, wantRunes: 6_000_000},
+		{name: "no note, an output of 0 satoshis", paid: 0, runes: at(0, 6_000_000), want: refunded, wantRunes: 6_000_000},
+		{name: "0 satoshis, runes at the output of the user", paid: 0, runes: at(2, 6_000_000), want: ignored},
 		{name: "no note, runes below the fee", paid: 330, runes: at(0, 4_000_000), want: ignored,
 			alert: telemetry.BitcoinAlertIgnoredPayment},
 		{name: "no note, no taproot input", paid: 330, runes: at(0, 6_000_000), segwit: true, want: ignored,

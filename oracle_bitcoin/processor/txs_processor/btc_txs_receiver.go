@@ -506,10 +506,13 @@ func (c *classifier) classify(tx *indexer.Tx) (*core.BitcoinTx, outcome, error) 
 	}
 
 	if c.paidToBridge(tx) == 0 {
-		// does not touch the bridge address (it pays the fee address, for example)
-		c.r.logger.Debug("Tx does not pay the bridge address", "txHash", txHash)
+		// runes can arrive at an output of 0 satoshis
+		if runesWei, err := c.runesToBridge(tx); err == nil && runesWei == nil {
+			// does not touch the bridge address (it pays the fee address, for example)
+			c.r.logger.Debug("Tx does not pay the bridge address", "txHash", txHash)
 
-		return btcTx, outcomeIgnored, nil
+			return btcTx, outcomeIgnored, nil
+		}
 	}
 
 	res, outc := c.classifyPayment(btcTx, tx, txHash)
