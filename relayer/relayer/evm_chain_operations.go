@@ -163,6 +163,11 @@ func (cco *EVMChainOperations) ReportsGatewayWallet() bool {
 }
 
 // IsGatewayWalletAuthorized implements core.GatewayWalletReporter.
+// It returns an error on a chain that does not report the Gateway's wallet (see ReportsGatewayWallet).
 func (cco *EVMChainOperations) IsGatewayWalletAuthorized(ctx context.Context) (bool, error) {
+	if cco.tempoChain == nil {
+		return false, fmt.Errorf("chain %s does not report the gateway wallet", cco.chainID)
+	}
+
 	return cco.tempoChain.IsGatewayWalletAuthorized(ctx, cco.gatewayAddr)
 }

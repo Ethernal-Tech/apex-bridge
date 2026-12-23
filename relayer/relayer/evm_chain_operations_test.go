@@ -59,6 +59,9 @@ func TestEVMChainOperations(t *testing.T) {
 		require.Equal(t, chainID, ops.chainID)
 		require.Equal(t, nodeURL, ops.config.NodeURL)
 		require.False(t, ops.ReportsGatewayWallet())
+
+		_, err = ops.IsGatewayWalletAuthorized(context.Background())
+		require.ErrorContains(t, err, "does not report the gateway wallet")
 	})
 
 	t.Run("fee token chain reports the fee token balance in wei", func(t *testing.T) {
