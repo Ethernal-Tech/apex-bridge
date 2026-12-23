@@ -11,6 +11,7 @@ import (
 	oChain "github.com/Ethernal-Tech/apex-bridge/oracle_common/chain"
 	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	oUtils "github.com/Ethernal-Tech/apex-bridge/oracle_common/utils"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/txbuilder"
 	cardanowallet "github.com/Ethernal-Tech/cardano-infrastructure/wallet"
 	goEthCommon "github.com/ethereum/go-ethereum/common"
 	"github.com/hashicorp/go-hclog"
@@ -34,14 +35,30 @@ type BridgingRequestedProcessorImpl struct {
 // (after the rounding) only when the path tracks the source token, plus the whole bridging fee
 // (the note fee, the rounding remainder and the amount of a fee address receiver) and the operation
 // fee. A refund after a failed batch gives back exactly this amount.
+//
+// For a deposit of the rune it is the bitcoin of the deposit: the fees and the postage. The rune is
+// sourceRunes.
 func (plan *bridgingPlan) sourceTotal() *big.Int {
 	total := new(big.Int).Add(plan.bridgingFee, plan.operationFee)
+
+	if plan.runes != nil {
+		return total.Add(total, plan.postage)
+	}
 
 	if !plan.isFeeReceiver && plan.tokenPair != nil && plan.tokenPair.TrackSourceToken {
 		total.Add(total, plan.receiverAmount)
 	}
 
 	return total
+}
+
+// sourceRunes is what the bridging claim tracks of the rune on the source chain, in wei: all that arrived.
+func (plan *bridgingPlan) sourceRunes() *big.Int {
+	if plan.runes == nil || !plan.tokenPair.TrackSourceToken {
+		return big.NewInt(0)
+	}
+
+	return new(big.Int).Set(plan.runes)
 }
 
 type bridgingPlan struct {
@@ -65,6 +82,12 @@ type bridgingPlan struct {
 	// minimum bridging fee is checked on.
 	noteFee      *big.Int
 	operationFee *big.Int
+
+	// runes is what arrived of the bridged rune, nil for a deposit of bitcoin. The part of it that the
+	// destination cannot represent stays in the bridge.
+	runes *big.Int
+	// postage is the bitcoin the runes travel on. It stays in the bridge.
+	postage *big.Int
 }
 
 func NewBitcoinBridgingRequestedProcessor(
@@ -167,7 +190,7 @@ func (p *BridgingRequestedProcessorImpl) plan(
 		currencySrcID: currencySrcID,
 	}
 
-	if err := p.validateShape(metadata, plan); err != nil {
+	if err := p.validateShape(tx, metadata, plan); err != nil {
 		return nil, err
 	}
 
@@ -182,10 +205,10 @@ func (p *BridgingRequestedProcessorImpl) plan(
 	return plan, nil
 }
 
-// validateShape checks what a SKY note always satisfies: one receiver of the currency, fees and
-// the minimum operation fee.
+// validateShape checks what a SKY note always satisfies: one receiver of the currency, or of the rune when
+// runes arrived, fees and the minimum operation fee.
 func (p *BridgingRequestedProcessorImpl) validateShape(
-	metadata *core.BridgingRequestBtcMetadata, plan *bridgingPlan,
+	tx *core.BitcoinTx, metadata *core.BridgingRequestBtcMetadata, plan *bridgingPlan,
 ) error {
 	if len(metadata.Transactions) != 1 {
 		return fmt.Errorf("a bitcoin deposit has exactly one receiver, found %d: %v",
@@ -200,8 +223,8 @@ func (p *BridgingRequestedProcessorImpl) validateShape(
 		return fmt.Errorf("amounts missing or out of range in metadata: %v", metadata)
 	}
 
-	if receiver.TokenID != plan.currencySrcID {
-		return fmt.Errorf("only the currency can be bridged from bitcoin. metadata: %v", metadata)
+	if err := plan.setToken(tx, &receiver); err != nil {
+		return fmt.Errorf("%w. metadata: %v", err, metadata)
 	}
 
 	minOperationFee, err := common.SatsToWei(new(big.Int).SetUint64(plan.srcConfig.MinOperationFee))
@@ -219,6 +242,33 @@ func (p *BridgingRequestedProcessorImpl) validateShape(
 	return nil
 }
 
+// setToken checks that the request is for what the deposit brought: the rune when runes arrived, else the
+// currency.
+func (plan *bridgingPlan) setToken(tx *core.BitcoinTx, receiver *core.BridgingRequestBtcMetadataTransaction) error {
+	if tx.Runes == nil {
+		if receiver.TokenID != plan.currencySrcID {
+			return errors.New("only the currency can be bridged from bitcoin without runes")
+		}
+
+		return nil
+	}
+
+	runeToken, err := plan.srcConfig.GetRuneToken()
+	if err != nil {
+		return err
+	}
+
+	if runeToken == nil || receiver.TokenID != runeToken.TokenID || receiver.Amount.Cmp(tx.Runes) != 0 {
+		return fmt.Errorf("the request does not bridge the %v wei of the rune that arrived", tx.Runes)
+	}
+
+	plan.runes = new(big.Int).Set(tx.Runes)
+
+	plan.postage, err = common.SatsToWei(big.NewInt(txbuilder.RunePostage))
+
+	return err
+}
+
 func (p *BridgingRequestedProcessorImpl) validateReceiver(
 	metadata *core.BridgingRequestBtcMetadata, plan *bridgingPlan,
 ) error {
@@ -230,6 +280,10 @@ func (p *BridgingRequestedProcessorImpl) validateReceiver(
 	plan.noteFee = new(big.Int).Set(metadata.BridgingFee)
 
 	if oUtils.NormalizeAddr(receiver.Address) == oUtils.NormalizeAddr(plan.destInfo.FeeAddress) {
+		if plan.runes != nil {
+			return fmt.Errorf("runes cannot be a bridging fee. metadata: %v", metadata)
+		}
+
 		// the amount is a fee: nothing is paid to a receiver
 		plan.isFeeReceiver = true
 		plan.bridgingFee.Add(plan.bridgingFee, receiver.Amount)
@@ -247,6 +301,10 @@ func (p *BridgingRequestedProcessorImpl) validateReceiver(
 
 	plan.tokenPair = tokenPair
 
+	if plan.runes != nil {
+		return p.validateRuneReceiver(metadata, plan)
+	}
+
 	switch {
 	case plan.destChain.Cardano != nil:
 		return p.validateReceiverCardano(metadata, plan)
@@ -263,6 +321,33 @@ func (p *BridgingRequestedProcessorImpl) validateReceiver(
 	default:
 		return fmt.Errorf("invalid destination chain config")
 	}
+
+	return nil
+}
+
+// validateRuneReceiver checks the receiver of a deposit of the rune. The rune is AP3X, so it is bridged only
+// to a chain with that currency. The amount is rounded down to what the chain can represent; the rest is not
+// credited and stays in the bridge.
+func (p *BridgingRequestedProcessorImpl) validateRuneReceiver(
+	metadata *core.BridgingRequestBtcMetadata, plan *bridgingPlan,
+) error {
+	destConfig := plan.destChain.Cardano
+
+	if destConfig == nil || plan.tokenPair.DestinationTokenID != plan.destInfo.CurrencyTokenID {
+		return fmt.Errorf("the rune can be bridged only to the currency of a cardano chain. metadata: %v", metadata)
+	}
+
+	if !cardanotx.IsValidReceiverAddress(plan.receiver.Address, destConfig.NetworkID) {
+		return fmt.Errorf("found an invalid receiver addr in metadata. metadata: %v, receiver: %v",
+			metadata, plan.receiver)
+	}
+
+	dfm := common.WeiToDfm(plan.runes)
+	if dfm.Cmp(new(big.Int).SetUint64(destConfig.UtxoMinAmount)) < 0 {
+		return fmt.Errorf("found an utxo value below minimum value in metadata receivers: %v", metadata)
+	}
+
+	plan.receiverAmount = common.DfmToWei(dfm)
 
 	return nil
 }
@@ -318,7 +403,9 @@ func (p *BridgingRequestedProcessorImpl) validateReceiverCardano(
 //   - the minimum bridging fee is checked on the fee of the note alone;
 //   - the per transfer cap is checked on the paid value V, in satoshis (the chain's own cap) and
 //     in wei (the shared cap);
-//   - V is exactly amount + bridging fee + operation fee as written in the note.
+//   - V is exactly amount + bridging fee + operation fee as written in the note, with the postage in place
+//     of the amount for a deposit of the rune;
+//   - the rune has the shared cap of tokens, and no minimum of the source chain, which is in satoshis.
 func (p *BridgingRequestedProcessorImpl) validateAmounts(
 	tx *core.BitcoinTx, metadata *core.BridgingRequestBtcMetadata, plan *bridgingPlan, appConfig *oCore.AppConfig,
 ) error {
@@ -330,7 +417,11 @@ func (p *BridgingRequestedProcessorImpl) validateAmounts(
 			return err
 		}
 
-		minAmount := oUtils.MaxBigInt(minColCoinsSrc, plan.destInfo.MinColCoinsAllowedToBridge)
+		minAmount := plan.destInfo.MinColCoinsAllowedToBridge
+		if plan.runes == nil {
+			minAmount = oUtils.MaxBigInt(minColCoinsSrc, minAmount)
+		}
+
 		if plan.receiverAmount.Cmp(minAmount) < 0 {
 			return fmt.Errorf("receiver amount %v is below minimum allowed %v: %v", plan.receiverAmount, minAmount, metadata)
 		}
@@ -342,7 +433,17 @@ func (p *BridgingRequestedProcessorImpl) validateAmounts(
 
 	// V = amount + bridging fee + operation fee, as written in the note; the rounding does not
 	// change the sum
-	expected := new(big.Int).Add(receiver.Amount, metadata.BridgingFee)
+	paid := receiver.Amount
+	if plan.runes != nil {
+		paid = plan.postage
+
+		maxAmount := appConfig.BridgingSettings.MaxTokenAmountAllowedToBridge
+		if maxAmount != nil && maxAmount.Sign() > 0 && plan.runes.Cmp(maxAmount) > 0 {
+			return fmt.Errorf("rune amount %v is greater than the maximum allowed: %v", plan.runes, maxAmount)
+		}
+	}
+
+	expected := new(big.Int).Add(paid, metadata.BridgingFee)
 	expected.Add(expected, metadata.OperationFee)
 
 	if tx.Value == nil || tx.Value.Cmp(expected) != 0 {
@@ -434,6 +535,10 @@ func (p *BridgingRequestedProcessorImpl) addBridgingRequestClaim(
 	totalTokensAmount.TotalAmountCurrencySrc = new(big.Int).Add(
 		totalTokensAmount.TotalAmountCurrencySrc, plan.bridgingFee)
 	totalTokensAmount.TotalAmountCurrencySrc.Add(totalTokensAmount.TotalAmountCurrencySrc, plan.operationFee)
+
+	if plan.runes != nil {
+		totalTokensAmount.TotalAmountCurrencySrc.Add(totalTokensAmount.TotalAmountCurrencySrc, plan.postage)
+	}
 
 	totalTokensAmount.TotalAmountCurrencyDst = new(big.Int).Add(
 		totalTokensAmount.TotalAmountCurrencyDst, plan.destInfo.FeeAddrBridgingWei)
@@ -555,11 +660,16 @@ func (p *BridgingRequestedProcessorImpl) processReceiverAccount(
 }
 
 func (p *BridgingRequestedProcessorImpl) trackSource(plan *bridgingPlan, totalTokensAmount *oCore.TotalTokensAmount) {
+	amount := plan.receiverAmount
+	if plan.runes != nil {
+		amount = plan.sourceRunes()
+	}
+
 	if plan.tokenPair.TrackSourceToken {
 		totalTokensAmount.TrackSourceTokenAmount(
 			plan.tokenPair.SourceTokenID,
 			plan.currencySrcID,
-			plan.receiverAmount,
+			amount,
 			plan.srcConfig.Tokens,
 		)
 	}

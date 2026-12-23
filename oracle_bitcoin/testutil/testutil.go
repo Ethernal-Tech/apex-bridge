@@ -11,6 +11,7 @@ import (
 	oCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	btccommon "github.com/Ethernal-Tech/bitcoin-infrastructure/common"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/runes"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/sendtx"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/txbuilder"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/wallet"
@@ -126,6 +127,46 @@ func P2WPKH(tb testing.TB, seed byte) (string, []byte) {
 	require.NoError(tb, err)
 
 	return addr.EncodeAddress(), script
+}
+
+// P2TR returns a regtest taproot address and its script (a user wallet that holds runes).
+func P2TR(tb testing.TB, seed byte) (string, []byte) {
+	tb.Helper()
+
+	raw := make([]byte, 32)
+	raw[0], raw[31] = 0x77, seed
+
+	key, err := wallet.NewKey(raw)
+	require.NoError(tb, err)
+
+	pub := key.PublicKey()
+
+	addr, err := address.NewAddressTaproot(pub[:], &chaincfg.RegressionNetParams)
+	require.NoError(tb, err)
+
+	return addr.EncodeAddress(), wallet.P2TRPkScript(pub)
+}
+
+// TestRuneID is the rune AddRune configures, TestRuneRefundFee its refund fee in units.
+var TestRuneID = runes.RuneID{Block: 120, Tx: 1}
+
+const (
+	TestRuneTokenID   = uint16(6)
+	TestRuneRefundFee = int64(5_000_000)
+)
+
+// AddRune makes the Bitcoin chain of config bridge a rune to and from the currency of Prime.
+func AddRune(config *oCore.AppConfig) {
+	chain := config.BitcoinChains[common.ChainIDStrBitcoin]
+	chain.RuneRefundFee = SatsWei(TestRuneRefundFee) // 8 decimals, as bitcoin
+	chain.Tokens[TestRuneTokenID] = common.Token{
+		ChainSpecific: TestRuneID.String(), LockUnlock: true, IsWrappedCurrency: true,
+	}
+	chain.DestinationChains[common.ChainIDStrPrime] = append(chain.DestinationChains[common.ChainIDStrPrime],
+		common.TokenPair{
+			SourceTokenID: TestRuneTokenID, DestinationTokenID: TestPrimeTokenID,
+			TrackSourceToken: true, TrackDestinationToken: true,
+		})
 }
 
 // NewTestAppConfig is an app config with a Bitcoin chain and the destinations of the tests: a

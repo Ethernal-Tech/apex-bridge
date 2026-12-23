@@ -126,7 +126,7 @@ func (c *settlementChain) reindex() {
 	addrs := testutil.NewTestAddresses(c.t)
 
 	observer, err := NewBitcoinChainObserver(
-		c.t.Context(), chainCfg, []string{addrs.Bridge, addrs.Fee}, receiver, indexerDB, logger, logger)
+		c.t.Context(), chainCfg, []string{addrs.Bridge, addrs.Fee}, []string{addrs.Bridge}, receiver, indexerDB, logger, logger)
 	require.NoError(c.t, err)
 
 	monitor := btctxprocessor.NewStaleExpectedTxsMonitor(c.db, chainCfg, logger)

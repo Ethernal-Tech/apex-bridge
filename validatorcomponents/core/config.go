@@ -302,9 +302,13 @@ func (appConfig *AppConfig) ValidateDirectionConfig() error {
 		dirConfig := appConfig.DirectionConfig[bc.ChainID]
 
 		for _, tok := range dirConfig.Tokens {
-			if tok.ChainSpecific != bitcointx.CurrencyTokenName {
-				return fmt.Errorf("invalid bitcoin token %s in direction config for chain: %s",
-					tok.ChainSpecific, bc.ChainID)
+			if tok.ChainSpecific == bitcointx.CurrencyTokenName {
+				continue
+			}
+
+			if _, err := bitcointx.ParseRuneToken(tok); err != nil {
+				return fmt.Errorf("invalid bitcoin token %s in direction config for chain: %s: %w",
+					tok.ChainSpecific, bc.ChainID, err)
 			}
 		}
 	}

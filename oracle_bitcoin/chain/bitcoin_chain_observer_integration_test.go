@@ -71,7 +71,7 @@ func TestIntegrationDepositIsIndexedAndClassified(t *testing.T) {
 		cfg, db, processors, &common.BridgingRequestStateUpdaterMock{ReturnNil: true}, nil, indexerDB, logger)
 
 	observer, err := btcchain.NewBitcoinChainObserver(
-		t.Context(), chainCfg, []string{addrs.Bridge, addrs.Fee}, receiver, indexerDB, logger, logger)
+		t.Context(), chainCfg, []string{addrs.Bridge, addrs.Fee}, []string{addrs.Bridge}, receiver, indexerDB, logger, logger)
 	require.NoError(t, err)
 	require.NoError(t, observer.Start())
 

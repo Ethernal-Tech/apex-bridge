@@ -39,6 +39,7 @@ type BitcoinChainObserverImpl struct {
 	ctx                 context.Context
 	config              *oCore.BitcoinChainConfig
 	addressesOfInterest []string
+	rune                *indexer.RuneTrackerConfig
 	indexerDB           indexer.Database
 	txsReceiver         core.BitcoinTxsReceiver
 	indexerLogger       hclog.Logger
@@ -66,10 +67,13 @@ type BitcoinChainObserverImpl struct {
 
 var _ core.BitcoinChainObserver = (*BitcoinChainObserverImpl)(nil)
 
+// NewBitcoinChainObserver creates the observer of a chain. bridgingAddresses are the addresses of interest
+// that hold the bridged rune, when the chain has one.
 func NewBitcoinChainObserver(
 	ctx context.Context,
 	config *oCore.BitcoinChainConfig,
 	addressesOfInterest []string,
+	bridgingAddresses []string,
 	txsReceiver core.BitcoinTxsReceiver,
 	indexerDB indexer.Database,
 	indexerLogger hclog.Logger,
@@ -83,8 +87,19 @@ func NewBitcoinChainObserver(
 		return nil, fmt.Errorf("chain %s: no addresses of interest", config.ChainID)
 	}
 
+	runeToken, err := config.GetRuneToken()
+	if err != nil {
+		return nil, fmt.Errorf("chain %s: %w", config.ChainID, err)
+	}
+
+	var runeConfig *indexer.RuneTrackerConfig
+	if runeToken != nil {
+		runeConfig = &indexer.RuneTrackerConfig{ID: runeToken.ID, BridgingAddresses: bridgingAddresses}
+	}
+
 	bo := &BitcoinChainObserverImpl{
 		ctx:                 ctx,
+		rune:                runeConfig,
 		config:              config,
 		addressesOfInterest: addressesOfInterest,
 		indexerDB:           indexerDB,
@@ -228,6 +243,9 @@ func (bo *BitcoinChainObserverImpl) indexerConfig() indexer.BlockIndexerConfig {
 		StartHash:              bo.config.AnchorConfig.BlockHash,
 		ConfirmationBlockCount: bo.config.ConfirmationBlockCount,
 		AddressesOfInterest:    bo.addressesOfInterest,
+		// the balances of the rune are followed from its etching, so it cannot be added to or changed for
+		// an existing indexer database: a new one has to be synced from the anchor
+		Rune: bo.rune,
 		// a deep reorg stops the indexer: a deposit may already have been claimed and an
 		// operator has to decide.
 		//

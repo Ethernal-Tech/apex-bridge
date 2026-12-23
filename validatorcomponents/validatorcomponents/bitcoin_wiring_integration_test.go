@@ -122,7 +122,7 @@ func TestIntegrationBitcoinWiring(t *testing.T) {
 	receiver := btctxprocessor.NewBtcTxsReceiver(oracleConfig, oracleDB, processors,
 		&common.BridgingRequestStateUpdaterMock{ReturnNil: true}, nil, dbs[common.ChainIDStrBitcoin], logger)
 
-	observer, err := btcchain.NewBitcoinChainObserver(t.Context(), chainCfg, []string{bridgeAddr, feeAddr},
+	observer, err := btcchain.NewBitcoinChainObserver(t.Context(), chainCfg, []string{bridgeAddr, feeAddr}, []string{bridgeAddr},
 		receiver, dbs[common.ChainIDStrBitcoin], logger, logger)
 	require.NoError(t, err)
 	require.NoError(t, observer.Start())

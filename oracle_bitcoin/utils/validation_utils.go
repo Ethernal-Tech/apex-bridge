@@ -61,6 +61,27 @@ func MinHotWalletIncrementSats(config *oCore.BitcoinChainConfig) (*big.Int, erro
 	return MinFeeForBridgingSats(config)
 }
 
+// ValidateRuneRefundTarget checks that a deposit of valueWei bitcoin and runesWei of the rune can be refunded
+// to addr.
+func ValidateRuneRefundTarget(
+	config *oCore.BitcoinChainConfig, appConfig *oCore.AppConfig, addr string, valueWei, runesWei *big.Int,
+) error {
+	network, err := Network(config)
+	if err != nil {
+		return err
+	}
+
+	reserved, err := PkScripts(network, append(append([]string(nil),
+		appConfig.GetBridgingMultisigAddresses(config.ChainID)...), appConfig.GetFeeMultisigAddress(config.ChainID))...)
+	if err != nil {
+		return err
+	}
+
+	_, err = config.ValidateRuneRefund(addr, valueWei, runesWei, network, reserved...)
+
+	return err
+}
+
 // ValidateRefundTarget checks that a refund of valueWei, less the minimum bridging fee, can be
 // paid to addr: the address is valid on the network, its script is of a standard class and the
 // refunded amount is above the dust limit of that class.

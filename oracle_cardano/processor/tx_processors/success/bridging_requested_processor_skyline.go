@@ -12,6 +12,7 @@ import (
 	cChain "github.com/Ethernal-Tech/apex-bridge/oracle_common/chain"
 	cCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	cUtils "github.com/Ethernal-Tech/apex-bridge/oracle_common/utils"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/txbuilder"
 	"github.com/Ethernal-Tech/cardano-infrastructure/indexer"
 	"github.com/Ethernal-Tech/cardano-infrastructure/sendtx"
 	cardanowallet "github.com/Ethernal-Tech/cardano-infrastructure/wallet"
@@ -158,7 +159,7 @@ func (p *BridgingRequestedProcessorSkylineImpl) addBridgingRequestClaim(
 		case common.ChainTypeBitcoinStr:
 			return p.processReceiverBitcoin(
 				cardanoSrcConfig,
-				metadata.DestinationChainID,
+				destChain.Bitcoin,
 				receiver,
 				currencySrcID,
 				destChainInfo.CurrencyTokenID,
@@ -391,8 +392,8 @@ func (p *BridgingRequestedProcessorSkylineImpl) validateReceiver(
 	}
 }
 
-// validateReceiverBitcoin admits wrapped BTC toward BTC only, and a receiver the Bitcoin batcher
-// can pay: the amount (DFM, 1 DFM = 100 sat) goes through the batcher's receiver rule in wei.
+// validateReceiverBitcoin admits wrapped BTC toward BTC and AP3X toward the rune only, and a receiver the
+// Bitcoin batcher can pay: the amount (DFM, 1 DFM = 100 sat) goes through the batcher's receiver rule in wei.
 func (p *BridgingRequestedProcessorSkylineImpl) validateReceiverBitcoin(
 	ctx *receiverValidationCtxCardanoSrc,
 	receiver *sendtx.BridgingRequestMetadataTransaction,
@@ -402,14 +403,19 @@ func (p *BridgingRequestedProcessorSkylineImpl) validateReceiverBitcoin(
 		return fmt.Errorf("no bitcoin receiver rule for destination %s", ctx.metadata.DestinationChainID)
 	}
 
-	if err := ctx.bitcoinRule.ValidateTokenPair(tokenPair, ctx.cardanoSrcConfig.ChainID, ctx.CurrencySrcID); err != nil {
+	validatePair, validateAddr := ctx.bitcoinRule.ValidateTokenPair, ctx.bitcoinRule.ValidateReceiver
+	if ctx.bitcoinRule.IsRunePair(tokenPair) {
+		validatePair, validateAddr = ctx.bitcoinRule.ValidateRuneTokenPair, ctx.bitcoinRule.ValidateRuneReceiver
+	}
+
+	if err := validatePair(tokenPair, ctx.cardanoSrcConfig.ChainID, ctx.CurrencySrcID); err != nil {
 		return fmt.Errorf("invalid receiver. metadata: %v, receiver: %v, err: %w", ctx.metadata, receiver, err)
 	}
 
 	receiverAddr := strings.Join(receiver.Address, "")
 	amountWei := common.DfmToWei(new(big.Int).SetUint64(receiver.Amount))
 
-	if err := ctx.bitcoinRule.ValidateReceiver(receiverAddr, amountWei); err != nil {
+	if err := validateAddr(receiverAddr, amountWei); err != nil {
 		return fmt.Errorf("invalid bitcoin receiver. metadata: %v, receiver: %v, err: %w", ctx.metadata, receiver, err)
 	}
 
@@ -888,31 +894,65 @@ func mapBCMetadataToCurrent(
 // source as on every other path.
 func (p *BridgingRequestedProcessorSkylineImpl) processReceiverBitcoin(
 	cardanoSrcConfig *cCore.CardanoChainConfig,
-	destinationChainID string,
+	destConfig *cCore.BitcoinChainConfig,
 	receiver *sendtx.BridgingRequestMetadataTransaction,
 	currencySrcID, currencyDestID uint16,
 	totalTokensAmount *cCore.TotalTokensAmount,
 ) (*cCore.BridgingRequestReceiver, error) {
+	destinationChainID := destConfig.ChainID
+
 	tokenPair, err := cUtils.GetTokenPair(
 		cardanoSrcConfig.DestinationChains, cardanoSrcConfig.ChainID, destinationChainID, receiver.TokenID)
 	if err != nil {
 		return nil, err
 	}
 
-	// validation (BitcoinReceiverRule.ValidateTokenPair) admits only the currency; checked again so
-	// that nothing else can ever be shaped as a BTC payout
+	runeToken, err := destConfig.GetRuneToken()
+	if err != nil {
+		return nil, err
+	}
+
+	amountWei := common.DfmToWei(new(big.Int).SetUint64(receiver.Amount)) // 1 DFM = 100 sat or rune units
+	trackSource := cardanoSrcConfig.AlwaysTrackCurrencyAndWrappedCurrency || tokenPair.TrackSourceToken
+
+	if runeToken != nil && tokenPair.DestinationTokenID == runeToken.TokenID {
+		postageWei, err := common.SatsToWei(big.NewInt(txbuilder.RunePostage))
+		if err != nil {
+			return nil, err
+		}
+
+		// the bridge pays the postage from its bitcoin, whether the pair is tracked or not
+		totalTokensAmount.TrackDestTokenAmount(postageWei, big.NewInt(0))
+
+		if tokenPair.TrackDestinationToken {
+			totalTokensAmount.TrackDestTokenAmount(big.NewInt(0), amountWei)
+		}
+
+		if trackSource {
+			totalTokensAmount.TrackSourceTokenAmount(
+				tokenPair.SourceTokenID, currencySrcID, amountWei, cardanoSrcConfig.Tokens)
+		}
+
+		return &cCore.BridgingRequestReceiver{
+			DestinationAddress: strings.Join(receiver.Address, ""),
+			Amount:             postageWei,
+			AmountWrapped:      amountWei,
+			TokenId:            tokenPair.DestinationTokenID,
+		}, nil
+	}
+
+	// validation (BitcoinReceiverRule.ValidateTokenPair) admits only the currency besides the rune; checked
+	// again so that nothing else can ever be shaped as a BTC payout
 	if tokenPair.DestinationTokenID != currencyDestID {
 		return nil, fmt.Errorf("bitcoin chain %s pays BTC only: destination token %d is not its currency %d",
 			destinationChainID, tokenPair.DestinationTokenID, currencyDestID)
 	}
 
-	amountWei := common.DfmToWei(new(big.Int).SetUint64(receiver.Amount)) // 1 DFM = 100 sat
-
 	if tokenPair.TrackDestinationToken {
 		totalTokensAmount.TrackDestTokenAmount(amountWei, big.NewInt(0))
 	}
 
-	if cardanoSrcConfig.AlwaysTrackCurrencyAndWrappedCurrency || tokenPair.TrackSourceToken {
+	if trackSource {
 		totalTokensAmount.TrackSourceTokenAmount(
 			tokenPair.SourceTokenID, currencySrcID, amountWei, cardanoSrcConfig.Tokens)
 	}
