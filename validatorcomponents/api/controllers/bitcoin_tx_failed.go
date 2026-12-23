@@ -39,7 +39,8 @@ type BitcoinChainAPI struct {
 }
 
 // ErrBitcoinFailureDetectionUnavailable is returned for a Bitcoin deposit that is neither known to the
-// bridge nor confirmed when the chain has no conflict source: whether it failed cannot be told.
+// bridge nor confirmed when the chain has no conflict source or the source cannot answer now: whether
+// the deposit failed cannot be told.
 var ErrBitcoinFailureDetectionUnavailable = errors.New("bitcoin failure detection is not available")
 
 // hasBitcoinTxFailed is the Bitcoin "tx failed" rule (the ttl of the other chains is not used):

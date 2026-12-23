@@ -83,7 +83,8 @@ func (t *Tracker) Close() error {
 
 // Deposit returns what is known about the deposit. If it is not followed yet and the node has it, it
 // is followed from now on. nil is returned for a transaction the node does not know or that does not
-// pay the bridge.
+// pay the bridge. While the indexer does not have the block of a spender that was found (it syncs again,
+// maybe another chain), the answer is ErrBitcoinFailureDetectionUnavailable.
 func (t *Tracker) Deposit(txid indexer.Hash) (*controllers.BitcoinDeposit, error) {
 	known, err := t.store.get(txid)
 	if err != nil {
@@ -93,6 +94,18 @@ func (t *Tracker) Deposit(txid indexer.Hash) (*controllers.BitcoinDeposit, error
 	if known == nil {
 		if known, err = t.follow(txid); err != nil || known == nil {
 			return nil, err
+		}
+	}
+
+	for _, spender := range known.Spenders {
+		hash, err := t.view.GetBlockHash(spender.Height)
+		if err != nil && !errors.Is(err, indexer.ErrNotFound) {
+			return nil, fmt.Errorf("confirmed block %d: %w", spender.Height, err)
+		}
+
+		if err != nil || hash != spender.BlockHash {
+			return nil, fmt.Errorf("%w: block %d of a conflicting transaction is not confirmed any more",
+				controllers.ErrBitcoinFailureDetectionUnavailable, spender.Height)
 		}
 	}
 
@@ -176,10 +189,12 @@ func (t *Tracker) Run(ctx context.Context) {
 // followed.
 func (t *Tracker) scan(ctx context.Context) error {
 	for ctx.Err() == nil {
-		deposits, cursor, err := t.store.all()
-		if err != nil || len(deposits) == 0 {
+		snap, err := t.store.snapshot()
+		if err != nil || len(snap.deposits) == 0 {
 			return err
 		}
+
+		cursor := snap.cursor
 
 		latest, err := t.view.GetLatestConfirmedPoint()
 		if err != nil {
@@ -207,7 +222,7 @@ func (t *Tracker) scan(ctx context.Context) error {
 			return nil
 		}
 
-		if err := t.scanBlock(ctx, deposits, *cursor); err != nil {
+		if err := t.scanBlock(ctx, snap); err != nil {
 			return err
 		}
 	}
@@ -215,8 +230,8 @@ func (t *Tracker) scan(ctx context.Context) error {
 	return nil
 }
 
-func (t *Tracker) scanBlock(ctx context.Context, deposits []*deposit, cursor indexer.BlockPoint) error {
-	height := cursor.Height + 1
+func (t *Tracker) scanBlock(ctx context.Context, snap *snapshot) error {
+	height := snap.cursor.Height + 1
 
 	hash, err := t.view.GetBlockHash(height)
 	if err != nil {
@@ -233,7 +248,7 @@ func (t *Tracker) scanBlock(ctx context.Context, deposits []*deposit, cursor ind
 
 	followed := make(map[wire.OutPoint][]*deposit)
 
-	for _, d := range deposits {
+	for _, d := range snap.deposits {
 		for _, in := range d.Tx.Inputs {
 			op := wire.OutPoint{Hash: in.TxID, Index: in.Vout}
 			followed[op] = append(followed[op], d)
@@ -272,13 +287,13 @@ func (t *Tracker) scanBlock(ctx context.Context, deposits []*deposit, cursor ind
 		}
 	}
 
-	for _, d := range deposits {
+	for _, d := range snap.deposits {
 		if d.Since.Height+retentionBlocks < height {
 			done = append(done, d)
 		}
 	}
 
-	return t.store.advance(cursor, indexer.BlockPoint{Height: height, Hash: hash}, changed, done)
+	return t.store.advance(snap, indexer.BlockPoint{Height: height, Hash: hash}, changed, done)
 }
 
 // newTx keeps what the API needs of a transaction: what it spends and what it pays.

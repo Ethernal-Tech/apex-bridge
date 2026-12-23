@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/Ethernal-Tech/apex-bridge/validatorcomponents/api/controllers"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/provider"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -233,8 +234,11 @@ func TestTrackerKeepsDepositsForAWhile(t *testing.T) {
 
 	last := *c.blocks[retentionBlocks]
 	before := *c.blocks[retentionBlocks-1]
+	snap, err := tracker.store.snapshot()
+	require.NoError(t, err)
+	require.Equal(t, d.Since, snap.cursor)
 	require.NoError(t, tracker.store.advance(
-		d.Since, indexer.BlockPoint{Height: before.Height, Hash: before.Hash}, nil, nil))
+		snap, indexer.BlockPoint{Height: before.Height, Hash: before.Hash}, nil, nil))
 	require.NoError(t, tracker.scan(t.Context()))
 	require.Equal(t, []int64{last.Height}, c.fetched)
 	require.Empty(t, spenders(t, tracker, deposit))
@@ -247,34 +251,38 @@ func TestTrackerKeepsDepositsForAWhile(t *testing.T) {
 	require.Nil(t, found)
 }
 
-// A deposit that is added while a block is looked through may have its input spent in that block, so the
-// block is looked through again.
+// AD-1310: a deposit that is added while a block is looked through may have its input spent in that
+// block, so the block is looked through again, also when the search had not passed the deposit yet.
 func TestTrackerDepositAddedDuringScan(t *testing.T) {
 	t.Parallel()
 
-	c := newChain()
-	tracker := newTestTracker(t, c, filepath.Join(t.TempDir(), "d.db"))
-	first := c.send(tx(bridgeScript, 5, 1))
-	require.Empty(t, spenders(t, tracker, first))
+	for name, addAtFetch := range map[string]int{"at the block of the scan": 0, "below the block of the scan": 1} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	late := tx(bridgeScript, 5, 2)
-	since := indexer.BlockPoint{Height: 0, Hash: c.blocks[0].Hash}
-	conflict1, conflict2 := tx([]byte{0x51}, 5, 1), tx([]byte{0x51}, 5, 2)
+			c := newChain()
+			tracker := newTestTracker(t, c, filepath.Join(t.TempDir(), "d.db"))
+			first := c.send(tx(bridgeScript, 5, 1))
+			require.Empty(t, spenders(t, tracker, first))
 
-	c.mine(conflict1)
-	c.mine(conflict2)
+			late := tx(bridgeScript, 5, 2)
+			since := indexer.BlockPoint{Height: 0, Hash: c.blocks[0].Hash}
+			conflict1, conflict2 := tx([]byte{0x51}, 5, 1), tx([]byte{0x51}, 5, 2)
 
-	c.onFetch = func() {
-		if len(c.fetched) == 2 { // block 1 is stored, block 2 was just asked for
-			require.NoError(t, tracker.store.add(&deposit{Tx: newTx(late.TxHash(), late), Since: since}, 10))
-		}
+			c.mine(conflict1, conflict2)
+			c.mine()
+
+			c.onFetch = func() {
+				if len(c.fetched) == addAtFetch {
+					require.NoError(t, tracker.store.add(&deposit{Tx: newTx(late.TxHash(), late), Since: since}, 10))
+				}
+			}
+
+			require.NoError(t, tracker.scan(t.Context()))
+			require.Equal(t, []indexer.Hash{conflict1.TxHash()}, spenders(t, tracker, first), "listed once")
+			require.Equal(t, []indexer.Hash{conflict2.TxHash()}, spenders(t, tracker, late.TxHash()))
+		})
 	}
-
-	// the deposit comes when blocks 1 and 2 were fetched once
-	c.mine()
-	require.NoError(t, tracker.scan(t.Context()))
-	require.Equal(t, []indexer.Hash{conflict1.TxHash()}, spenders(t, tracker, first), "found twice, listed once")
-	require.Equal(t, []indexer.Hash{conflict2.TxHash()}, spenders(t, tracker, late.TxHash()))
 }
 
 func TestTrackerReplacedChain(t *testing.T) {
@@ -293,13 +301,21 @@ func TestTrackerReplacedChain(t *testing.T) {
 	blocks := c.blocks
 	c.blocks = blocks[:1]
 
+	requireUnavailable := func() {
+		t.Helper()
+
+		_, err := tracker.Deposit(deposit)
+		require.ErrorIs(t, err, controllers.ErrBitcoinFailureDetectionUnavailable)
+	}
+
 	require.NoError(t, tracker.scan(t.Context()))
-	require.Len(t, spenders(t, tracker, deposit), 1)
+	requireUnavailable()
 
 	// it comes to another block at that height: what was found is dropped, and the deposit is followed anew
 	c.mine()
 	c.blocks[1].Hash = indexer.Hash{0xff}
 
+	requireUnavailable()
 	require.NoError(t, tracker.scan(t.Context()))
 	require.Empty(t, spenders(t, tracker, deposit))
 }

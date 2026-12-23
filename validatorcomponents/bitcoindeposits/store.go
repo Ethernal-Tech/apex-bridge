@@ -2,7 +2,6 @@ package bitcoindeposits
 
 import (
 	"encoding/json"
-	"fmt"
 	"slices"
 	"time"
 
@@ -81,30 +80,44 @@ func (s *store) get(txid indexer.Hash) (result *deposit, err error) {
 	return result, err
 }
 
-// all returns the followed deposits and the last block looked through, which is nil only when there are
-// no deposits.
-func (s *store) all() (deposits []*deposit, cursor *indexer.BlockPoint, err error) {
-	err = s.db.View(func(tx *bbolt.Tx) error {
-		if cursor, err = getCursor(tx); err != nil {
+// snapshot is what a block is looked through with.
+type snapshot struct {
+	deposits []*deposit
+	// cursor is the last block looked through; it is set when there are deposits
+	cursor indexer.BlockPoint
+	// added changes with every deposit that is added
+	added uint64
+}
+
+func (s *store) snapshot() (*snapshot, error) {
+	result := &snapshot{}
+
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		bucket := tx.Bucket(depositsBucket)
+		result.added = bucket.Sequence()
+
+		cursor, err := getCursor(tx)
+		if err != nil {
 			return err
 		}
 
-		return tx.Bucket(depositsBucket).ForEach(func(_, data []byte) error {
+		if cursor != nil {
+			result.cursor = *cursor
+		}
+
+		return bucket.ForEach(func(_, data []byte) error {
 			var d *deposit
 			if err := json.Unmarshal(data, &d); err != nil {
 				return err
 			}
 
-			deposits = append(deposits, d)
+			result.deposits = append(result.deposits, d)
 
 			return nil
 		})
 	})
-	if err == nil && len(deposits) > 0 && cursor == nil {
-		err = fmt.Errorf("%d bitcoin deposits are followed from no block", len(deposits))
-	}
 
-	return deposits, cursor, err
+	return result, err
 }
 
 // add starts to follow a deposit. A block above d.Since may have been looked through already, without
@@ -133,20 +146,20 @@ func (s *store) add(d *deposit, limit int) error {
 			}
 		}
 
+		// a block that is looked through right now is not looked through for this deposit, see advance
+		if _, err := bucket.NextSequence(); err != nil {
+			return err
+		}
+
 		return putDeposit(tx, d)
 	})
 }
 
-// advance stores what the block after from changed. It does nothing when the search was moved in the
-// meantime: the block is looked through again then.
-func (s *store) advance(from, to indexer.BlockPoint, changed, done []*deposit) error {
+// advance stores what the block to, the one after the snapshot, changed. It does nothing when a deposit
+// was added after the snapshot: the block is looked through again then, for the new deposit too.
+func (s *store) advance(from *snapshot, to indexer.BlockPoint, changed, done []*deposit) error {
 	return s.db.Update(func(tx *bbolt.Tx) error {
-		cursor, err := getCursor(tx)
-		if err != nil {
-			return err
-		}
-
-		if cursor == nil || *cursor != from {
+		if tx.Bucket(depositsBucket).Sequence() != from.added {
 			return nil
 		}
 
