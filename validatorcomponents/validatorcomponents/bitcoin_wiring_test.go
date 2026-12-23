@@ -7,7 +7,6 @@ import (
 	"math/big"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -116,16 +115,16 @@ func TestBitcoinChainsForAPI(t *testing.T) {
 
 	t.Cleanup(func() { require.NoError(t, dbs.close()) })
 
-	var logs bytes.Buffer
+	dir := t.TempDir()
 
-	chains, err := bitcoinChainsForAPI(cfg, dbs, hclog.New(&hclog.LoggerOptions{Output: &logs, Level: hclog.Info}))
+	chains, trackers, err := bitcoinChainsForAPI(t.Context(), dir, cfg, dbs, hclog.NewNullLogger())
 	require.NoError(t, err)
 	require.Len(t, chains, 1)
-	require.Equal(t, 1, strings.Count(logs.String(), "No conflict source for the bitcoin chain"),
-		"logged once per chain at startup")
 	require.Equal(t, [][]byte{scripts.Bridge.PkScript()}, chains["bitcoin"].BridgeScripts)
 	require.NotNil(t, chains["bitcoin"].DB)
-	require.Nil(t, chains["bitcoin"].Conflicts, "no conflict source in production yet: not seen is pending")
+	require.Same(t, trackers["bitcoin"], chains["bitcoin"].Conflicts)
+	require.FileExists(t, filepath.Join(dir, "bitcoin_deposits.db"))
+	require.NoError(t, trackers.close())
 
 	cfg.BridgingAddressesManager = func() common.BridgingAddressesManager {
 		m := &bam.BridgingAddressesManagerMock{}
@@ -134,7 +133,7 @@ func TestBitcoinChainsForAPI(t *testing.T) {
 		return m
 	}()
 
-	_, err = bitcoinChainsForAPI(cfg, dbs, hclog.NewNullLogger())
+	_, _, err = bitcoinChainsForAPI(t.Context(), dir, cfg, dbs, hclog.NewNullLogger())
 	require.ErrorContains(t, err, "bridging addresses of chain bitcoin")
 }
 

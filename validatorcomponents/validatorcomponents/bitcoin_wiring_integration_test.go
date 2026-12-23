@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -139,18 +140,6 @@ func TestIntegrationBitcoinWiring(t *testing.T) {
 
 	const paid = 102_100
 
-	userAddr := node.NewAddress(t)
-	fundTxID := node.Fund(t, userAddr, 1_000_000)
-
-	var unspent []struct {
-		TxID string `json:"txid"`
-		Vout uint32 `json:"vout"`
-	}
-
-	node.WalletCall(t, "listunspent", &unspent, 1, 9_999_999, []string{userAddr})
-	require.Len(t, unspent, 1)
-	require.Equal(t, fundTxID, unspent[0].TxID)
-
 	noteScript, err := sendtx.NoteScript(&sendtx.Note{
 		Type: sendtx.TypeBridge, DestChainID: common.ChainIDIntNexus,
 		Receiver: sendtx.Receiver{
@@ -163,27 +152,60 @@ func TestIntegrationBitcoinWiring(t *testing.T) {
 	pushes, err := txscript.PushedData(noteScript)
 	require.NoError(t, err)
 
-	var rawHex string
+	const coinSats = 1_000_000
 
-	node.WalletCall(t, "createrawtransaction", &rawHex,
-		[]map[string]any{{"txid": unspent[0].TxID, "vout": unspent[0].Vout}},
-		[]map[string]any{
-			{bridgeAddr: regtest.FormatBTC(paid)},
-			{node.NewAddress(t): regtest.FormatBTC(800_000)},
-			{"data": hex.EncodeToString(pushes[0])},
-		})
-
-	var signed struct {
-		Hex      string `json:"hex"`
-		Complete bool   `json:"complete"`
+	type coin struct {
+		TxID string `json:"txid"`
+		Vout uint32 `json:"vout"`
 	}
 
-	node.WalletCall(t, "signrawtransactionwithwallet", &signed, rawHex)
-	require.True(t, signed.Complete)
+	newCoin := func() coin {
+		t.Helper()
 
-	var depositTxID string
+		addr := node.NewAddress(t)
+		fundTxID := node.Fund(t, addr, coinSats)
 
-	node.Call(t, "sendrawtransaction", &depositTxID, signed.Hex)
+		var unspent []coin
+
+		node.WalletCall(t, "listunspent", &unspent, 1, 9_999_999, []string{addr})
+		require.Len(t, unspent, 1)
+		require.Equal(t, fundTxID, unspent[0].TxID)
+
+		return unspent[0]
+	}
+
+	// send spends the coin: bridged goes to the bridging address with the note (nothing when it is 0) and
+	// the rest, less the fee, to the wallet
+	send := func(from coin, bridged, fee int64) string {
+		t.Helper()
+
+		outputs := []map[string]any{{node.NewAddress(t): regtest.FormatBTC(coinSats - bridged - fee)}}
+		if bridged > 0 {
+			outputs = append(outputs, map[string]any{bridgeAddr: regtest.FormatBTC(bridged)},
+				map[string]any{"data": hex.EncodeToString(pushes[0])})
+		}
+
+		var rawHex string
+
+		node.WalletCall(t, "createrawtransaction", &rawHex,
+			[]map[string]any{{"txid": from.TxID, "vout": from.Vout}}, outputs)
+
+		var signed struct {
+			Hex      string `json:"hex"`
+			Complete bool   `json:"complete"`
+		}
+
+		node.WalletCall(t, "signrawtransactionwithwallet", &signed, rawHex)
+		require.True(t, signed.Complete)
+
+		var txid string
+
+		node.Call(t, "sendrawtransaction", &txid, signed.Hex)
+
+		return txid
+	}
+
+	depositTxID := send(newCoin(), paid, 97_900)
 
 	node.Mine(t, 4)
 
@@ -217,8 +239,22 @@ func TestIntegrationBitcoinWiring(t *testing.T) {
 
 	states := NewBridgingRequestStateManager(vcDB, logger)
 
-	chainsAPI, err := bitcoinChainsForAPI(oracleConfig, dbs, logger)
+	trackersCtx, stopTrackers := context.WithCancel(t.Context())
+
+	chainsAPI, trackers, err := bitcoinChainsForAPI(trackersCtx, dir, oracleConfig, dbs, logger)
 	require.NoError(t, err)
+
+	var running sync.WaitGroup
+
+	for _, tracker := range trackers {
+		running.Go(func() { tracker.Run(trackersCtx) })
+	}
+
+	t.Cleanup(func() {
+		stopTrackers()
+		running.Wait()
+		require.NoError(t, trackers.close())
+	})
 
 	mux := http.NewServeMux()
 
@@ -290,7 +326,36 @@ func TestIntegrationBitcoinWiring(t *testing.T) {
 	unseen := "00000000000000000000000000000000000000000000000000000000000000aa"
 
 	status := getJSON("/OracleState/GetHasTxFailed?chainId=bitcoin&ttl=1&txHash="+unseen, &failed)
-	require.Equal(t, http.StatusNotImplemented, status, "no conflict source: unknown is not reported as false")
+	require.Equal(t, http.StatusOK, status)
+	require.False(t, failed.Failed)
+
+	// AD-1310: a deposit whose coin is spent elsewhere has failed, once that is confirmed; one replaced by
+	// a deposit with the same note has not, and the API tells the txid of the replacement
+	hasFailed := func(txid string) (resp response.HasTxFailedResponse) {
+		t.Helper()
+		require.Equal(t, http.StatusOK, getJSON("/OracleState/GetHasTxFailed?chainId=bitcoin&ttl=1&txHash="+txid, &resp))
+
+		return resp
+	}
+
+	lostCoin, replacedCoin := newCoin(), newCoin()
+	lost, replaced := send(lostCoin, paid, 1_000), send(replacedCoin, paid, 1_000)
+
+	require.Equal(t, response.HasTxFailedResponse{}, hasFailed(lost))
+	require.Equal(t, response.HasTxFailedResponse{}, hasFailed(replaced))
+
+	send(lostCoin, 0, 20_000)
+	replacement := send(replacedCoin, 2*paid, 20_000)
+
+	// the conflicts are in the mempool only, then one block deep: not confirmed at a depth of 2
+	require.Equal(t, response.HasTxFailedResponse{}, hasFailed(lost))
+	node.Mine(t, 1)
+	require.Equal(t, response.HasTxFailedResponse{}, hasFailed(lost))
+	node.Mine(t, 1)
+
+	require.Eventually(t, func() bool { return hasFailed(lost).Failed }, 60*time.Second, 500*time.Millisecond)
+	require.Equal(t, response.HasTxFailedResponse{ReplacedBy: replacement}, hasFailed(replaced))
+	require.Equal(t, response.HasTxFailedResponse{}, hasFailed(replacement))
 
 	require.Equal(t, http.StatusBadRequest, getJSON(
 		"/OracleState/GetHasTxFailed?chainId=bitcoin&ttl=1&txHash=abcd", nil))
@@ -328,8 +393,9 @@ func TestIntegrationBitcoinWiring(t *testing.T) {
 	require.Equal(t, float32(confirmed.Height), gauges["t.indexers.bitcoin_confirmed_height.bitcoin"])
 	require.GreaterOrEqual(t, gauges["t.indexers.bitcoin_head_height.bitcoin"],
 		gauges["t.indexers.bitcoin_confirmed_height.bitcoin"])
-	require.Equal(t, float32(1), gauges["t.batcher.bitcoin_bridge_utxo_count.bitcoin"])
-	require.Equal(t, float32(paid), gauges["t.batcher.hotwallet_bitcoinBridging_low.bitcoin"])
+	// the first deposit and the replacement
+	require.Equal(t, float32(2), gauges["t.batcher.bitcoin_bridge_utxo_count.bitcoin"])
+	require.Equal(t, float32(3*paid), gauges["t.batcher.hotwallet_bitcoinBridging_low.bitcoin"])
 	require.Equal(t, float32(200_000), gauges["t.batcher.hotwallet_fee_low.bitcoin"])
 	t.Logf("gauges: %v", gauges)
 }

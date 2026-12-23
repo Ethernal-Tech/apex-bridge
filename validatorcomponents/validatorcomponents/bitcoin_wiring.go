@@ -16,6 +16,7 @@ import (
 	btcutils "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/utils"
 	oracleCommonCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	"github.com/Ethernal-Tech/apex-bridge/validatorcomponents/api/controllers"
+	"github.com/Ethernal-Tech/apex-bridge/validatorcomponents/bitcoindeposits"
 	"github.com/Ethernal-Tech/apex-bridge/validatorcomponents/core"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
 	indexerbbolt "github.com/Ethernal-Tech/bitcoin-infrastructure/indexer/db/bbolt"
@@ -168,32 +169,65 @@ func (d bitcoinIndexerDbs) forTelemetry() map[string]BitcoinTelemetryStore {
 	return result
 }
 
-// bitcoinChainsForAPI is what the API reads of every Bitcoin chain: its indexer's confirmed view and
-// the scripts of its bridging addresses. No conflict source is given yet (see
-// controllers.BitcoinChainAPI.Conflicts), which is logged once per chain.
+// bitcoinDepositTrackers are the conflict sources of the API, by chain id. Each has a database of its
+// own, closed after the API and the trackers have stopped.
+type bitcoinDepositTrackers map[string]*bitcoindeposits.Tracker
+
+func (d bitcoinDepositTrackers) close() error {
+	errs := make([]error, 0)
+
+	for chainID, tracker := range d {
+		if err := tracker.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("failed to close bitcoin deposits db of %s. err %w", chainID, err))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// bitcoinChainsForAPI is what the API reads of every Bitcoin chain: its indexer's confirmed view, the
+// scripts of its bridging addresses, and the tracker of unconfirmed deposits, which the caller runs and
+// closes.
 func bitcoinChainsForAPI(
-	config *oracleCommonCore.AppConfig, dbs bitcoinIndexerDbs, logger hclog.Logger,
-) (map[string]*controllers.BitcoinChainAPI, error) {
+	ctx context.Context, dbsPath string, config *oracleCommonCore.AppConfig, dbs bitcoinIndexerDbs, logger hclog.Logger,
+) (_ map[string]*controllers.BitcoinChainAPI, _ bitcoinDepositTrackers, err error) {
 	result := make(map[string]*controllers.BitcoinChainAPI, len(dbs))
+	trackers := make(bitcoinDepositTrackers, len(dbs))
+
+	defer func() {
+		if err != nil {
+			_ = trackers.close()
+		}
+	}()
 
 	for chainID, chainConfig := range config.BitcoinChains {
 		network, err := btcutils.Network(chainConfig)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		scripts, err := btcutils.PkScripts(network, config.GetBridgingMultisigAddresses(chainID)...)
 		if err != nil {
-			return nil, fmt.Errorf("bridging addresses of chain %s: %w", chainID, err)
+			return nil, nil, fmt.Errorf("bridging addresses of chain %s: %w", chainID, err)
 		}
 
-		result[chainID] = &controllers.BitcoinChainAPI{DB: dbs[chainID], BridgeScripts: scripts}
+		client, err := provider.NewBitcoindClient(chainConfig.NodeRPC.ProviderConfig(network))
+		if err != nil {
+			return nil, nil, fmt.Errorf("bitcoin node client of chain %s: %w", chainID, err)
+		}
 
-		logger.Info("No conflict source for the bitcoin chain: the API answers 501 for a bitcoin deposit that is "+
-			"neither known to the bridge nor confirmed", "chainID", chainID)
+		tracker, err := bitcoindeposits.NewTracker(
+			ctx, filepath.Join(dbsPath, chainID+"_deposits.db"), client, dbs[chainID], scripts,
+			logger.Named("deposits_"+chainID))
+		if err != nil {
+			return nil, nil, fmt.Errorf("chain %s: %w", chainID, err)
+		}
+
+		trackers[chainID] = tracker
+		result[chainID] = &controllers.BitcoinChainAPI{DB: dbs[chainID], BridgeScripts: scripts, Conflicts: tracker}
 	}
 
-	return result, nil
+	return result, trackers, nil
 }
 
 // bitcoinBaseRates builds, for every Bitcoin chain, the function the telemetry worker reads the base
