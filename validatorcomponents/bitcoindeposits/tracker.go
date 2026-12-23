@@ -20,9 +20,9 @@ import (
 )
 
 const (
-	// retentionBlocks is how long a deposit is kept, about four weeks: twice the time after which nodes
-	// drop an unconfirmed transaction.
-	retentionBlocks = 4032
+	// retention is how long after it was seen a deposit is looked for in the blocks: twice the time after
+	// which nodes drop an unconfirmed transaction.
+	retention = 4 * 7 * 24 * time.Hour
 	// maxDeposits bounds the store. Each entry was a real transaction in the mempool of the node.
 	maxDeposits = 10_000
 
@@ -141,7 +141,7 @@ func (t *Tracker) follow(txid indexer.Hash) (*deposit, error) {
 		return nil, nil
 	}
 
-	result := &deposit{Tx: newTx(txid, msg), Since: *latest, Cursor: *latest}
+	result := &deposit{Tx: newTx(txid, msg), SeenAt: time.Now().UTC().Unix(), Since: *latest, Cursor: *latest}
 
 	if err := t.store.add(result, t.maxDeposits); err != nil {
 		return nil, err
@@ -350,7 +350,7 @@ func (t *Tracker) scanBlock(ctx context.Context, deposits []*deposit) error {
 	var changed, removed []*deposit
 
 	for _, d := range deposits {
-		if confirmed[d] || d.Since.Height+retentionBlocks < height {
+		if confirmed[d] || block.Time > d.SeenAt+int64(retention/time.Second) {
 			removed = append(removed, d)
 
 			continue

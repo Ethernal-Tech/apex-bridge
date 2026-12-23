@@ -18,7 +18,10 @@ var depositsBucket = []byte("Deposits")
 // deposit is an unconfirmed deposit that is followed.
 type deposit struct {
 	Tx *indexer.Tx `json:"tx"`
-	// Since is the latest confirmed block when the deposit was seen in the mempool
+	// SeenAt is when the deposit was seen in the mempool, in Unix seconds
+	SeenAt int64 `json:"seenAt"`
+	// Since is the latest confirmed block of the indexer at that time. While the indexer syncs it can be
+	// much older than SeenAt.
 	Since indexer.BlockPoint `json:"since"`
 	// Cursor is the last confirmed block that was looked through for this deposit. Each deposit has its
 	// own, so following another one or another chain changes nothing for the rest.

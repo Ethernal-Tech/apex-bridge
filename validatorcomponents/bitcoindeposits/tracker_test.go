@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/Ethernal-Tech/apex-bridge/validatorcomponents/api/controllers"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
@@ -214,6 +215,8 @@ func TestTrackerDeposit(t *testing.T) {
 	require.ErrorIs(t, err, errTooManyDeposits)
 }
 
+// AD-1310: a deposit is kept for a time after it was seen. How many blocks the indexer is behind then
+// does not matter.
 func TestTrackerKeepsDepositsForAWhile(t *testing.T) {
 	t.Parallel()
 
@@ -224,26 +227,29 @@ func TestTrackerKeepsDepositsForAWhile(t *testing.T) {
 
 	delete(c.mempool, txid)
 
-	for range retentionBlocks {
-		c.mine()
-	}
-
-	// only the last block matters here
 	d, err := tracker.store.get(txid)
 	require.NoError(t, err)
 
-	last := *c.blocks[retentionBlocks]
-	before := *c.blocks[retentionBlocks-1]
+	end := d.SeenAt + int64(retention/time.Second)
 
-	require.Equal(t, d.Since, d.Cursor)
+	for range 5000 {
+		c.mine()
+	}
 
-	d.Cursor = indexer.BlockPoint{Height: before.Height, Hash: before.Hash}
+	// only the last blocks matter here
+	last := c.blocks[len(c.blocks)-1]
+	d.Cursor = indexer.BlockPoint{Height: last.Height, Hash: last.Hash}
 	require.NoError(t, tracker.store.update([]*deposit{d}, nil))
+
+	c.mine()
+	c.blocks[len(c.blocks)-1].Time = end
+
 	require.NoError(t, tracker.scan(t.Context()))
-	require.Equal(t, []int64{last.Height}, c.fetched)
 	require.Empty(t, spenders(t, tracker, txid))
 
 	c.mine()
+	c.blocks[len(c.blocks)-1].Time = end + 1
+
 	require.NoError(t, tracker.scan(t.Context()))
 
 	found, err := tracker.Deposit(txid)
