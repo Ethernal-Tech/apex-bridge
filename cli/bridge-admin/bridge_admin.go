@@ -171,12 +171,32 @@ func GetBridgeAdminCommand() *cobra.Command {
 		Run: common.GetCliRunCommand(setRelayerFeeTokenParamsData),
 	}
 
-	gatewayPauseCmd := newGatewayCommand(
-		"gateway-pause", "pause the gateway: stops withdraw and deposit (owner only)", gatewayPauseParamsData)
-	gatewayUnpauseCmd := newGatewayCommand(
-		"gateway-unpause", "unpause the gateway (owner only)", gatewayUnpauseParamsData)
-	gatewayFundCmd := newGatewayCommand(
-		"gateway-fund", "add currency token liquidity to the gateway hot wallet (approve and fund)", gatewayFundParamsData)
+	gatewayPauseCmd := &cobra.Command{
+		Use:   "gateway-pause",
+		Short: "pause the gateway: stops withdraw and deposit (owner only)",
+		PreRunE: func(_ *cobra.Command, _ []string) error {
+			return gatewayPauseParamsData.ValidateFlags()
+		},
+		Run: common.GetCliRunCommand(gatewayPauseParamsData),
+	}
+
+	gatewayUnpauseCmd := &cobra.Command{
+		Use:   "gateway-unpause",
+		Short: "unpause the gateway (owner only)",
+		PreRunE: func(_ *cobra.Command, _ []string) error {
+			return gatewayUnpauseParamsData.ValidateFlags()
+		},
+		Run: common.GetCliRunCommand(gatewayUnpauseParamsData),
+	}
+
+	gatewayFundCmd := &cobra.Command{
+		Use:   "gateway-fund",
+		Short: "add currency token liquidity to the gateway hot wallet (approve and fund)",
+		PreRunE: func(_ *cobra.Command, _ []string) error {
+			return gatewayFundParamsData.ValidateFlags()
+		},
+		Run: common.GetCliRunCommand(gatewayFundParamsData),
+	}
 
 	treasuryAddressCmd := NewTreasuryAddressCommand()
 
@@ -197,6 +217,9 @@ func GetBridgeAdminCommand() *cobra.Command {
 	deployCardanoScriptParamsData.RegisterFlags(deployCardanoScriptCmd)
 	registerGatewayTokenParamsData.RegisterFlags(registerGatewayTokenCmd)
 	setRelayerFeeTokenParamsData.RegisterFlags(setRelayerFeeTokenCmd)
+	gatewayPauseParamsData.RegisterFlags(gatewayPauseCmd)
+	gatewayUnpauseParamsData.RegisterFlags(gatewayUnpauseCmd)
+	gatewayFundParamsData.RegisterFlags(gatewayFundCmd)
 
 	bridgingAddressesBalancesCmd.AddCommand(bridgingAddressesBalancesSkylineCmd)
 
@@ -227,21 +250,6 @@ func GetBridgeAdminCommand() *cobra.Command {
 		gatewayFundCmd,
 		treasuryAddressCmd,
 	)
-
-	return cmd
-}
-
-func newGatewayCommand(use, short string, params *gatewayParams) *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   use,
-		Short: short,
-		PreRunE: func(_ *cobra.Command, _ []string) error {
-			return params.ValidateFlags()
-		},
-		Run: common.GetCliRunCommand(params),
-	}
-
-	params.RegisterFlags(cmd)
 
 	return cmd
 }
