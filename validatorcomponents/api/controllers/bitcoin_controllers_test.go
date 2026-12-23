@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"math/big"
@@ -82,16 +83,25 @@ func (f *fakeStore) GetTx(txid indexer.Hash) (*indexer.Tx, error) {
 
 type fakeConflicts struct {
 	inputs   []indexer.Outpoint
+	outputs  []indexer.TxOutput
 	spenders map[indexer.Outpoint]*indexer.Tx
 	err      error
 }
 
-func (f *fakeConflicts) DepositInputs(indexer.Hash) ([]indexer.Outpoint, error) {
-	return f.inputs, f.err
-}
+func (f *fakeConflicts) Deposit(txid indexer.Hash) (*BitcoinDeposit, error) {
+	if f.err != nil || len(f.inputs) == 0 {
+		return nil, f.err
+	}
 
-func (f *fakeConflicts) ConfirmedSpender(op indexer.Outpoint) (*indexer.Tx, error) {
-	return f.spenders[op], f.err
+	deposit := &BitcoinDeposit{Tx: &indexer.Tx{TxID: txid, Outputs: f.outputs}}
+
+	for _, in := range f.inputs {
+		if spender := f.spenders[in]; spender != nil {
+			deposit.Spenders = append(deposit.Spenders, spender)
+		}
+	}
+
+	return deposit, nil
 }
 
 func get(t *testing.T, handler http.HandlerFunc, query url.Values) *httptest.ResponseRecorder {
@@ -297,6 +307,54 @@ func TestGetHasTxFailedBitcoin(t *testing.T) {
 
 		failed, _ = hasFailed(t, newOracleStateController(nil, chainWith(src)), depositDisplay)
 		require.True(t, failed)
+	})
+
+	t.Run("AD-1310: replacedBy is the replacement with the note of the deposit", func(t *testing.T) {
+		t.Parallel()
+
+		replacement := &indexer.Tx{
+			TxID:   mustHash(t, strings.Repeat("66", 32)),
+			Inputs: []indexer.TxInput{{TxID: in1.TxID, Vout: in1.Vout}},
+			Outputs: []indexer.TxOutput{
+				{Value: 100_000, PkScript: bridgeScript}, {PkScript: noteScript(t)},
+			},
+		}
+		otherNote, err := sendtx.NoteScript(&sendtx.Note{
+			Type: sendtx.TypeBridge, DestChainID: 3,
+			Receiver: sendtx.Receiver{Encoding: sendtx.EncodingEVM, Bytes: bytes.Repeat([]byte{1}, 20)},
+		})
+		require.NoError(t, err)
+
+		ask := func(outputs []indexer.TxOutput, spenders ...*indexer.Tx) response.HasTxFailedResponse {
+			src := &fakeConflicts{outputs: outputs, spenders: map[indexer.Outpoint]*indexer.Tx{}}
+
+			for i, spender := range spenders {
+				op := []indexer.Outpoint{in1, in2}[i]
+				src.inputs = append(src.inputs, op)
+				src.spenders[op] = spender
+			}
+
+			rec := get(t, newOracleStateController(nil, chainWith(src)).getHasTxFailed,
+				url.Values{"chainId": {btcChain}, "txHash": {depositDisplay}, "ttl": {"1"}})
+			require.Equal(t, http.StatusOK, rec.Code)
+
+			var resp response.HasTxFailedResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+
+			return resp
+		}
+
+		// another amount, the same request
+		same := []indexer.TxOutput{{Value: 50_000, PkScript: bridgeScript}, {PkScript: noteScript(t)}}
+		require.Equal(t, response.HasTxFailedResponse{ReplacedBy: strings.Repeat("66", 32)}, ask(same, replacement))
+
+		// another request, or no note in the deposit: bridged anyway, but not the same request
+		other := []indexer.TxOutput{{Value: 50_000, PkScript: bridgeScript}, {PkScript: otherNote}}
+		require.Equal(t, response.HasTxFailedResponse{}, ask(other, replacement))
+		require.Equal(t, response.HasTxFailedResponse{}, ask(same[:1], replacement))
+
+		// a conflict on another input wins
+		require.Equal(t, response.HasTxFailedResponse{Failed: true}, ask(same, replacement, sweep2))
 	})
 
 	t.Run("a deposit that spends its own inputs is not conflicted with itself", func(t *testing.T) {
