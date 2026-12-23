@@ -75,6 +75,11 @@ definitions:
       failed:
         description: true if the transaction failed, false otherwise
         type: boolean
+      replacedBy:
+        description: |-
+          Bitcoin only: hash of the confirmed transaction that replaced this one and carries the same bridging
+          request, which is tracked under that hash
+        type: string
     type: object
   OracleStateResponse:
     properties:
@@ -343,12 +348,13 @@ paths:
     get:
       description: 'Returns whether the transaction failed. On Cardano, EVM and Solana
         a transaction is considered failed if it is not found on Oracle and if its
-        TTL has expired. On Bitcoin the ttl is ignored: a deposit is failed when any
-        one input spent by a confirmed transaction that is not a valid bridging replacement
-        fails it; a deposit that is known to the bridge or confirmed is not failed;
-        and until a conflict source is configured (follow-up AD-1310) any other Bitcoin
-        deposit gets 501 Not Implemented, never false; a replacement that pays the
-        bridge with a valid SKY note is not a failure.'
+        TTL has expired. On Bitcoin the ttl is ignored: a deposit is failed when a
+        confirmed transaction that is not a valid bridging replacement spent one of
+        its inputs. A deposit that is known to the bridge, confirmed, still waiting
+        or never seen is not failed. Neither is one replaced by a confirmed transaction
+        that pays the bridge with a valid SKY note; replacedBy is the hash of that
+        transaction when it carries the same request. A deposit that was replaced
+        before this endpoint was first asked about it is reported as not failed.'
       parameters:
       - description: Source chain ID
         in: query
@@ -383,7 +389,7 @@ paths:
             $ref: '#/definitions/ErrorResponse'
         "501":
           description: Not Implemented – Bitcoin failure detection is not available
-            yet for a transaction that is neither known to the bridge nor confirmed.
+            now for a transaction that is neither known to the bridge nor confirmed.
           schema:
             $ref: '#/definitions/ErrorResponse'
       security:

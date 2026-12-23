@@ -64,6 +64,7 @@ type ValidatorComponentsImpl struct {
 	cardanoIndexerDbs            map[string]indexer.Database
 	solanaIndexerDbs             map[string]solanaStore.StorageHandler
 	bitcoinIndexerDbs            bitcoinIndexerDbs
+	bitcoinDeposits              bitcoinDepositTrackers
 	oracle                       *cardanoOracle.OracleImpl
 	ethOracle                    *ethOracle.OracleImpl
 	solanaOracle                 *solanaOracle.OracleImpl
@@ -297,7 +298,10 @@ func NewValidatorComponents(
 		return nil, fmt.Errorf("failed to create RelayerImitator. err: %w", err)
 	}
 
-	var apiObj *api.APIImpl
+	var (
+		apiObj      *api.APIImpl
+		btcDeposits bitcoinDepositTrackers
+	)
 
 	btcBaseRates, failedBaseRates := bitcoinBaseRates(oracleConfig.BitcoinChains, btcIndexerDbs)
 	for chainID, err := range failedBaseRates {
@@ -310,10 +314,13 @@ func NewValidatorComponents(
 			return nil, err
 		}
 
-		bitcoinChainsAPI, err := bitcoinChainsForAPI(oracleConfig, btcIndexerDbs, apiLogger.Named("bitcoin"))
+		bitcoinChainsAPI, trackers, err := bitcoinChainsForAPI(
+			ctx, appConfig.Settings.DbsPath, oracleConfig, btcIndexerDbs, apiLogger.Named("bitcoin"))
 		if err != nil {
 			return nil, fmt.Errorf("failed to prepare the bitcoin chains for the api: %w", err)
 		}
+
+		btcDeposits = trackers
 
 		apiControllers := []apiCore.APIController{
 			controllers.NewBridgingRequestStateController(
@@ -344,6 +351,7 @@ func NewValidatorComponents(
 		cardanoIndexerDbs: cardanoIndexerDbs,
 		solanaIndexerDbs:  solanaIndexerDbs,
 		bitcoinIndexerDbs: btcIndexerDbs,
+		bitcoinDeposits:   btcDeposits,
 		oracle:            cardanoOracleObj,
 		ethOracle:         ethOracleObj,
 		solanaOracle:      solanaOracleObj,
@@ -395,6 +403,10 @@ func (v *ValidatorComponentsImpl) Start() error {
 
 	if v.shouldRunAPI {
 		v.goWorker(v.api.Start)
+
+		for _, tracker := range v.bitcoinDeposits {
+			v.goWorker(func() { tracker.Run(v.ctx) })
+		}
 	}
 
 	v.goWorker(func() { v.relayerImitator.Start(v.ctx) })
@@ -499,6 +511,11 @@ func (v *ValidatorComponentsImpl) Dispose() error {
 	if err != nil {
 		v.logger.Error("Failed to close oracle db", "err", err)
 		errs = append(errs, fmt.Errorf("failed to close oracle db. err %w", err))
+	}
+
+	if err := v.bitcoinDeposits.close(); err != nil {
+		v.logger.Error("Failed to close bitcoin deposits dbs", "err", err)
+		errs = append(errs, err)
 	}
 
 	if err := v.bitcoinIndexerDbs.close(); err != nil {

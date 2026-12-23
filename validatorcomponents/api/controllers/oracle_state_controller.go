@@ -162,7 +162,7 @@ func (c *OracleStateControllerImpl) getState(w http.ResponseWriter, r *http.Requ
 }
 
 // @Summary Get transaction failure status
-// @Description Returns whether the transaction failed. On Cardano, EVM and Solana a transaction is considered failed if it is not found on Oracle and if its TTL has expired. On Bitcoin the ttl is ignored: a deposit is failed when any one input spent by a confirmed transaction that is not a valid bridging replacement fails it; a deposit that is known to the bridge or confirmed is not failed; and until a conflict source is configured (follow-up AD-1310) any other Bitcoin deposit gets 501 Not Implemented, never false; a replacement that pays the bridge with a valid SKY note is not a failure.
+// @Description Returns whether the transaction failed. On Cardano, EVM and Solana a transaction is considered failed if it is not found on Oracle and if its TTL has expired. On Bitcoin the ttl is ignored: a deposit is failed when a confirmed transaction that is not a valid bridging replacement spent one of its inputs. A deposit that is known to the bridge, confirmed, still waiting or never seen is not failed. Neither is one replaced by a confirmed transaction that pays the bridge with a valid SKY note; replacedBy is the hash of that transaction when it carries the same request. A deposit that was replaced before this endpoint was first asked about it is reported as not failed.
 // @Tags OracleState
 // @Produce json
 // @Param chainId query string true "Source chain ID"
@@ -171,7 +171,7 @@ func (c *OracleStateControllerImpl) getState(w http.ResponseWriter, r *http.Requ
 // @Success 200 {object} response.HasTxFailedResponse "OK - Returns transaction failure status."
 // @Failure 400 {object} response.ErrorResponse "Bad Request – One or more query parameters are missing or invalid, or the transaction could not be retrieved."
 // @Failure 401 {object} response.ErrorResponse "Unauthorized – API key missing or invalid."
-// @Failure 501 {object} response.ErrorResponse "Not Implemented – Bitcoin failure detection is not available yet for a transaction that is neither known to the bridge nor confirmed."
+// @Failure 501 {object} response.ErrorResponse "Not Implemented – Bitcoin failure detection is not available now for a transaction that is neither known to the bridge nor confirmed."
 // @Security ApiKeyAuth
 // @Router /OracleState/GetHasTxFailed [get]
 func (c *OracleStateControllerImpl) getHasTxFailed(w http.ResponseWriter, r *http.Request) {
@@ -217,7 +217,7 @@ func (c *OracleStateControllerImpl) getHasTxFailed(w http.ResponseWriter, r *htt
 		return
 	}
 
-	hasFailed, err := c.hasTxFailed(chainID, txHash, ttl)
+	hasFailed, replacedBy, err := c.hasTxFailed(chainID, txHash, ttl)
 	if errors.Is(err, ErrBitcoinFailureDetectionUnavailable) {
 		apiUtils.WriteErrorResponse(w, r, http.StatusNotImplemented, err, c.logger)
 
@@ -232,15 +232,17 @@ func (c *OracleStateControllerImpl) getHasTxFailed(w http.ResponseWriter, r *htt
 		return
 	}
 
-	apiUtils.WriteResponse(w, r, http.StatusOK, response.HasTxFailedResponse{Failed: hasFailed}, c.logger)
+	apiUtils.WriteResponse(w, r, http.StatusOK, response.HasTxFailedResponse{
+		Failed: hasFailed, ReplacedBy: replacedBy,
+	}, c.logger)
 }
 
 func (c *OracleStateControllerImpl) hasTxFailed(
 	chainID string, txHash string, ttl *big.Int,
-) (bool, error) {
+) (failed bool, replacedBy string, err error) {
 	cardanoConfig, ethConfig, solanaConfig, bitcoinConfig := vcUtils.GetChainConfig(c.appConfig, chainID)
 	if cardanoConfig == nil && ethConfig == nil && solanaConfig == nil && bitcoinConfig == nil {
-		return true, fmt.Errorf("invalid chainID: %s", chainID)
+		return true, "", fmt.Errorf("invalid chainID: %s", chainID)
 	}
 
 	if bitcoinConfig != nil {
@@ -261,10 +263,7 @@ func (c *OracleStateControllerImpl) hasTxFailed(
 		passedTTLFunc = c.passedSolanaTTL
 	}
 
-	var (
-		foundTx, passedTTL bool
-		err                error
-	)
+	var foundTx, passedTTL bool
 
 	foundTx, err = findTxFunc(chainID, txHash)
 	if err != nil {
@@ -278,7 +277,7 @@ func (c *OracleStateControllerImpl) hasTxFailed(
 		}
 	}
 
-	return !foundTx && passedTTL, nil
+	return !foundTx && passedTTL, "", nil
 }
 
 func (c *OracleStateControllerImpl) passedEthTTL(chainID string, ttl *big.Int) (bool, error) {
