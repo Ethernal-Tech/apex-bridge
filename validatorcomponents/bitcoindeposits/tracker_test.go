@@ -219,40 +219,40 @@ func TestTrackerKeepsDepositsForAWhile(t *testing.T) {
 
 	c := newChain()
 	tracker := newTestTracker(t, c, filepath.Join(t.TempDir(), "d.db"))
-	deposit := c.send(tx(bridgeScript, 5, 1))
-	require.Empty(t, spenders(t, tracker, deposit))
+	txid := c.send(tx(bridgeScript, 5, 1))
+	require.Empty(t, spenders(t, tracker, txid))
 
-	delete(c.mempool, deposit)
+	delete(c.mempool, txid)
 
 	for range retentionBlocks {
 		c.mine()
 	}
 
 	// only the last block matters here
-	d, err := tracker.store.get(deposit)
+	d, err := tracker.store.get(txid)
 	require.NoError(t, err)
 
 	last := *c.blocks[retentionBlocks]
 	before := *c.blocks[retentionBlocks-1]
-	snap, err := tracker.store.snapshot()
-	require.NoError(t, err)
-	require.Equal(t, d.Since, snap.cursor)
-	require.NoError(t, tracker.store.advance(
-		snap, indexer.BlockPoint{Height: before.Height, Hash: before.Hash}, nil, nil))
+
+	require.Equal(t, d.Since, d.Cursor)
+
+	d.Cursor = indexer.BlockPoint{Height: before.Height, Hash: before.Hash}
+	require.NoError(t, tracker.store.update([]*deposit{d}, nil))
 	require.NoError(t, tracker.scan(t.Context()))
 	require.Equal(t, []int64{last.Height}, c.fetched)
-	require.Empty(t, spenders(t, tracker, deposit))
+	require.Empty(t, spenders(t, tracker, txid))
 
 	c.mine()
 	require.NoError(t, tracker.scan(t.Context()))
 
-	found, err := tracker.Deposit(deposit)
+	found, err := tracker.Deposit(txid)
 	require.NoError(t, err)
 	require.Nil(t, found)
 }
 
 // AD-1310: a deposit that is added while a block is looked through may have its input spent in that
-// block, so the block is looked through again, also when the search had not passed the deposit yet.
+// block, so that block is looked through for it too, wherever the search for the others is.
 func TestTrackerDepositAddedDuringScan(t *testing.T) {
 	t.Parallel()
 
@@ -274,7 +274,7 @@ func TestTrackerDepositAddedDuringScan(t *testing.T) {
 
 			c.onFetch = func() {
 				if len(c.fetched) == addAtFetch {
-					require.NoError(t, tracker.store.add(&deposit{Tx: newTx(late.TxHash(), late), Since: since}, 10))
+					require.NoError(t, tracker.store.add(&deposit{Tx: newTx(late.TxHash(), late), Since: since, Cursor: since}, 10))
 				}
 			}
 
@@ -285,39 +285,72 @@ func TestTrackerDepositAddedDuringScan(t *testing.T) {
 	}
 }
 
+// AD-1310: the indexer syncs again and comes to another chain. What was found in the old one is not
+// used, and a deposit that is followed meanwhile neither hides the replacement nor gets lost.
 func TestTrackerReplacedChain(t *testing.T) {
 	t.Parallel()
 
 	c := newChain()
 	tracker := newTestTracker(t, c, filepath.Join(t.TempDir(), "d.db"))
-	deposit := c.send(tx(bridgeScript, 5, 1))
-	require.Empty(t, spenders(t, tracker, deposit))
 
-	c.mine(tx([]byte{0x51}, 5, 1))
+	old := c.send(tx(bridgeScript, 5, 1))
+	require.Empty(t, spenders(t, tracker, old))
+	c.mine()
+
+	gone := c.send(tx(bridgeScript, 5, 2)) // seen at a block that will be replaced
+	require.Empty(t, spenders(t, tracker, gone))
+
+	conflict := tx([]byte{0x51}, 5, 1)
+	c.mine(conflict)
 	require.NoError(t, tracker.scan(t.Context()))
-	require.Len(t, spenders(t, tracker, deposit), 1)
-
-	// the indexer syncs from the start: wait for it
-	blocks := c.blocks
-	c.blocks = blocks[:1]
+	require.Len(t, spenders(t, tracker, old), 1)
 
 	requireUnavailable := func() {
 		t.Helper()
 
-		_, err := tracker.Deposit(deposit)
+		require.NoError(t, tracker.scan(t.Context()))
+
+		_, err := tracker.Deposit(old)
 		require.ErrorIs(t, err, controllers.ErrBitcoinFailureDetectionUnavailable)
 	}
 
-	require.NoError(t, tracker.scan(t.Context()))
+	mineOther := func(txs ...*wire.MsgTx) {
+		c.mine(txs...)
+		c.blocks[len(c.blocks)-1].Hash[31] = 0xff
+	}
+
+	c.blocks = c.blocks[:1]
+
 	requireUnavailable()
 
-	// it comes to another block at that height: what was found is dropped, and the deposit is followed anew
-	c.mine()
-	c.blocks[1].Hash = indexer.Hash{0xff}
-
+	mineOther()
 	requireUnavailable()
+
+	during := c.send(tx(bridgeScript, 5, 3))
+	require.Empty(t, spenders(t, tracker, during))
+
+	// the new chain reaches the height of the search in the old one
+	mineOther()
 	require.NoError(t, tracker.scan(t.Context()))
-	require.Empty(t, spenders(t, tracker, deposit))
+	require.Empty(t, spenders(t, tracker, old), "the conflict is not in the new chain")
+
+	stored, err := tracker.store.get(gone)
+	require.NoError(t, err)
+	require.Nil(t, stored)
+
+	// the same transaction is found again, in its new block, and so is the one of the later deposit
+	delete(c.mempool, during)
+
+	conflict3 := tx([]byte{0x51}, 5, 3)
+	mineOther(conflict, conflict3)
+	require.NoError(t, tracker.scan(t.Context()))
+	require.Equal(t, []indexer.Hash{conflict.TxHash()}, spenders(t, tracker, old))
+	require.Equal(t, []indexer.Hash{conflict3.TxHash()}, spenders(t, tracker, during))
+
+	found, err := tracker.Deposit(old)
+	require.NoError(t, err)
+	require.Equal(t, int64(3), found.Spenders[0].Height)
+	require.Equal(t, c.blocks[3].Hash, found.Spenders[0].BlockHash)
 }
 
 func TestTrackerRetriesAFailedBlock(t *testing.T) {

@@ -83,7 +83,7 @@ func (t *Tracker) Close() error {
 
 // Deposit returns what is known about the deposit. If it is not followed yet and the node has it, it
 // is followed from now on. nil is returned for a transaction the node does not know or that does not
-// pay the bridge. While the indexer does not have the block of a spender that was found (it syncs again,
+// pay the bridge. While the indexer does not have the blocks in which a spender was found (it syncs again,
 // maybe another chain), the answer is ErrBitcoinFailureDetectionUnavailable.
 func (t *Tracker) Deposit(txid indexer.Hash) (*controllers.BitcoinDeposit, error) {
 	known, err := t.store.get(txid)
@@ -97,15 +97,15 @@ func (t *Tracker) Deposit(txid indexer.Hash) (*controllers.BitcoinDeposit, error
 		}
 	}
 
-	for _, spender := range known.Spenders {
-		hash, err := t.view.GetBlockHash(spender.Height)
-		if err != nil && !errors.Is(err, indexer.ErrNotFound) {
-			return nil, fmt.Errorf("confirmed block %d: %w", spender.Height, err)
+	if len(known.Spenders) > 0 {
+		confirmed, err := t.isConfirmed(known.Cursor)
+		if err != nil {
+			return nil, err
 		}
 
-		if err != nil || hash != spender.BlockHash {
-			return nil, fmt.Errorf("%w: block %d of a conflicting transaction is not confirmed any more",
-				controllers.ErrBitcoinFailureDetectionUnavailable, spender.Height)
+		if !confirmed {
+			return nil, fmt.Errorf("%w: the block of a conflicting transaction is not confirmed any more",
+				controllers.ErrBitcoinFailureDetectionUnavailable)
 		}
 	}
 
@@ -141,7 +141,7 @@ func (t *Tracker) follow(txid indexer.Hash) (*deposit, error) {
 		return nil, nil
 	}
 
-	result := &deposit{Tx: newTx(txid, msg), Since: *latest}
+	result := &deposit{Tx: newTx(txid, msg), Since: *latest, Cursor: *latest}
 
 	if err := t.store.add(result, t.maxDeposits); err != nil {
 		return nil, err
@@ -150,6 +150,20 @@ func (t *Tracker) follow(txid indexer.Hash) (*deposit, error) {
 	t.logger.Debug("Following an unconfirmed bitcoin deposit", "txid", txid, "block", latest)
 
 	return result, nil
+}
+
+// isConfirmed tells if the indexer has the block. All blocks below it are the same then too.
+func (t *Tracker) isConfirmed(block indexer.BlockPoint) (bool, error) {
+	hash, err := t.view.GetBlockHash(block.Height)
+	if errors.Is(err, indexer.ErrNotFound) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("confirmed block %d: %w", block.Height, err)
+	}
+
+	return hash == block.Hash, nil
 }
 
 func (t *Tracker) paysBridge(tx *wire.MsgTx) bool {
@@ -185,44 +199,54 @@ func (t *Tracker) Run(ctx context.Context) {
 	}
 }
 
-// scan looks through the confirmed blocks it has not seen. There is nothing to do while no deposit is
-// followed.
+// scan looks through the confirmed blocks that were not looked through for every deposit yet. There is
+// nothing to do while no deposit is followed.
 func (t *Tracker) scan(ctx context.Context) error {
 	for ctx.Err() == nil {
-		snap, err := t.store.snapshot()
-		if err != nil || len(snap.deposits) == 0 {
-			return err
-		}
-
-		cursor := snap.cursor
-
 		latest, err := t.view.GetLatestConfirmedPoint()
 		if err != nil {
 			return fmt.Errorf("latest confirmed block: %w", err)
 		}
 
-		// below the cursor the indexer is syncing again from an earlier block
-		if latest == nil || latest.Height < cursor.Height {
+		if latest == nil {
 			return nil
 		}
 
-		hash, err := t.view.GetBlockHash(cursor.Height)
-		if err != nil && !errors.Is(err, indexer.ErrNotFound) {
-			return fmt.Errorf("confirmed block %d: %w", cursor.Height, err)
+		deposits, err := t.store.all()
+		if err != nil {
+			return err
 		}
 
-		if err != nil || hash != cursor.Hash {
-			// the indexer was set up again on another chain: nothing found so far can be relied on
-			t.logger.Warn("The confirmed bitcoin chain was replaced, the followed deposits are dropped", "block", cursor)
+		var next []*deposit
 
-			return t.store.clear()
+		for _, d := range deposits {
+			// a cursor above the latest block: the indexer is syncing again from an earlier one
+			if d.Cursor == *latest || d.Cursor.Height > latest.Height {
+				continue
+			}
+
+			if len(next) > 0 && d.Cursor.Height < next[0].Cursor.Height {
+				next = nil
+			}
+
+			if len(next) == 0 || d.Cursor.Height == next[0].Cursor.Height {
+				next = append(next, d)
+			}
 		}
 
-		if latest.Height == cursor.Height {
+		if len(next) == 0 {
 			return nil
 		}
 
-		if err := t.scanBlock(ctx, snap); err != nil {
+		if next, err = t.onConfirmedChain(next); err != nil {
+			return err
+		}
+
+		if len(next) == 0 {
+			continue
+		}
+
+		if err := t.scanBlock(ctx, next); err != nil {
 			return err
 		}
 	}
@@ -230,8 +254,49 @@ func (t *Tracker) scan(ctx context.Context) error {
 	return nil
 }
 
-func (t *Tracker) scanBlock(ctx context.Context, snap *snapshot) error {
-	height := snap.cursor.Height + 1
+// onConfirmedChain returns the deposits whose cursor is a confirmed block. The others were looked for
+// in a chain that the indexer does not have any more: what was found there is dropped, and the search
+// starts again where the deposit was seen, or the deposit is dropped when that block is gone too.
+func (t *Tracker) onConfirmedChain(deposits []*deposit) (current []*deposit, err error) {
+	var restarted, dropped []*deposit
+
+	for _, d := range deposits {
+		confirmed, err := t.isConfirmed(d.Cursor)
+		if err != nil {
+			return nil, err
+		}
+
+		if confirmed {
+			current = append(current, d)
+
+			continue
+		}
+
+		if confirmed, err = t.isConfirmed(d.Since); err != nil {
+			return nil, err
+		}
+
+		t.logger.Warn("The confirmed bitcoin chain was replaced, a deposit is looked for again",
+			"txid", d.Tx.TxID, "block", d.Cursor, "dropped", !confirmed)
+
+		if confirmed {
+			d.Cursor, d.Spenders = d.Since, nil
+			restarted = append(restarted, d)
+		} else {
+			dropped = append(dropped, d)
+		}
+	}
+
+	if len(restarted)+len(dropped) == 0 {
+		return current, nil
+	}
+
+	return current, t.store.update(restarted, dropped)
+}
+
+// scanBlock looks through the block after the cursor of the deposits, which all have the same one.
+func (t *Tracker) scanBlock(ctx context.Context, deposits []*deposit) error {
+	height := deposits[0].Cursor.Height + 1
 
 	hash, err := t.view.GetBlockHash(height)
 	if err != nil {
@@ -248,52 +313,54 @@ func (t *Tracker) scanBlock(ctx context.Context, snap *snapshot) error {
 
 	followed := make(map[wire.OutPoint][]*deposit)
 
-	for _, d := range snap.deposits {
+	for _, d := range deposits {
 		for _, in := range d.Tx.Inputs {
 			op := wire.OutPoint{Hash: in.TxID, Index: in.Vout}
 			followed[op] = append(followed[op], d)
 		}
 	}
 
-	var changed, done []*deposit
+	confirmed := make(map[*deposit]bool)
 
 	for i := range block.Txs {
 		spender := &block.Txs[i]
-		seen := make(map[*deposit]struct{})
+		seen := make(map[*deposit]bool)
 
 		for _, in := range spender.Tx.TxIn {
 			for _, d := range followed[in.PreviousOutPoint] {
-				if _, ok := seen[d]; ok {
+				if seen[d] {
 					continue
 				}
 
-				seen[d] = struct{}{}
+				seen[d] = true
 
 				if spender.Txid == d.Tx.TxID {
-					done = append(done, d) // confirmed: the indexer knows it now
+					confirmed[d] = true // the indexer knows it now
 
 					continue
-				}
-
-				if d.hasSpender(spender.Txid) {
-					continue // the block is looked through again
 				}
 
 				tx := newTx(spender.Txid, spender.Tx)
 				tx.Height, tx.BlockHash = height, hash
 				d.Spenders = append(d.Spenders, tx)
-				changed = append(changed, d)
 			}
 		}
 	}
 
-	for _, d := range snap.deposits {
-		if d.Since.Height+retentionBlocks < height {
-			done = append(done, d)
+	var changed, removed []*deposit
+
+	for _, d := range deposits {
+		if confirmed[d] || d.Since.Height+retentionBlocks < height {
+			removed = append(removed, d)
+
+			continue
 		}
+
+		d.Cursor = indexer.BlockPoint{Height: height, Hash: hash}
+		changed = append(changed, d)
 	}
 
-	return t.store.advance(snap, indexer.BlockPoint{Height: height, Hash: hash}, changed, done)
+	return t.store.update(changed, removed)
 }
 
 // newTx keeps what the API needs of a transaction: what it spends and what it pays.
