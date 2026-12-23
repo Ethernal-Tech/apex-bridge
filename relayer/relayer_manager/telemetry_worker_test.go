@@ -110,3 +110,61 @@ func TestTelemetryWorkerExecute(t *testing.T) {
 		require.Equal(t, oneEther, worker.latestBalances["nexus"])
 	})
 }
+
+type gatewayWalletReporterMock struct {
+	chainOperationsMock
+	reports    bool
+	authorized bool
+	err        error
+	calls      int
+}
+
+func (m *gatewayWalletReporterMock) ReportsGatewayWallet() bool {
+	return m.reports
+}
+
+func (m *gatewayWalletReporterMock) IsGatewayWalletAuthorized(context.Context) (bool, error) {
+	m.calls++
+
+	return m.authorized, m.err
+}
+
+func TestTelemetryWorkerGatewayWallet(t *testing.T) {
+	t.Run("only chains that report the gateway wallet are checked", func(t *testing.T) {
+		worker := newTestTelemetryWorker(t, map[string]core.ChainOperations{
+			"tempo": &gatewayWalletReporterMock{reports: true},
+			"nexus": &gatewayWalletReporterMock{reports: false},
+			"prime": &chainOperationsMock{},
+		})
+
+		require.Len(t, worker.walletReporters, 1)
+		require.Contains(t, worker.walletReporters, "tempo")
+	})
+
+	t.Run("caches the status until it changes", func(t *testing.T) {
+		reporter := &gatewayWalletReporterMock{reports: true, authorized: true}
+		worker := newTestTelemetryWorker(t, map[string]core.ChainOperations{"tempo": reporter})
+
+		worker.execute(context.Background())
+		require.True(t, worker.latestAuthorized["tempo"])
+
+		reporter.authorized = false
+
+		worker.execute(context.Background())
+		require.Equal(t, 2, reporter.calls)
+		require.False(t, worker.latestAuthorized["tempo"])
+	})
+
+	t.Run("keeps the cached status on error", func(t *testing.T) {
+		reporter := &gatewayWalletReporterMock{reports: true, authorized: true}
+		worker := newTestTelemetryWorker(t, map[string]core.ChainOperations{"tempo": reporter})
+
+		worker.execute(context.Background())
+
+		reporter.err = errors.New("node unreachable")
+		reporter.authorized = false
+
+		worker.execute(context.Background())
+		require.True(t, worker.latestAuthorized["tempo"])
+	})
+}

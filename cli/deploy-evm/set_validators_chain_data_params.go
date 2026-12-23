@@ -224,7 +224,7 @@ func (ip *setValidatorsChainDataEVMParams) Execute(
 		return nil, err
 	}
 
-	ethContractUtils := ethcontracts.NewEthContractUtils(txHelper, wallet, defaultGasLimitMultiplier)
+	ethContractUtils := ethcontracts.NewEthContractUtils(txHelper, wallet, defaultGasLimitMultiplier, 0)
 
 	setValidatorsChainDataTx, err := ethContractUtils.ExecuteMethod(
 		ctx, artifacts[Validators], ethcommon.HexToAddress(ip.validatorsProxyAddr), "setValidatorsChainData", validatorsData)

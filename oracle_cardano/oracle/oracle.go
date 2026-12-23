@@ -42,6 +42,7 @@ func NewCardanoOracle(
 	typeRegister common.TypeRegister,
 	appConfig *cCore.AppConfig,
 	cardanoChainInfos map[string]*cChain.CardanoChainInfo,
+	receiverCheckers cUtils.ReceiverCheckers,
 	oracleBridgeSC eth.IOracleBridgeSmartContract,
 	bridgeSubmitter cCore.BridgeSubmitter,
 	indexerDbs map[string]indexer.Database,
@@ -81,7 +82,8 @@ func NewCardanoOracle(
 			successtxprocessors.NewBridgingRequestedProcessor(refundRequestProcessor, logger))
 	} else {
 		successProcessors = append(successProcessors,
-			successtxprocessors.NewSkylineBridgingRequestedProcessor(refundRequestProcessor, logger, cardanoChainInfos))
+			successtxprocessors.NewSkylineBridgingRequestedProcessor(
+				refundRequestProcessor, logger, cardanoChainInfos, receiverCheckers))
 	}
 
 	txProcessors := cardanotxsprocessor.NewTxProcessorsCollection(

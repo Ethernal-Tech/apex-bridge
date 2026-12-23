@@ -151,7 +151,7 @@ func (ip *setDependenciesParams) setFlags(cmd *cobra.Command) {
 	cmd.Flags().Uint64Var(
 		&ip.gasLimit,
 		gasLimitFlag,
-		defaultGasLimitValue,
+		0,
 		gasLimitFlagDesc,
 	)
 
@@ -203,7 +203,7 @@ func (ip *setDependenciesParams) Execute(
 		return nil, err
 	}
 
-	ethContractUtils := ethcontracts.NewEthContractUtils(txHelper, wallet, defaultGasLimitMultiplier)
+	ethContractUtils := ethcontracts.NewEthContractUtils(txHelper, wallet, defaultGasLimitMultiplier, ip.gasLimit)
 
 	if len(ip.dependenciesAddresses) == 0 {
 		_, _ = outputter.Write([]byte("No dependencies provided; nothing to set."))

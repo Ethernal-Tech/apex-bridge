@@ -24,6 +24,7 @@ import (
 	oracleCommonChain "github.com/Ethernal-Tech/apex-bridge/oracle_common/chain"
 	oracleCommonCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	oracleCommonDA "github.com/Ethernal-Tech/apex-bridge/oracle_common/database_access"
+	oracleCommonUtils "github.com/Ethernal-Tech/apex-bridge/oracle_common/utils"
 	ethOracleCore "github.com/Ethernal-Tech/apex-bridge/oracle_eth/core"
 	ethOracle "github.com/Ethernal-Tech/apex-bridge/oracle_eth/oracle"
 	solanaOracleCore "github.com/Ethernal-Tech/apex-bridge/oracle_solana/core"
@@ -202,8 +203,13 @@ func NewValidatorComponents(
 		cardanoChainInfos[cc.ChainID] = info
 	}
 
+	receiverCheckers, err := oracleCommonUtils.NewReceiverCheckers(oracleConfig, logger)
+	if err != nil {
+		return nil, err
+	}
+
 	cardanoOracleObj, err := cardanoOracle.NewCardanoOracle(
-		ctx, oracleDB, typeRegister, oracleConfig, cardanoChainInfos,
+		ctx, oracleDB, typeRegister, oracleConfig, cardanoChainInfos, receiverCheckers,
 		oracleBridgeSmartContract, cardanoBridgeSubmitter, cardanoIndexerDbs,
 		bridgingRequestStateManager, logger.Named("oracle_cardano"))
 	if err != nil {
@@ -217,7 +223,7 @@ func NewValidatorComponents(
 			ctx, oracleBridgeSmartContract, logger.Named("bridge_submitter_eth"))
 
 		ethOracleObj, err = ethOracle.NewEthOracle(
-			ctx, oracleDB, typeRegister, oracleConfig, cardanoChainInfos,
+			ctx, oracleDB, typeRegister, oracleConfig, cardanoChainInfos, receiverCheckers,
 			oracleBridgeSmartContract, ethBridgeSubmitter, ethIndexerDbs,
 			bridgingRequestStateManager, logger.Named("oracle_eth"))
 		if err != nil {
@@ -232,7 +238,7 @@ func NewValidatorComponents(
 			ctx, oracleBridgeSmartContract, logger.Named("bridge_submitter_solana"))
 
 		solanaOracleObj, err = solanaOracle.NewSolanaOracle(
-			ctx, oracleDB, typeRegister, oracleConfig, cardanoChainInfos, oracleBridgeSmartContract,
+			ctx, oracleDB, typeRegister, oracleConfig, cardanoChainInfos, receiverCheckers, oracleBridgeSmartContract,
 			solanaBridgeSubmitter, logger.Named("oracle_solana"), solanaIndexerDbs, bridgingRequestStateManager)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create oracle_solana. err %w", err)

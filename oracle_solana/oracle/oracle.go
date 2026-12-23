@@ -41,6 +41,7 @@ func NewSolanaOracle(
 	typeRegister common.TypeRegister,
 	appConfig *oCore.AppConfig,
 	cardanoChainInfos map[string]*oChain.CardanoChainInfo,
+	receiverCheckers oUtils.ReceiverCheckers,
 	oracleBridgeSC eth.IOracleBridgeSmartContract,
 	bridgeSubmitter oCore.BridgeSubmitter,
 	logger hclog.Logger,
@@ -71,7 +72,8 @@ func NewSolanaOracle(
 	successProcessors = append(successProcessors,
 		successtxprocessors.NewSolanaBatchExecutedProcessor(logger),
 		successtxprocessors.NewSolanaHotWalletIncrementProcessor(logger),
-		successtxprocessors.NewSolanaBridgingRequestedProcessor(refundRequestProcessor, logger, cardanoChainInfos),
+		successtxprocessors.NewSolanaBridgingRequestedProcessor(
+			refundRequestProcessor, logger, cardanoChainInfos, receiverCheckers),
 	)
 
 	failedProcessors := []core.SolanaTxFailedProcessor{

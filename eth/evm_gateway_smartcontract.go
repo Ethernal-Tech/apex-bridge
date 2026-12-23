@@ -22,6 +22,9 @@ type IEVMGatewaySmartContract interface {
 		ctx context.Context, lockUnlockSCAddress ethcommon.Address,
 		tokenID uint16, name string, symbol string,
 	) (*contractbinding.GatewayTokenRegistered, error)
+	// IsReceiverAllowed reports whether the Gateway can credit the receiver with the token.
+	// It is false while the Gateway is paused.
+	IsReceiverAllowed(ctx context.Context, tokenID uint16, receiver ethcommon.Address) (bool, error)
 }
 
 type EVMGatewaySmartContractImpl struct {
@@ -193,4 +196,25 @@ func extractTokenRegisteredEvent(contract *contractbinding.Gateway, receipt *typ
 	}
 
 	return tokenRegisteredEvent, nil
+}
+
+func (bsc *EVMGatewaySmartContractImpl) IsReceiverAllowed(
+	ctx context.Context, tokenID uint16, receiver ethcommon.Address,
+) (bool, error) {
+	ethTxHelper, err := bsc.ethHelper.GetEthHelper()
+	if err != nil {
+		return false, fmt.Errorf("error while GetEthHelper: %w", err)
+	}
+
+	contract, err := contractbinding.NewGateway(bsc.smartContractAddress, ethTxHelper.GetClient())
+	if err != nil {
+		return false, fmt.Errorf("error while NewGateway: %w", bsc.ethHelper.ProcessError(err))
+	}
+
+	allowed, err := contract.IsReceiverAllowed(&bind.CallOpts{Context: ctx}, tokenID, receiver)
+	if err != nil {
+		return false, fmt.Errorf("error while IsReceiverAllowed: %w", bsc.ethHelper.ProcessError(err))
+	}
+
+	return allowed, nil
 }

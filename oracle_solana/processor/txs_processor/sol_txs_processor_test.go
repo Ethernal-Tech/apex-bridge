@@ -478,6 +478,81 @@ func TestSolTxsProcessor(t *testing.T) {
 		require.True(t, processedTx.IsInvalid)
 	})
 
+	t.Run("Start with unprocessed tx transient validation error", func(t *testing.T) {
+		t.Cleanup(dbCleanup)
+
+		oracleDB, err := createOracleDB(dbFilePath)
+		require.NoError(t, err)
+
+		validTxProc := &core.SolanaTxSuccessProcessorMock{ShouldAddClaim: true, Type: common.BridgingTxTypeBridgingRequest}
+		validTxProc.On("ValidateAndAddClaim", mock.Anything, mock.Anything, mock.Anything).Return(fmt.Errorf("%w: rpc down", oCore.ErrTransientValidation))
+
+		bridgeDataFetcher := &core.SolanaBridgeDataFetcherMock{}
+		bridgeDataFetcher.On("GetBatchTransactions", mock.Anything, mock.Anything).Return([]eth.TxDataInfo{}, nil)
+
+		bridgeSubmitter := &core.SolanaBridgeSubmitterMock{}
+		bridgeSubmitter.On("Dispose").Return(nil)
+		bridgeSubmitter.On("SubmitClaims", mock.Anything, mock.Anything).Return(&types.Receipt{}, nil)
+
+		indexerMock := &solanaTxsStore.MockStorageHandler{}
+		indexerMock.On("ReadSlot").Return(uint64(1000), nil)
+		indexerDbs := map[string]solanaTxsStore.StorageHandler{common.ChainIDStrSolana: indexerMock}
+
+		ctx, cancelFunc := context.WithCancel(context.Background())
+		proc, _ := newValidSolProcessor(
+			ctx,
+			appConfig, oracleDB,
+			validTxProc, nil, bridgeDataFetcher, bridgeSubmitter,
+			indexerDbs,
+			&common.BridgingRequestStateUpdaterMock{ReturnNil: true},
+		)
+		require.NotNil(t, proc)
+
+		metadata, err := core.MarshalSolMetadata(core.BaseSolMetadata{
+			BridgingTxType: common.BridgingTxTypeBridgingRequest,
+		})
+		require.NoError(t, err)
+
+		unprocessedTx := &core.SolanaTx{
+			OriginChainID: common.ChainIDStrSolana,
+			Priority:      0,
+			SlotNumber:    100,
+			Metadata:      metadata,
+		}
+
+		err = oracleDB.AddTxs(nil, []*core.SolanaTx{unprocessedTx})
+		require.NoError(t, err)
+
+		go func() {
+			<-time.After(time.Millisecond * processingWaitTimeMs)
+			cancelFunc()
+		}()
+
+		proc.TickTime = 1
+		proc.Start()
+
+		// retried on every tick, without the back-off that ends in a refund after MaxSubmitTryCount
+		validateCalls := 0
+
+		for _, call := range validTxProc.Calls {
+			if call.Method == "ValidateAndAddClaim" {
+				validateCalls++
+			}
+		}
+
+		require.Greater(t, validateCalls, 1)
+
+		unprocessedTxs, _ := oracleDB.GetAllUnprocessedTxs(common.ChainIDStrSolana, 0)
+		require.Len(t, unprocessedTxs, 1)
+		require.Zero(t, unprocessedTxs[0].SubmitTryCount)
+
+		processedTx, _ := oracleDB.GetProcessedTx(oCore.DBTxID{
+			ChainID: common.ChainIDStrSolana,
+			DBKey:   unprocessedTx.GetTxHash(),
+		})
+		require.Nil(t, processedTx)
+	})
+
 	t.Run("Start with unprocessed txs valid", func(t *testing.T) {
 		t.Cleanup(dbCleanup)
 

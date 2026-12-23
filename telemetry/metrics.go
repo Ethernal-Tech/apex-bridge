@@ -79,6 +79,15 @@ func UpdateRelayerBalance(chain string, val uint64) {
 	metrics.SetGauge([]string{relayerMetricsPrefix, "balance_low", chain}, float32(uint32(val))) //nolint:gosec
 }
 
+func UpdateRelayerGatewayWalletAuthorized(chain string, authorized bool) {
+	val := float32(0)
+	if authorized {
+		val = 1
+	}
+
+	metrics.SetGauge([]string{relayerMetricsPrefix, "gateway_wallet_authorized", chain}, val)
+}
+
 func UpdateRelayerSendTxFailed(chain string) {
 	metrics.IncrCounter([]string{relayerMetricsPrefix, "send_tx_failed_counter", chain}, 1)
 }

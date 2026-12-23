@@ -227,6 +227,31 @@ func TestRefundRequestedProcessorSkyline(t *testing.T) {
 		require.ErrorContains(t, err, "less than the minimum required for refund")
 	})
 
+	t.Run("ValidateAndAddClaim bridging amount is too low on six decimal chain", func(t *testing.T) {
+		metadata, err := core.MarshalEthMetadata(core.BridgingRequestEthMetadata{
+			BridgingTxType:     common.TxTypeRefundRequest,
+			DestinationChainID: common.ChainIDStrPrime,
+			SenderAddr:         nexusBridgingAddr,
+			Transactions: []core.BridgingRequestEthMetadataTransaction{
+				{Address: validTestAddress, Amount: big.NewInt(1)},
+			},
+		})
+		require.NoError(t, err)
+
+		appConfig := getAppConfig(true)
+		nexusConfig := appConfig.EthChains[common.ChainIDStrNexus]
+		nexusConfig.Decimals = 6
+		nexusConfig.MinFeeForBridging = big.NewInt(minFeeForBridging)
+
+		// one wei below the minimum, which is set in chain units
+		err = proc.ValidateAndAddClaim(&oCore.BridgeClaims{}, &core.EthTx{
+			Metadata:      metadata,
+			OriginChainID: common.ChainIDStrNexus,
+			Value:         new(big.Int).Sub(common.DfmToWei(big.NewInt(minFeeForBridging)), big.NewInt(1)),
+		}, appConfig)
+		require.ErrorContains(t, err, "less than the minimum required for refund")
+	})
+
 	t.Run("ValidateAndAddClaim unsupported destination chain id found in metadata", func(t *testing.T) {
 		metadata, err := core.MarshalEthMetadata(core.BridgingRequestEthMetadata{
 			BridgingTxType:     common.TxTypeRefundRequest,

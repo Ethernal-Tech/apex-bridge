@@ -118,6 +118,7 @@ func (appConfig *AppConfig) SeparateConfigs() (
 			NoBatchPeriodPercent:   ecConfig.NoBatchPeriodPercent,
 			MinFeeForBridging:      ecConfig.MinFeeForBridging,
 			TestMode:               ecConfig.TestMode,
+			Decimals:               ecConfig.Decimals,
 			DestinationChains:      ecConfig.DestinationChains,
 			Tokens:                 ecConfig.Tokens,
 		}).Serialize()
@@ -234,6 +235,10 @@ func (appConfig *AppConfig) ValidateDirectionConfig() error {
 	}
 
 	for _, ec := range appConfig.EthChains {
+		if ec.Decimals > common.WeiDecimals {
+			return fmt.Errorf("decimals %d for chain %s greater than %d", ec.Decimals, ec.ChainID, common.WeiDecimals)
+		}
+
 		dirConfig := appConfig.DirectionConfig[ec.ChainID]
 
 		for _, tok := range dirConfig.Tokens {

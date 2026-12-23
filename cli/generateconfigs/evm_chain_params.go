@@ -32,6 +32,9 @@ const (
 	evmRestartTrackerPullCheckFlag     = "evm-restart-tracker-pull-check"
 	evmPollIntervalFlag                = "evm-poll-interval"
 	evmSyncBatchSizeFlag               = "evm-sync-batch-size"
+	evmDecimalsFlag                    = "evm-decimals"
+	evmCheckReceiversFlag              = "evm-check-receivers"
+	evmRelayerFeeTokenGasFlag          = "evm-relayer-fee-token-gas" //nolint:gosec
 
 	evmChainNodeURLFlagDesc                = "evm chain node URL"
 	evmChainIDFlagDesc                     = "numeric EVM chain id (eth_chainId); every batch is bound to it"
@@ -47,6 +50,9 @@ const (
 	evmRestartTrackerPullCheckFlagDesc     = "seconds without a new confirmed block after which the evm indexer is restarted. With the finalized strategy it has to be longer than the time between two finalized blocks" //nolint:lll
 	evmPollIntervalFlagDesc                = "interval to poll for new transactions in milliseconds"
 	evmSyncBatchSizeFlagDesc               = "number of blocks per batch when syncing the evm chain"
+	evmDecimalsFlagDesc                    = "decimals of the evm chain currency and tokens (6 for Tempo). With other than 18, the fee and minimum flags must be set in the chain's units" //nolint:lll
+	evmRelayerFeeTokenGasFlagDesc          = "chain charges gas in the relayer's fee token (tempo)"
+	evmCheckReceiversFlagDesc              = "refund requests whose receivers the chain's gateway cannot credit (blocked by a token policy, or the gateway is paused)" //nolint:lll
 
 	defaultEvmBlockConfirmationCount    = 1
 	defaultEvmSyncBatchSize             = 20
@@ -80,6 +86,9 @@ type evmChainGenerateConfigsParams struct {
 	evmRestartTrackerPullCheck     uint64
 	evmSyncBatchSize               uint64
 	evmPollIntervalMiliseconds     uint64
+	evmDecimals                    uint8
+	evmCheckReceivers              bool
+	evmRelayerFeeTokenGas          bool
 
 	evmRelayerGasFeeMultiplier uint64
 	emptyBlocksThreshold       uint
@@ -134,6 +143,18 @@ func (p *evmChainGenerateConfigsParams) validateFlags() error {
 	p.evmChainMinFeeForBridging = evmChainMinFeeForBridging
 	p.minOperationFee = minOperationFee
 	p.evmChainFeeAddrBridging = evmChainFeeAddrBridging
+
+	if p.evmDecimals == 0 || p.evmDecimals > common.WeiDecimals {
+		return fmt.Errorf("--%s must be between 1 and %d", evmDecimalsFlag, common.WeiDecimals)
+	}
+
+	// the defaults are 18-decimal amounts and are wrong for a chain with other decimals
+	if p.evmDecimals != common.WeiDecimals &&
+		(p.evmChainMinFeeForBridgingStr == common.MinFeeForBridgingDefault.String() ||
+			p.evmChainFeeAddrBridgingStr == defaultEvmFeeAddrBridgingAmount) {
+		return fmt.Errorf("--%s and --%s must be set in the chain's units when --%s is %d",
+			evmChainMinFeeForBridgingFlag, evmChainFeeAddrBridgingFlag, evmDecimalsFlag, p.evmDecimals)
+	}
 
 	if p.evmConfirmationStrategy != string(eventTracker.ConfirmationStrategyLatest) &&
 		p.evmConfirmationStrategy != string(eventTracker.ConfirmationStrategyFinalized) {
@@ -227,6 +248,27 @@ func (p *evmChainGenerateConfigsParams) setFlags(cmd *cobra.Command) {
 		evmPollIntervalFlag,
 		defaultEvmPollIntervalMiliseconds,
 		evmPollIntervalFlagDesc,
+	)
+
+	cmd.Flags().Uint8Var(
+		&p.evmDecimals,
+		evmDecimalsFlag,
+		common.WeiDecimals,
+		evmDecimalsFlagDesc,
+	)
+
+	cmd.Flags().BoolVar(
+		&p.evmCheckReceivers,
+		evmCheckReceiversFlag,
+		false,
+		evmCheckReceiversFlagDesc,
+	)
+
+	cmd.Flags().BoolVar(
+		&p.evmRelayerFeeTokenGas,
+		evmRelayerFeeTokenGasFlag,
+		false,
+		evmRelayerFeeTokenGasFlagDesc,
 	)
 
 	cmd.Flags().UintVar(
@@ -333,6 +375,8 @@ func (p *evmChainGenerateConfigsParams) Execute(outputter common.OutputFormatter
 		BlockRoundingThreshold:     p.evmChainBlockRoundingThreshold,
 		NoBatchPeriodPercent:       p.evmNoBatchPeriodPercent,
 		DynamicTx:                  true,
+		Decimals:                   p.evmDecimals,
+		CheckReceivers:             p.evmCheckReceivers,
 		MinFeeForBridging:          p.evmChainMinFeeForBridging,
 		MinOperationFee:            p.minOperationFee,
 		MinColCoinsAllowedToBridge: common.MinAmountAllowedToBridgeEVM,
@@ -363,6 +407,7 @@ func (p *evmChainGenerateConfigsParams) Execute(outputter common.OutputFormatter
 		ConfigPath:       cleanPath(p.relayerConfigPath),
 		DynamicTx:        true,
 		GasFeeMultiplier: p.evmRelayerGasFeeMultiplier,
+		FeeTokenGas:      p.evmRelayerFeeTokenGas,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal chain specific config to json: %w", err)

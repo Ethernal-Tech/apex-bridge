@@ -3,6 +3,7 @@ package processor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -473,7 +474,12 @@ func (sp *EthStateProcessor) checkUnprocessedTxs(
 		}
 
 		err = txProcessor.ValidateAndAddClaim(bridgeClaims, unprocessedTx, sp.appConfig)
-		if err != nil {
+		if errors.Is(err, oracleCore.ErrTransientValidation) {
+			// left unprocessed without counting a try, so that an RPC outage never leads to a refund
+			sp.logger.Debug("Validation could not finish, retrying later", "txHash", unprocessedTx.Hash, "err", err)
+
+			continue
+		} else if err != nil {
 			sp.logger.Error("Failed to ValidateAndAddClaim", "tx", unprocessedTx, "err", err)
 
 			onInvalidTx(unprocessedTx)

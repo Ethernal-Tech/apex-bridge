@@ -1,6 +1,7 @@
 package successtxprocessors
 
 import (
+	"errors"
 	"fmt"
 	"math/big"
 
@@ -22,6 +23,7 @@ type BridgingRequestedProcessorImpl struct {
 	logger                 hclog.Logger
 
 	cardanoChainInfos map[string]*oChain.CardanoChainInfo
+	receiverCheckers  oUtils.ReceiverCheckers
 }
 
 type receiverValidationCtxSolanaSrc struct {
@@ -35,11 +37,13 @@ func NewSolanaBridgingRequestedProcessor(
 	refundRequestProcessor core.SolanaTxSuccessRefundProcessor,
 	logger hclog.Logger,
 	cardanoChainInfos map[string]*oChain.CardanoChainInfo,
+	receiverCheckers oUtils.ReceiverCheckers,
 ) *BridgingRequestedProcessorImpl {
 	return &BridgingRequestedProcessorImpl{
 		refundRequestProcessor: refundRequestProcessor,
 		logger:                 logger.Named("solana_bridging_requested_processor"),
 		cardanoChainInfos:      cardanoChainInfos,
+		receiverCheckers:       receiverCheckers,
 	}
 }
 
@@ -54,6 +58,13 @@ func (*BridgingRequestedProcessorImpl) PreValidate(tx *core.SolanaTx, appConfig 
 func (p *BridgingRequestedProcessorImpl) ValidateAndAddClaim(
 	claims *oCore.BridgeClaims, tx *core.SolanaTx, appConfig *oCore.AppConfig,
 ) error {
+	// A bridging claim retried after a refund claim would never add the amount to the source chain,
+	// so a request that was refunded once stays a refund.
+	if tx.RefundTryCount > 0 {
+		return p.refundRequestProcessor.HandleBridgingProcessorError(
+			claims, tx, appConfig, nil, "refund already claimed for tx")
+	}
+
 	metadata, err := core.UnmarshalSolMetadata[core.BridgingRequestSolMetadata](tx.Metadata)
 	if err != nil {
 		return p.refundRequestProcessor.HandleBridgingProcessorError(
@@ -70,6 +81,8 @@ func (p *BridgingRequestedProcessorImpl) ValidateAndAddClaim(
 	err = p.validate(tx, metadata, appConfig)
 	if err == nil {
 		return p.addBridgingRequestClaim(claims, tx, metadata, appConfig)
+	} else if errors.Is(err, oCore.ErrTransientValidation) {
+		return err
 	}
 
 	return p.refundRequestProcessor.HandleBridgingProcessorError(
@@ -136,7 +149,13 @@ func (p *BridgingRequestedProcessorImpl) validate(
 		return err
 	}
 
-	return nil
+	receivers := make([]oUtils.ReceiverToCheck, len(metadata.Transactions))
+	for i, receiver := range metadata.Transactions {
+		receivers[i] = oUtils.ReceiverToCheck{Address: receiver.Address, SourceTokenID: receiver.TokenID}
+	}
+
+	return p.receiverCheckers.Check(srcChain.Solana.ChainID, srcChain.Solana.DestinationChains,
+		metadata.DestinationChainID, destChainInfo.FeeAddress, receivers)
 }
 
 func (p *BridgingRequestedProcessorImpl) validateReceiver(

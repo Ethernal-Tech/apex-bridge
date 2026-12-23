@@ -476,6 +476,13 @@ func (sp *CardanoStateProcessor) checkUnprocessedTxs(
 		}
 
 		err = txProcessor.ValidateAndAddClaim(bridgeClaims, unprocessedTx, sp.appConfig)
+		if errors.Is(err, cCore.ErrTransientValidation) {
+			// left unprocessed without counting a try, so that an RPC outage never leads to a refund
+			sp.logger.Debug("Validation could not finish, retrying later", "txHash", unprocessedTx.Hash, "err", err)
+
+			continue
+		}
+
 		if err != nil && txProcessor.GetType() == common.BridgingTxTypeBatchExecution {
 			err = sp.addExpectedBatchExecutedClaim(bridgeClaims, unprocessedTx, err)
 		}

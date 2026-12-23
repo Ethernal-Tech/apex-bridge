@@ -127,7 +127,7 @@ func (ip *upgradeEVMParams) setFlags(cmd *cobra.Command) {
 	cmd.Flags().Uint64Var(
 		&ip.gasLimit,
 		gasLimitFlag,
-		defaultGasLimitValue,
+		0,
 		gasLimitFlagDesc,
 	)
 
@@ -206,7 +206,7 @@ func (ip *upgradeEVMParams) Execute(
 	_, _ = outputter.Write([]byte("Upgrading the smart contracts has started..."))
 	outputter.WriteOutput()
 
-	ethContractUtils := ethcontracts.NewEthContractUtils(txHelper, wallet, defaultGasLimitMultiplier)
+	ethContractUtils := ethcontracts.NewEthContractUtils(txHelper, wallet, defaultGasLimitMultiplier, ip.gasLimit)
 	contractInfos := make([]contractInfo, len(contracts))
 	txHashes := make([]string, len(contracts)*2)
 

@@ -172,7 +172,7 @@ func (ip *deployContractParams) setFlags(cmd *cobra.Command) {
 	cmd.Flags().Uint64Var(
 		&ip.gasLimit,
 		gasLimitFlag,
-		defaultGasLimitValue,
+		0,
 		gasLimitFlagDesc,
 	)
 
@@ -227,10 +227,10 @@ func (ip *deployContractParams) Execute(
 	_, _ = outputter.Write([]byte("Deploying the smart contracts has started..."))
 	outputter.WriteOutput()
 
-	ethContractUtils := ethcontracts.NewEthContractUtils(txHelper, wallet, defaultGasLimitMultiplier)
+	ethContractUtils := ethcontracts.NewEthContractUtils(txHelper, wallet, defaultGasLimitMultiplier, ip.gasLimit)
 
 	proxyTx, tx, err := ethContractUtils.DeployWithProxy(
-		ctx, artifacts[ip.contractName], artifacts[ercProxyContractName], ip.getInitParams()...)
+		ctx, artifacts[ip.contractName], artifacts[ercProxyContractName], nil, ip.getInitParams()...)
 	if err != nil {
 		return nil, fmt.Errorf("deploy %s has been failed: %w", ip.contractName, err)
 	}
@@ -308,8 +308,8 @@ func cloneAndBuildRepo(
 }
 
 func buildRepo(contractDir string, outputter common.OutputFormatter) error {
-	if _, err := common.ExecuteCLICommand("npm", []string{"install"}, contractDir); err != nil {
-		_, _ = outputter.Write(fmt.Appendf(nil, "Failed to execute npm install: %s", err.Error()))
+	if _, err := common.ExecuteCLICommand("npm", ethcontracts.NpmInstallArgs(contractDir), contractDir); err != nil {
+		_, _ = outputter.Write(fmt.Appendf(nil, "Failed to install npm dependencies: %s", err.Error()))
 		outputter.WriteOutput()
 	}
 

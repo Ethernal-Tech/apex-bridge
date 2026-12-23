@@ -3,6 +3,7 @@ package processor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -476,7 +477,12 @@ func (s *SolStateProcessor) checkUnprocessedTxs(
 		}
 
 		err = txProcessor.ValidateAndAddClaim(bridgeClaims, unprocessedTx, s.appConfig)
-		if err != nil {
+		if errors.Is(err, oracleCore.ErrTransientValidation) {
+			// left unprocessed without counting a try, so that an RPC outage never leads to a refund
+			s.logger.Debug("Validation could not finish, retrying later", "txHash", unprocessedTx.TxSignature, "err", err)
+
+			continue
+		} else if err != nil {
 			s.logger.Error("Failed to ValidateAndAddClaim", "tx", unprocessedTx, "err", err)
 
 			onInvalidTx(unprocessedTx)

@@ -47,6 +47,7 @@ func NewEthOracle(
 	typeRegister common.TypeRegister,
 	appConfig *oCore.AppConfig,
 	cardanoChainInfos map[string]*oChain.CardanoChainInfo,
+	receiverCheckers oUtils.ReceiverCheckers,
 	oracleBridgeSC eth.IOracleBridgeSmartContract,
 	bridgeSubmitter oCore.BridgeSubmitter,
 	indexerDbs map[string]eventTrackerStore.EventTrackerStore,
@@ -87,7 +88,8 @@ func NewEthOracle(
 			successtxprocessors.NewEthBridgingRequestedProcessor(refundRequestProcessor, logger))
 	} else {
 		successProcessors = append(successProcessors,
-			successtxprocessors.NewEthBridgingRequestedProcessorSkyline(refundRequestProcessor, logger, cardanoChainInfos))
+			successtxprocessors.NewEthBridgingRequestedProcessorSkyline(
+				refundRequestProcessor, logger, cardanoChainInfos, receiverCheckers))
 	}
 
 	txProcessors := ethtxsprocessor.NewTxProcessorsCollection(

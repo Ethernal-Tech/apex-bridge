@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
@@ -13,13 +14,16 @@ import (
 	brAddrManager "github.com/Ethernal-Tech/apex-bridge/bridging_addresses_manager"
 	cardanotx "github.com/Ethernal-Tech/apex-bridge/cardano"
 	"github.com/Ethernal-Tech/apex-bridge/common"
+	"github.com/Ethernal-Tech/apex-bridge/eth"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_cardano/core"
 	cChain "github.com/Ethernal-Tech/apex-bridge/oracle_common/chain"
 	cCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
+	cUtils "github.com/Ethernal-Tech/apex-bridge/oracle_common/utils"
 	solanatx "github.com/Ethernal-Tech/apex-bridge/solana"
 	"github.com/Ethernal-Tech/cardano-infrastructure/indexer"
 	"github.com/Ethernal-Tech/cardano-infrastructure/sendtx"
 	"github.com/Ethernal-Tech/cardano-infrastructure/wallet"
+	goEthCommon "github.com/ethereum/go-ethereum/common"
 	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -215,6 +219,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err := proc.ValidateAndAddClaim(claims, &core.CardanoTx{OriginChainID: common.ChainIDStrCardano}, appConfig)
@@ -239,6 +244,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err := proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -262,6 +268,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err := proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -294,6 +301,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -326,6 +334,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		refundRequestProcessorMock.On("ValidateAndAddClaim", claims, cardanoTx, appConfig).Return(nil)
@@ -363,6 +372,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -409,6 +419,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -455,6 +466,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -501,6 +513,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -568,6 +581,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -617,6 +631,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, &core.CardanoTx{
@@ -667,6 +682,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, &core.CardanoTx{
@@ -717,6 +733,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -761,6 +778,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -806,6 +824,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -850,6 +869,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -926,6 +946,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -983,6 +1004,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -1016,6 +1038,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			&RefundDisabledProcessorImpl{},
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, &core.CardanoTx{
@@ -1077,6 +1100,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -1130,6 +1154,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -1194,6 +1219,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -1258,6 +1284,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -1324,6 +1351,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -1383,7 +1411,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 							},
 						}
 						claims := &cCore.BridgeClaims{}
-						proc := NewSkylineBridgingRequestedProcessor(NewRefundDisabledProcessor(), hclog.NewNullLogger(), chainInfos)
+						proc := NewSkylineBridgingRequestedProcessor(NewRefundDisabledProcessor(), hclog.NewNullLogger(), chainInfos, nil)
 
 						require.NoError(t, proc.ValidateAndAddClaim(claims, tx, appConfig))
 						require.Len(t, claims.BridgingRequestClaims, 1)
@@ -1454,6 +1482,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 				refundRequestProcessorMock,
 				hclog.NewNullLogger(),
 				chainInfos,
+				nil,
 			)
 
 			err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -1511,6 +1540,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -1573,6 +1603,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -1630,6 +1661,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 				refundRequestProcessorMock,
 				hclog.NewNullLogger(),
 				chainInfos,
+				nil,
 			)
 
 			err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -1724,6 +1756,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 				refundRequestProcessorMock,
 				hclog.NewNullLogger(),
 				chainInfos,
+				nil,
 			)
 
 			require.NoError(t, proc.ValidateAndAddClaim(claims, cardanoTx, appConfig))
@@ -1883,6 +1916,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -1948,6 +1982,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -2013,6 +2048,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -2089,6 +2125,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -2165,6 +2202,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -2241,6 +2279,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -2317,6 +2356,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -2378,6 +2418,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -2439,6 +2480,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -2495,6 +2537,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -2562,6 +2605,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 				&RefundDisabledProcessorImpl{},
 				hclog.NewNullLogger(),
 				chainInfos,
+				nil,
 			)
 
 			err = proc.ValidateAndAddClaim(&cCore.BridgeClaims{}, &core.CardanoTx{
@@ -2646,6 +2690,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -2720,6 +2765,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -2792,6 +2838,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -2878,6 +2925,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -2967,6 +3015,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -3067,6 +3116,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -3149,6 +3199,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -3165,6 +3216,192 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 		require.Equal(t, feeAddrBridgingAmountEvm, claims.BridgingRequestClaims[0].Receivers[1].Amount)
 		require.Equal(t, strings.Join(receivers[0].Address, ""),
 			claims.BridgingRequestClaims[0].Receivers[1].DestinationAddress)
+	})
+
+	t.Run("ValidateAndAddClaim - receiver check on eth destination", func(t *testing.T) {
+		// a valid cardano -> nexus request; the cardano currency is wrapped on nexus
+		newTx := func(senderAddr string) *core.CardanoTx {
+			metadata, err := common.SimulateRealMetadata(common.MetadataEncodingTypeCbor, common.BridgingRequestMetadata{
+				BridgingTxType:     sendtx.BridgingRequestType(common.BridgingTxTypeBridgingRequest),
+				DestinationChainID: common.ChainIDStrNexus,
+				SenderAddr:         sendtx.AddrToMetaDataAddr(senderAddr),
+				Transactions: []sendtx.BridgingRequestMetadataTransaction{
+					{
+						Address: []string{nexusBridgingFeeAddr},
+						Amount:  minFeeForBridgingTokens * 2,
+						TokenID: cardanoCurrencyID,
+					},
+					{
+						Address: sendtx.AddrToMetaDataAddr(validNexusAddr),
+						Amount:  utxoMinValue,
+						TokenID: cardanoCurrencyID,
+					},
+				},
+				OperationFee: minOperationFee,
+			})
+			require.NoError(t, err)
+
+			return &core.CardanoTx{
+				Tx: indexer.Tx{
+					Hash:     [32]byte(common.NewHashFromHexString("0x2244FF")),
+					Metadata: metadata,
+					Outputs: []*indexer.TxOutput{
+						{Address: cardanoBridgingAddr, Amount: utxoMinValue + minFeeForBridgingTokens*2},
+						{Address: cardanoTreasuryAddress, Amount: minOperationFee},
+					},
+				},
+				OriginChainID: common.ChainIDStrCardano,
+			}
+		}
+
+		newGateway := func(allowed bool, err error) *eth.EVMGatewaySmartContractMock {
+			gateway := &eth.EVMGatewaySmartContractMock{}
+			gateway.On("IsReceiverAllowed", mock.Anything, primeWrappedTokenID, goEthCommon.HexToAddress(validNexusAddr)).
+				Return(allowed, err)
+
+			return gateway
+		}
+
+		newProc := func(
+			refundProcessor core.CardanoTxSuccessRefundProcessor, gateway eth.IEVMGatewaySmartContract,
+		) *BridgingRequestedProcessorSkylineImpl {
+			return NewSkylineBridgingRequestedProcessor(refundProcessor, hclog.NewNullLogger(), chainInfos,
+				cUtils.ReceiverCheckers{common.ChainIDStrNexus: cUtils.NewReceiverChecker(common.ChainIDStrNexus, gateway, hclog.NewNullLogger())})
+		}
+
+		t.Run("allowed receiver", func(t *testing.T) {
+			gateway := newGateway(true, nil)
+			appConfig := getAppConfig(true)
+			claims := &cCore.BridgeClaims{}
+
+			proc := newProc(NewRefundRequestProcessorSkyline(hclog.NewNullLogger(), chainInfos), gateway)
+
+			require.NoError(t, proc.ValidateAndAddClaim(claims, newTx(validTestAddress), appConfig))
+			require.Len(t, claims.BridgingRequestClaims, 1)
+			require.Empty(t, claims.RefundRequestClaims)
+			gateway.AssertExpectations(t)
+		})
+
+		// the Gateway also returns false while it is paused
+		t.Run("blocked receiver is refunded", func(t *testing.T) {
+			gateway := newGateway(false, nil)
+			appConfig := getAppConfig(true)
+			claims := &cCore.BridgeClaims{}
+
+			proc := newProc(NewRefundRequestProcessorSkyline(hclog.NewNullLogger(), chainInfos), gateway)
+
+			require.NoError(t, proc.ValidateAndAddClaim(claims, newTx(validTestAddress), appConfig))
+			require.Empty(t, claims.BridgingRequestClaims)
+			require.Len(t, claims.RefundRequestClaims, 1)
+			gateway.AssertExpectations(t)
+		})
+
+		t.Run("blocked receiver whose refund fails its checks", func(t *testing.T) {
+			gateway := newGateway(false, nil)
+			appConfig := getAppConfig(true)
+			claims := &cCore.BridgeClaims{}
+
+			proc := newProc(NewRefundRequestProcessorSkyline(hclog.NewNullLogger(), chainInfos), gateway)
+
+			// the refund needs a valid cardano sender address
+			err := proc.ValidateAndAddClaim(claims, newTx("addr1"), appConfig)
+			require.ErrorContains(t, err, "refund validation failed")
+			require.NotErrorIs(t, err, cCore.ErrTransientValidation)
+			require.Zero(t, claims.Count())
+			gateway.AssertExpectations(t)
+		})
+
+		t.Run("rpc error is transient and not refunded", func(t *testing.T) {
+			gateway := newGateway(false, errors.New("connection refused"))
+			appConfig := getAppConfig(true)
+			claims := &cCore.BridgeClaims{}
+
+			// no expectations: a call to the refund processor fails the test
+			refundProcessor := &core.CardanoTxSuccessRefundProcessorMock{}
+			refundProcessor.On("HandleBridgingProcessorPreValidate", mock.Anything, appConfig).Return(nil)
+
+			proc := newProc(refundProcessor, gateway)
+
+			err := proc.ValidateAndAddClaim(claims, newTx(validTestAddress), appConfig)
+			require.ErrorIs(t, err, cCore.ErrTransientValidation)
+			require.ErrorContains(t, err, "connection refused")
+			require.Zero(t, claims.Count())
+			refundProcessor.AssertNotCalled(t, "HandleBridgingProcessorError",
+				mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		})
+
+		t.Run("chain without receiver check", func(t *testing.T) {
+			appConfig := getAppConfig(true)
+			claims := &cCore.BridgeClaims{}
+
+			proc := NewSkylineBridgingRequestedProcessor(
+				NewRefundRequestProcessorSkyline(hclog.NewNullLogger(), chainInfos), hclog.NewNullLogger(), chainInfos, nil)
+
+			require.NoError(t, proc.ValidateAndAddClaim(claims, newTx(validTestAddress), appConfig))
+			require.Len(t, claims.BridgingRequestClaims, 1)
+		})
+
+		// The bridge contract adds a bridging request's amount to the source chain only when the
+		// claim's retry counter is zero, a refund claim with ShouldDecrementHotWallet and retry
+		// counter zero subtracts it again, and a failed refund batch gives nothing back. Once a
+		// refund was claimed, a later bridging claim would leave the source chain undercounted, so
+		// the request has to stay a refund even if its receiver is allowed again.
+		t.Run("request stays a refund after its refund batch failed and the receiver is allowed again", func(t *testing.T) {
+			appConfig := getAppConfig(true)
+			appConfig.TryCountLimits = cCore.TryCountLimits{
+				MaxBatchTryCount:  70,
+				MaxSubmitTryCount: 50,
+				MaxRefundTryCount: 50,
+			}
+			tx := newTx(validTestAddress)
+
+			// the bridging batch failed, and the receiver is now blocked
+			tx.BatchTryCount = 1
+
+			claims := &cCore.BridgeClaims{}
+			proc := newProc(NewRefundRequestProcessorSkyline(hclog.NewNullLogger(), chainInfos), newGateway(false, nil))
+
+			require.NoError(t, proc.ValidateAndAddClaim(claims, tx, appConfig))
+			require.Empty(t, claims.BridgingRequestClaims)
+			require.Len(t, claims.RefundRequestClaims, 1)
+			// the contract subtracts the amount from the source chain for this claim
+			require.True(t, claims.RefundRequestClaims[0].ShouldDecrementHotWallet)
+			require.Zero(t, claims.RefundRequestClaims[0].RetryCounter)
+
+			// the refund batch failed, and the receiver is allowed again
+			tx.BatchTryCount = 2
+			tx.RefundTryCount = 1
+
+			claims = &cCore.BridgeClaims{}
+			proc = newProc(NewRefundRequestProcessorSkyline(hclog.NewNullLogger(), chainInfos), newGateway(true, nil))
+
+			require.NoError(t, proc.ValidateAndAddClaim(claims, tx, appConfig))
+			require.Empty(t, claims.BridgingRequestClaims,
+				"a bridging claim with a non-zero retry counter does not add the amount back to the source chain")
+			require.Len(t, claims.RefundRequestClaims, 1)
+			// a refund retry: the contract does not subtract the amount a second time
+			require.True(t, claims.RefundRequestClaims[0].ShouldDecrementHotWallet)
+			require.Equal(t, uint64(1), claims.RefundRequestClaims[0].RetryCounter)
+		})
+
+		t.Run("request is dropped, not bridged, after its refund tries are used up", func(t *testing.T) {
+			appConfig := getAppConfig(true)
+			appConfig.TryCountLimits = cCore.TryCountLimits{
+				MaxBatchTryCount:  70,
+				MaxSubmitTryCount: 50,
+				MaxRefundTryCount: 50,
+			}
+			tx := newTx(validTestAddress)
+			tx.BatchTryCount = 51
+			tx.RefundTryCount = 51
+
+			claims := &cCore.BridgeClaims{}
+			proc := newProc(NewRefundRequestProcessorSkyline(hclog.NewNullLogger(), chainInfos), newGateway(true, nil))
+
+			require.ErrorContains(t, proc.ValidateAndAddClaim(claims, tx, appConfig), "try count exceeded")
+			require.Empty(t, claims.BridgingRequestClaims)
+			require.Empty(t, claims.RefundRequestClaims)
+		})
 	})
 
 	t.Run("ValidateAndAddClaim - native token - not first bridging address", func(t *testing.T) {
@@ -3235,6 +3472,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -3312,6 +3550,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -3401,6 +3640,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -3485,6 +3725,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -3558,6 +3799,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -3619,6 +3861,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -3694,6 +3937,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)
@@ -3790,6 +4034,7 @@ func TestBridgingRequestedProcessorSkyline(t *testing.T) {
 			refundRequestProcessorMock,
 			hclog.NewNullLogger(),
 			chainInfos,
+			nil,
 		)
 
 		err = proc.ValidateAndAddClaim(claims, cardanoTx, appConfig)

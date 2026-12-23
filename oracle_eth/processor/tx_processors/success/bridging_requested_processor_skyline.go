@@ -1,6 +1,7 @@
 package successtxprocessors
 
 import (
+	"errors"
 	"fmt"
 	"math/big"
 
@@ -22,6 +23,7 @@ type BridgingRequestedProcessorSkylineImpl struct {
 	logger                 hclog.Logger
 
 	cardanoChainInfos map[string]*oChain.CardanoChainInfo
+	receiverCheckers  oUtils.ReceiverCheckers
 }
 
 type receiverValidationCtxEthSrc struct {
@@ -33,9 +35,10 @@ type receiverValidationCtxEthSrc struct {
 
 func NewEthBridgingRequestedProcessorSkyline(
 	refundRequestProcessor core.EthTxSuccessRefundProcessor, logger hclog.Logger,
-	cardanoChainInfos map[string]*oChain.CardanoChainInfo,
+	cardanoChainInfos map[string]*oChain.CardanoChainInfo, receiverCheckers oUtils.ReceiverCheckers,
 ) *BridgingRequestedProcessorSkylineImpl {
 	return &BridgingRequestedProcessorSkylineImpl{
+		receiverCheckers:       receiverCheckers,
 		refundRequestProcessor: refundRequestProcessor,
 		cardanoChainInfos:      cardanoChainInfos,
 		logger:                 logger.Named("eth_bridging_requested_processor"),
@@ -53,6 +56,13 @@ func (*BridgingRequestedProcessorSkylineImpl) PreValidate(tx *core.EthTx, appCon
 func (p *BridgingRequestedProcessorSkylineImpl) ValidateAndAddClaim(
 	claims *oCore.BridgeClaims, tx *core.EthTx, appConfig *oCore.AppConfig,
 ) error {
+	// A bridging claim retried after a refund claim would never add the amount to the source chain,
+	// so a request that was refunded once stays a refund.
+	if tx.RefundTryCount > 0 {
+		return p.refundRequestProcessor.HandleBridgingProcessorError(
+			claims, tx, appConfig, nil, "refund already claimed for tx")
+	}
+
 	metadata, err := core.UnmarshalEthMetadata[core.BridgingRequestEthMetadata](
 		tx.Metadata)
 	if err != nil {
@@ -68,9 +78,13 @@ func (p *BridgingRequestedProcessorSkylineImpl) ValidateAndAddClaim(
 	p.logger.Debug("Validating relevant tx", "txHash", tx.Hash, "metadata", metadata)
 
 	err = p.validate(tx, metadata, appConfig)
-	if err == nil {
+
+	switch {
+	case err == nil:
 		return p.addBridgingRequestClaim(claims, tx, metadata, appConfig)
-	} else {
+	case errors.Is(err, oCore.ErrTransientValidation):
+		return err
+	default:
 		return p.refundRequestProcessor.HandleBridgingProcessorError(
 			claims, tx, appConfig, err, "validation failed for tx")
 	}
@@ -244,7 +258,8 @@ func (p *BridgingRequestedProcessorSkylineImpl) validate(
 			SolanaDestConfig:  destChain.Solana,
 			DestFeeAddress:    destChainInfo.FeeAddress,
 			BridgingSettings:  &appConfig.BridgingSettings,
-			MinColCoinsAllowedToBridge: oUtils.MaxBigInt(srcChain.Eth.MinColCoinsAllowedToBridge,
+			MinColCoinsAllowedToBridge: oUtils.MaxBigInt(
+				srcChain.Eth.ToInternal(srcChain.Eth.MinColCoinsAllowedToBridge),
 				destChainInfo.MinColCoinsAllowedToBridge),
 
 			AmountsSums:    make(map[uint16]*big.Int),
@@ -265,7 +280,13 @@ func (p *BridgingRequestedProcessorSkylineImpl) validate(
 		return err
 	}
 
-	return nil
+	receivers := make([]oUtils.ReceiverToCheck, len(metadata.Transactions))
+	for i, receiver := range metadata.Transactions {
+		receivers[i] = oUtils.ReceiverToCheck{Address: receiver.Address, SourceTokenID: receiver.TokenID}
+	}
+
+	return p.receiverCheckers.Check(srcChain.Eth.ChainID, srcChain.Eth.DestinationChains,
+		metadata.DestinationChainID, destChainInfo.FeeAddress, receivers)
 }
 
 func (p *BridgingRequestedProcessorSkylineImpl) validateOperationAndReceiverLimits(
@@ -273,7 +294,7 @@ func (p *BridgingRequestedProcessorSkylineImpl) validateOperationAndReceiverLimi
 	ethSrcConfig *oCore.EthChainConfig,
 	appConfig *oCore.AppConfig,
 ) error {
-	if metadata.OperationFee.Cmp(ethSrcConfig.MinOperationFee) < 0 {
+	if metadata.OperationFee.Cmp(ethSrcConfig.ToInternal(ethSrcConfig.MinOperationFee)) < 0 {
 		return fmt.Errorf("operation fee in metadata is less than minimum: %v", metadata)
 	}
 
@@ -434,7 +455,8 @@ func (p *BridgingRequestedProcessorSkylineImpl) validateTokenAmounts(
 	metadata.BridgingFee.Add(metadata.BridgingFee, receiverCtx.feeSum)
 	nativeCurrencySum.Add(nativeCurrencySum, metadata.BridgingFee)
 
-	if metadata.BridgingFee.Cmp(receiverCtx.ethSrcConfig.MinFeeForBridging) < 0 {
+	ethSrcConfig := receiverCtx.ethSrcConfig
+	if metadata.BridgingFee.Cmp(ethSrcConfig.ToInternal(ethSrcConfig.MinFeeForBridging)) < 0 {
 		return fmt.Errorf("bridging fee in metadata is less than minimum: %v", metadata)
 	}
 

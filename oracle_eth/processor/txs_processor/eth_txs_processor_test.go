@@ -359,6 +359,94 @@ func TestEthTxsProcessor(t *testing.T) {
 		require.True(t, processedTx.IsInvalid)
 	})
 
+	t.Run("NewUnprocessedTxs - transient validation err", func(t *testing.T) {
+		t.Cleanup(dbCleanup)
+
+		const (
+			originChainID = common.ChainIDStrNexus
+		)
+
+		indexerDbs := map[string]eventTrackerStore.EventTrackerStore{originChainID: &ethcore.EventStoreMock{}}
+
+		oracleDB, err := createOracleDB(dbFilePath)
+		require.NoError(t, err)
+
+		txHash := ethgo.Hash{1}
+
+		validTxProc := &ethcore.EthTxSuccessProcessorMock{
+			ShouldAddClaim: true,
+			Type:           "batch",
+			AddClaimCallback: func(claims *oCore.BridgeClaims) {
+				claims.BridgingRequestClaims = append(claims.BridgingRequestClaims, oCore.BridgingRequestClaim{
+					SourceChainId:           appConfig.ChainIDConverter.ToChainIDNum(originChainID),
+					DestinationChainId:      appConfig.ChainIDConverter.ToChainIDNum(common.ChainIDStrPrime),
+					ObservedTransactionHash: txHash[:],
+				})
+			},
+		}
+		validTxProc.On("ValidateAndAddClaim", mock.Anything, mock.Anything, mock.Anything).Return(fmt.Errorf("%w: rpc down", oCore.ErrTransientValidation))
+
+		bridgeDataFetcher := &ethcore.EthBridgeDataFetcherMock{}
+		bridgeDataFetcher.On("GetBatchTransactions", mock.Anything, mock.Anything).Return([]eth.TxDataInfo{}, nil)
+
+		bridgeSubmitter := &ethcore.BridgeSubmitterMock{}
+		bridgeSubmitter.On("Dispose").Return(nil)
+		bridgeSubmitter.On("SubmitClaims", mock.Anything, mock.Anything).Return(&types.Receipt{}, nil)
+
+		ctx, cancelFunc := context.WithCancel(context.Background())
+		proc, rec := newValidProcessor(
+			ctx,
+			appConfig, oracleDB,
+			validTxProc, nil, bridgeDataFetcher, bridgeSubmitter,
+			indexerDbs,
+			&common.BridgingRequestStateUpdaterMock{ReturnNil: true},
+		)
+
+		require.NotNil(t, proc)
+
+		events, err := eth.GetGatewayEventSignatures()
+		require.NoError(t, err)
+
+		depositEventSig := events[0]
+
+		log := &ethgo.Log{
+			BlockHash:       ethgo.Hash{1},
+			TransactionHash: txHash,
+			Data:            simulateDepositRealData(t),
+			Topics: []ethgo.Hash{
+				depositEventSig,
+			},
+		}
+
+		require.NoError(t, rec.NewUnprocessedLog(common.ChainIDStrNexus, log))
+
+		go func() {
+			<-time.After(time.Millisecond * processingWaitTimeMs)
+			cancelFunc()
+		}()
+
+		proc.TickTime = 1
+		proc.Start()
+
+		// retried on every tick, without the back-off that ends in a refund after MaxSubmitTryCount
+		validateCalls := 0
+
+		for _, call := range validTxProc.Calls {
+			if call.Method == "ValidateAndAddClaim" {
+				validateCalls++
+			}
+		}
+
+		require.Greater(t, validateCalls, 1)
+
+		unprocessedTxs, _ := oracleDB.GetAllUnprocessedTxs(originChainID, 0)
+		require.Len(t, unprocessedTxs, 1)
+		require.Zero(t, unprocessedTxs[0].SubmitTryCount)
+
+		processedTx, _ := oracleDB.GetProcessedTx(oCore.DBTxID{ChainID: originChainID, DBKey: txHash[:]})
+		require.Nil(t, processedTx)
+	})
+
 	t.Run("NewUnprocessedTxs - submit claims failed", func(t *testing.T) {
 		t.Cleanup(dbCleanup)
 

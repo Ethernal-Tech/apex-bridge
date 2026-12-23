@@ -115,7 +115,7 @@ func (p *RefundRequestProcessorImpl) validate(
 		return fmt.Errorf("invalid sender addr: %s", metadata.SenderAddr)
 	}
 
-	minFeeForBridging := chainConfig.MinFeeForBridging
+	minFeeForBridging := chainConfig.ToInternal(chainConfig.MinFeeForBridging)
 	if tx.Value.Cmp(minFeeForBridging) != 1 {
 		return fmt.Errorf(
 			"tx.Value: %v is less than the minimum required for refund: %v",
