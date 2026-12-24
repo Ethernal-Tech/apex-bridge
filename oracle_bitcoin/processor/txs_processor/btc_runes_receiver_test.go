@@ -35,6 +35,7 @@ func TestReceiverRunes(t *testing.T) {
 	}
 	request := note(sendtx.TypeBridge, fee)
 	postageAndFees := txbuilder.RunePostage + int64(request.BridgingFee+request.OperationFee)
+	leastRefund := txbuilder.RunePostage + testutil.TestMinFeeSats
 
 	at := func(vout uint32, amount uint64) *indexer.TxRunes {
 		return &indexer.TxRunes{Outputs: []indexer.RuneOutput{{Vout: vout, Amount: runes.NewUint128(amount)}}}
@@ -70,12 +71,15 @@ func TestReceiverRunes(t *testing.T) {
 		{name: "bitcoin and runes in one request", paid: 100_000, note: request, runes: at(0, 700),
 			want: refunded, wantRunes: 700},
 		{name: "fund with runes", paid: 100_000, note: note(sendtx.TypeFund, 0), runes: at(0, 700), want: refunded, wantRunes: 700},
-		{name: "no note, only the postage", paid: 330, runes: at(0, 6_000_000), want: refunded, wantRunes: 6_000_000},
-		{name: "no note, an output of 0 satoshis", paid: 0, runes: at(0, 6_000_000), want: refunded, wantRunes: 6_000_000},
-		{name: "0 satoshis, runes at the output of the user", paid: 0, runes: at(2, 6_000_000), want: ignored},
-		{name: "no note, runes below the fee", paid: 330, runes: at(0, 4_000_000), want: ignored,
+		{name: "no note, the fee and the postage", paid: leastRefund, runes: at(0, 1), want: refunded, wantRunes: 1},
+		{name: "no note, one satoshi less", paid: leastRefund - 1, runes: at(0, 6_000_000), want: ignored,
 			alert: telemetry.BitcoinAlertIgnoredPayment},
-		{name: "no note, no taproot input", paid: 330, runes: at(0, 6_000_000), segwit: true, want: ignored,
+		{name: "no note, only the postage", paid: txbuilder.RunePostage, runes: at(0, 6_000_000), want: ignored,
+			alert: telemetry.BitcoinAlertIgnoredPayment},
+		{name: "no note, an output of 0 satoshis", paid: 0, runes: at(0, 6_000_000), want: ignored,
+			alert: telemetry.BitcoinAlertIgnoredPayment},
+		{name: "0 satoshis, runes at the output of the user", paid: 0, runes: at(2, 6_000_000), want: ignored},
+		{name: "no note, no taproot input", paid: leastRefund, runes: at(0, 6_000_000), segwit: true, want: ignored,
 			alert: telemetry.BitcoinAlertIgnoredPayment},
 		{name: "another rune", paid: 100_000, note: request, runes: &indexer.TxRunes{ForeignRunes: foreign},
 			want: refunded, alert: telemetry.BitcoinAlertForeignRunes},

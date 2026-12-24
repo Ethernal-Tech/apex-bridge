@@ -133,20 +133,19 @@ func ValidateRuneReceiver(
 	return pkScript, amount, nil
 }
 
-// RuneRefund is what a refund of a deposit with runes pays back.
+// RuneRefund is the one output a refund of a deposit with runes pays back.
 type RuneRefund struct {
 	PkScript []byte
 	Runes    runes.Uint128
-	// Sats is the bitcoin of the deposit that goes back besides the postage of the runes, 0 for none.
+	// Sats is the bitcoin of the output that carries the runes, at least txbuilder.RunePostage.
 	Sats int64
 }
 
 // ValidateRuneRefund is the rule for the refund of a deposit that paid valueWei of bitcoin and runesWei of
 // the rune, for the oracle and the batcher.
 //
-// Such a deposit may carry only the postage, so the minimum bridging fee of bitcoin cannot be required. When
-// the satoshis above the postage cover that fee they pay it, and the runes go back in full. Otherwise the fee
-// is RuneRefundFee, taken from the runes, and the satoshis stay in the bridge.
+// It is the rule of Cardano for tokens: the bitcoin of the deposit has to cover MinFeeForBridging and the
+// postage the runes travel on. The runes go back in full, on an output with all the bitcoin above the fee.
 func (config BitcoinChainConfig) ValidateRuneRefund(
 	addr string, valueWei, runesWei *big.Int, network btccommon.Network, reserved ...[]byte,
 ) (*RuneRefund, error) {
@@ -165,24 +164,11 @@ func (config BitcoinChainConfig) ValidateRuneRefund(
 		return nil, fmt.Errorf("minimum bridging fee: %w", err)
 	}
 
-	if rest := value - txbuilder.RunePostage - minFee; rest >= 0 {
-		refund := &RuneRefund{PkScript: pkScript, Runes: amount}
-		if txbuilder.ValidateOutput(pkScript, rest) == nil {
-			refund.Sats = rest
-		}
-
-		return refund, nil
+	refund := value - minFee
+	if refund < txbuilder.RunePostage {
+		return nil, fmt.Errorf("tx value %d sat does not cover the minimum bridging fee %d sat and the postage %d sat",
+			value, minFee, txbuilder.RunePostage)
 	}
 
-	fee, err := WeiToRunes(config.RuneRefundFee)
-	if err != nil {
-		return nil, fmt.Errorf("rune refund fee: %w", err)
-	}
-
-	rest, enough := amount.Sub(fee)
-	if !enough || rest.IsZero() {
-		return nil, fmt.Errorf("refund of %s units does not cover the fee of %s units", amount, fee)
-	}
-
-	return &RuneRefund{PkScript: pkScript, Runes: rest}, nil
+	return &RuneRefund{PkScript: pkScript, Runes: amount, Sats: refund}, nil
 }

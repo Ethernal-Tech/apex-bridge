@@ -147,18 +147,14 @@ func P2TR(tb testing.TB, seed byte) (string, []byte) {
 	return addr.EncodeAddress(), wallet.P2TRPkScript(pub)
 }
 
-// TestRuneID is the rune AddRune configures, TestRuneRefundFee its refund fee in units.
+// TestRuneID is the rune AddRune configures.
 var TestRuneID = runes.RuneID{Block: 120, Tx: 1}
 
-const (
-	TestRuneTokenID   = uint16(6)
-	TestRuneRefundFee = int64(5_000_000)
-)
+const TestRuneTokenID = uint16(6)
 
 // AddRune makes the Bitcoin chain of config bridge a rune to and from the currency of Prime.
 func AddRune(config *oCore.AppConfig) {
 	chain := config.BitcoinChains[common.ChainIDStrBitcoin]
-	chain.RuneRefundFee = SatsWei(TestRuneRefundFee) // 8 decimals, as bitcoin
 	chain.Tokens[TestRuneTokenID] = common.Token{
 		ChainSpecific: TestRuneID.String(), LockUnlock: true, IsWrappedCurrency: true,
 	}

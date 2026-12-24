@@ -692,8 +692,8 @@ func (c *classifier) fund(
 // with a refund above the dust limit; without them the funds stay in the bridge address as
 // unaccounted liquidity (an admin can defund) and the tx is ignored with a warning and a counter.
 //
-// A payment with runes may carry only the postage, so it pays the fee as bitcointx.ValidateRuneRefund says,
-// and the refund address has to be a taproot address.
+// The bitcoin of a payment with runes has to cover the postage of the runes as well
+// (bitcointx.ValidateRuneRefund), and its refund address has to be a taproot address.
 //
 // The refund address is the address of the first input as the node reported it (the indexer's
 // prevout). It is trusted as such; a follow-up can derive it from the previous tx with

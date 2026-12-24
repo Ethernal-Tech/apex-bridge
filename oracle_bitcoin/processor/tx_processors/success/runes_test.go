@@ -153,7 +153,7 @@ func TestRuneRefund(t *testing.T) {
 
 		tx, appConfig := newRuneDeposit(t, func(md *core.BridgingRequestBtcMetadata, tx *core.BitcoinTx, _ *oCore.AppConfig) {
 			*md = core.BridgingRequestBtcMetadata{BridgingTxType: common.TxTypeRefundRequest, SenderAddr: md.SenderAddr}
-			tx.Value = testutil.SatsWei(txbuilder.RunePostage)
+			tx.Value = testutil.SatsWei(txbuilder.RunePostage + testutil.TestMinFeeSats)
 		})
 		claims := &oCore.BridgeClaims{}
 
@@ -163,6 +163,17 @@ func TestRuneRefund(t *testing.T) {
 		require.False(t, claim.ShouldDecrementHotWallet)
 		require.Equal(t, tx.Runes, claim.TokenAmounts[0].AmountTokens)
 		require.Equal(t, tx.Value, claim.TokenAmounts[0].AmountCurrency)
+	})
+
+	t.Run("bitcoin below the minimum bridging fee", func(t *testing.T) {
+		t.Parallel()
+
+		tx, appConfig := newRuneDeposit(t, func(_ *core.BridgingRequestBtcMetadata, tx *core.BitcoinTx, _ *oCore.AppConfig) {
+			tx.Value = testutil.SatsWei(txbuilder.RunePostage + testutil.TestMinFeeSats - 1)
+		})
+
+		require.ErrorContains(t, refund.ValidateAndAddClaim(&oCore.BridgeClaims{}, tx, appConfig),
+			"does not cover the minimum bridging fee")
 	})
 
 	t.Run("not a taproot sender", func(t *testing.T) {

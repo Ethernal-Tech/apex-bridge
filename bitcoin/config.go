@@ -117,11 +117,7 @@ type BitcoinChainConfig struct {
 	MaxFeeUtxoCount int `json:"maxFeeUtxoCount"`
 	// MinFeeForBridging is the minimum bridging fee in wei (18 decimals). It must be a whole number
 	// of satoshis (multiple of 10^10) and positive. IDENTICAL.
-	MinFeeForBridging *big.Int `json:"minFeeForBridging"`
-	// RuneRefundFee is what the refund of a deposit with runes costs, in wei of the rune, when the deposit
-	// has no bitcoin to pay MinFeeForBridging with. It is required, a whole number of units (multiple of
-	// 10^10) and positive when Tokens has a rune. IDENTICAL.
-	RuneRefundFee     *big.Int                     `json:"runeRefundFee,omitempty"`
+	MinFeeForBridging *big.Int                     `json:"minFeeForBridging"`
 	DestinationChains map[string]common.TokenPairs `json:"destChain"`
 	Tokens            map[uint16]common.Token      `json:"tokens"`
 	// Network is one of the btccommon.SupportedNetworks (mainnet, testnet4, signet, regtest).
@@ -402,25 +398,9 @@ func (config BitcoinChainConfig) validateChain() error {
 		return errors.New("anchorConfig needs both height and blockHash, or neither")
 	}
 
-	return config.validateTokens()
-}
+	_, err := config.GetRuneToken()
 
-func (config BitcoinChainConfig) validateTokens() error {
-	token, err := config.GetRuneToken()
-	if err != nil || token == nil {
-		return err
-	}
-
-	fee, err := WeiToRunes(config.RuneRefundFee)
-	if err != nil {
-		return fmt.Errorf("runeRefundFee: %w", err)
-	}
-
-	if fee.IsZero() {
-		return errors.New("runeRefundFee must be positive")
-	}
-
-	return nil
+	return err
 }
 
 func (n NodeRPC) validate() error {

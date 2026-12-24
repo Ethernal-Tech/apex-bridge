@@ -34,17 +34,6 @@ func TestGetRuneToken(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, &RuneToken{TokenID: 7, ID: runes.RuneID{Block: 840_000, Tx: 3}}, token)
 
-	require.ErrorContains(t, config.validateTokens(), "runeRefundFee")
-
-	config.RuneRefundFee = big.NewInt(0)
-	require.ErrorContains(t, config.validateTokens(), "must be positive")
-
-	config.RuneRefundFee = big.NewInt(1)
-	require.ErrorContains(t, config.validateTokens(), "whole number")
-
-	config.RuneRefundFee = units(1)
-	require.NoError(t, config.validateTokens())
-
 	for name, tokens := range map[string]map[uint16]common.Token{
 		"two runes":       {7: runeToken("840000:3"), 8: runeToken("840000:4")},
 		"not a rune id":   {7: runeToken("wBTC")},
@@ -102,24 +91,20 @@ func TestValidateRuneRefund(t *testing.T) {
 	segwit, err := address.NewAddressWitnessPubKeyHash(make([]byte, 20), &chaincfg.RegressionNetParams)
 	require.NoError(t, err)
 
-	config := BitcoinChainConfig{MinFeeForBridging: units(1_000), RuneRefundFee: units(50)}
+	config := BitcoinChainConfig{MinFeeForBridging: units(1_000)}
 
 	for _, tc := range []struct {
 		name        string
 		addr        string
 		sats, runes uint64
-		wantRunes   uint64
 		wantSats    int64
 		wantErr     string
 	}{
-		{name: "only the postage", addr: user, sats: 330, runes: 200, wantRunes: 150},
-		{name: "one satoshi below the fee", addr: user, sats: 1_329, runes: 200, wantRunes: 150},
-		{name: "the fee in bitcoin", addr: user, sats: 1_330, runes: 200, wantRunes: 200},
-		{name: "the rest is dust", addr: user, sats: 1_330 + 329, runes: 200, wantRunes: 200},
-		{name: "the rest goes back", addr: user, sats: 1_330 + 330, runes: 200, wantRunes: 200, wantSats: 330},
-		{name: "few runes, the fee in bitcoin", addr: user, sats: 1_330, runes: 1, wantRunes: 1},
-		{name: "runes that only cover the fee", addr: user, sats: 330, runes: 50, wantErr: "does not cover"},
-		{name: "runes below the fee", addr: user, sats: 330, runes: 49, wantErr: "does not cover"},
+		{name: "only the postage", addr: user, sats: 330, runes: 200, wantErr: "does not cover"},
+		{name: "one satoshi below the fee", addr: user, sats: 1_329, runes: 200, wantErr: "does not cover"},
+		{name: "the fee and the postage", addr: user, sats: 1_330, runes: 200, wantSats: 330},
+		{name: "all bitcoin above the fee goes back", addr: user, sats: 1_331, runes: 200, wantSats: 331},
+		{name: "one unit", addr: user, sats: 1_330, runes: 1, wantSats: 330},
 		{name: "no runes", addr: user, sats: 330, wantErr: "gets no runes"},
 		{name: "not taproot", addr: segwit.EncodeAddress(), sats: 330, runes: 200, wantErr: "not a taproot"},
 		{name: "the bridging address", addr: bridge, sats: 330, runes: 200, wantErr: "bridging or the fee"},
@@ -137,7 +122,7 @@ func TestValidateRuneRefund(t *testing.T) {
 			}
 
 			require.NoError(t, err)
-			require.Equal(t, &RuneRefund{PkScript: script, Runes: runes.NewUint128(tc.wantRunes), Sats: tc.wantSats}, refund)
+			require.Equal(t, &RuneRefund{PkScript: script, Runes: runes.NewUint128(tc.runes), Sats: tc.wantSats}, refund)
 		})
 	}
 }
