@@ -9,6 +9,7 @@ import (
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	btccommon "github.com/Ethernal-Tech/bitcoin-infrastructure/common"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/txbuilder"
 	btcwallet "github.com/Ethernal-Tech/bitcoin-infrastructure/wallet"
 	"github.com/btcsuite/btcd/address/v2"
 )
@@ -34,6 +35,7 @@ type BitcoinReceiverRule struct {
 	network           btccommon.Network
 	minFeeForBridging *big.Int
 	currencyID        uint16
+	rune              *bitcointx.RuneToken
 	reserved          [][]byte
 
 	payouts    int
@@ -72,6 +74,11 @@ func NewBitcoinReceiverRule(config *core.BitcoinChainConfig, appConfig *core.App
 		return nil, err
 	}
 
+	runeToken, err := config.GetRuneToken()
+	if err != nil {
+		return nil, fmt.Errorf("bitcoin chain %s: %w", config.ChainID, err)
+	}
+
 	bridgingAddrs := appConfig.GetBridgingMultisigAddresses(config.ChainID)
 	if len(bridgingAddrs) == 0 {
 		return nil, fmt.Errorf("bitcoin chain %s has no bridging address", config.ChainID)
@@ -103,9 +110,53 @@ func NewBitcoinReceiverRule(config *core.BitcoinChainConfig, appConfig *core.App
 		network:           network,
 		minFeeForBridging: config.MinFeeForBridging,
 		currencyID:        currencyID,
+		rune:              runeToken,
 		reserved:          reserved,
 		payoutSats:        big.NewInt(0),
 	}, nil
+}
+
+// IsRunePair tells that a pair pays the bridged rune of the chain.
+func (r *BitcoinReceiverRule) IsRunePair(tokenPair *common.TokenPair) bool {
+	return r.rune != nil && tokenPair.DestinationTokenID == r.rune.TokenID
+}
+
+// ValidateRuneTokenPair admits only AP3X toward the rune: the source token is the currency of the source
+// chain, and the Bitcoin chain maps the rune back to it (the reverse pair).
+func (r *BitcoinReceiverRule) ValidateRuneTokenPair(
+	tokenPair *common.TokenPair, srcChainID string, srcCurrencyID uint16,
+) error {
+	if !r.IsRunePair(tokenPair) {
+		return fmt.Errorf("destination token %d is not the rune of bitcoin chain %s",
+			tokenPair.DestinationTokenID, r.config.ChainID)
+	}
+
+	if tokenPair.SourceTokenID != srcCurrencyID {
+		return fmt.Errorf("only the currency of chain %s can be bridged to the rune of bitcoin chain %s, not token %d",
+			srcChainID, r.config.ChainID, tokenPair.SourceTokenID)
+	}
+
+	for _, reverse := range r.config.DestinationChains[srcChainID] {
+		if reverse.SourceTokenID == r.rune.TokenID && reverse.DestinationTokenID == tokenPair.SourceTokenID {
+			return nil
+		}
+	}
+
+	return fmt.Errorf("the rune of bitcoin chain %s cannot be bridged back to token %d of chain %s",
+		r.config.ChainID, tokenPair.SourceTokenID, srcChainID)
+}
+
+// ValidateRuneReceiver applies bitcointx.ValidateRuneReceiver to a receiver of amountWei of the rune. An
+// admitted receiver counts as a payout of the postage.
+func (r *BitcoinReceiverRule) ValidateRuneReceiver(addr string, amountWei *big.Int) error {
+	if _, _, err := bitcointx.ValidateRuneReceiver(addr, amountWei, r.network, r.reserved...); err != nil {
+		return err
+	}
+
+	r.payouts++
+	r.payoutSats.Add(r.payoutSats, big.NewInt(txbuilder.RunePostage))
+
+	return nil
 }
 
 // ValidateTokenPair admits only wrapped BTC toward BTC: the destination token is the Bitcoin

@@ -149,6 +149,8 @@ const (
 	BitcoinAlertStaleExpectedTx      = "stale_expected_tx"
 	BitcoinAlertBlockWaitsForTx      = "block_waits_for_tx"
 	BitcoinAlertFeeAddressPayment    = "fee_address_payment"
+	// BitcoinAlertForeignRunes counts payments that send another rune than the bridged one.
+	BitcoinAlertForeignRunes = "foreign_runes"
 	// BitcoinAlertHistoricalBatch counts executed older batches accepted without a txid check.
 	BitcoinAlertHistoricalBatch = "historical_batch_unverified"
 	// BitcoinAlertBatchAlreadyExecuted counts the tx of the last batch seen after the batch executed.

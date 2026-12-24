@@ -26,7 +26,7 @@ import (
 
 const (
 	// CurrencyTokenName is the ChainSpecific value of the Bitcoin currency token in the direction
-	// config. Bitcoin has no other token on this bridge.
+	// config. The only other token of a Bitcoin chain is a rune (see GetRuneToken).
 	CurrencyTokenName = "btc"
 
 	DefaultConfirmationBlockCount = uint(6)
@@ -398,18 +398,9 @@ func (config BitcoinChainConfig) validateChain() error {
 		return errors.New("anchorConfig needs both height and blockHash, or neither")
 	}
 
-	return config.validateTokens()
-}
+	_, err := config.GetRuneToken()
 
-func (config BitcoinChainConfig) validateTokens() error {
-	for id, tok := range config.Tokens {
-		if tok.ChainSpecific != CurrencyTokenName {
-			return fmt.Errorf("token %d: only the currency token %q exists on Bitcoin, got %q",
-				id, CurrencyTokenName, tok.ChainSpecific)
-		}
-	}
-
-	return nil
+	return err
 }
 
 func (n NodeRPC) validate() error {

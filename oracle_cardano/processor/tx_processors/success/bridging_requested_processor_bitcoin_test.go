@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -45,6 +46,7 @@ func TestBridgingRequestedProcessorSkyline_BitcoinDestination(t *testing.T) {
 		usdtID          = uint16(3)
 		otherID         = uint16(4)
 		btcID           = uint16(10)
+		runeID          = uint16(11)
 
 		feeAddrBridgingSats = int64(2000)
 	)
@@ -85,6 +87,7 @@ func TestBridgingRequestedProcessorSkyline_BitcoinDestination(t *testing.T) {
 								{SourceTokenID: primeCurrencyID, DestinationTokenID: btcID, TrackSourceToken: true, TrackDestinationToken: true},
 								{SourceTokenID: usdtID, DestinationTokenID: usdtID},
 								{SourceTokenID: otherID, DestinationTokenID: btcID, TrackSourceToken: true, TrackDestinationToken: true},
+								{SourceTokenID: usdtID, DestinationTokenID: runeID, TrackSourceToken: true, TrackDestinationToken: true},
 							},
 						},
 						Tokens: map[uint16]common.Token{
@@ -168,15 +171,18 @@ func TestBridgingRequestedProcessorSkyline_BitcoinDestination(t *testing.T) {
 		t.Helper()
 
 		txs := make([]sendtx.BridgingRequestMetadataTransaction, len(receivers))
-		tokens := uint64(0)
+		tokens, currency := uint64(0), bridgingFee
 
 		for i, r := range receivers {
 			txs[i] = sendtx.BridgingRequestMetadataTransaction{
 				Address: sendtx.AddrToMetaDataAddr(r.addr), Amount: r.amount, TokenID: r.tokenID,
 			}
 
-			if r.tokenID == primeWBTCID {
+			switch {
+			case r.tokenID == primeWBTCID:
 				tokens += r.amount
+			case r.tokenID == primeCurrencyID && r.addr != addrs.Fee:
+				currency += r.amount
 			}
 		}
 
@@ -190,7 +196,7 @@ func TestBridgingRequestedProcessorSkyline_BitcoinDestination(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		bridgingOut := &indexer.TxOutput{Address: primeBridgingAddr, Amount: bridgingFee}
+		bridgingOut := &indexer.TxOutput{Address: primeBridgingAddr, Amount: currency}
 		if tokens > 0 {
 			bridgingOut.Tokens = []indexer.TokenAmount{{PolicyID: policyID, Name: wbtc.Name, Amount: tokens}}
 		}
@@ -269,7 +275,7 @@ func TestBridgingRequestedProcessorSkyline_BitcoinDestination(t *testing.T) {
 		appConfig := getAppConfig([]string{addrs.Bridge})
 		proc := NewSkylineBridgingRequestedProcessor(nil, hclog.NewNullLogger(), chainInfos)
 
-		_, err := proc.processReceiverBitcoin(appConfig.CardanoChains[common.ChainIDStrPrime], common.ChainIDStrBitcoin,
+		_, err := proc.processReceiverBitcoin(appConfig.CardanoChains[common.ChainIDStrPrime], appConfig.BitcoinChains[common.ChainIDStrBitcoin],
 			&sendtx.BridgingRequestMetadataTransaction{Address: sendtx.AddrToMetaDataAddr(wpkh), Amount: 10_000, TokenID: usdtID}, primeCurrencyID, btcID, cCore.NewTotalTokensAmount())
 		require.ErrorContains(t, err, "pays BTC only")
 	})
@@ -282,7 +288,7 @@ func TestBridgingRequestedProcessorSkyline_BitcoinDestination(t *testing.T) {
 		pairs[0].TrackDestinationToken = false
 
 		totals := cCore.NewTotalTokensAmount()
-		recv, err := proc.processReceiverBitcoin(appConfig.CardanoChains[common.ChainIDStrPrime], common.ChainIDStrBitcoin,
+		recv, err := proc.processReceiverBitcoin(appConfig.CardanoChains[common.ChainIDStrPrime], appConfig.BitcoinChains[common.ChainIDStrBitcoin],
 			&sendtx.BridgingRequestMetadataTransaction{Address: sendtx.AddrToMetaDataAddr(wpkh), Amount: 10_000, TokenID: primeWBTCID}, primeCurrencyID, btcID, totals)
 		require.NoError(t, err)
 		require.Equal(t, common.DfmToWei(big.NewInt(10_000)), recv.Amount)
@@ -292,11 +298,90 @@ func TestBridgingRequestedProcessorSkyline_BitcoinDestination(t *testing.T) {
 
 		pairs[0].TrackDestinationToken = true
 		totals = cCore.NewTotalTokensAmount()
-		_, err = proc.processReceiverBitcoin(appConfig.CardanoChains[common.ChainIDStrPrime], common.ChainIDStrBitcoin,
+		_, err = proc.processReceiverBitcoin(appConfig.CardanoChains[common.ChainIDStrPrime], appConfig.BitcoinChains[common.ChainIDStrBitcoin],
 			&sendtx.BridgingRequestMetadataTransaction{Address: sendtx.AddrToMetaDataAddr(wpkh), Amount: 10_000, TokenID: primeWBTCID}, primeCurrencyID, btcID, totals)
 		require.NoError(t, err)
 		require.Equal(t, common.DfmToWei(big.NewInt(10_000)), totals.TotalAmountCurrencyDst)
 	})
+
+	// AD-1280: AP3X toward the rune
+	taproot, _ := testutil.P2TR(t, 9)
+
+	runeConfig := func(c *cCore.AppConfig) {
+		c.BitcoinChains[common.ChainIDStrBitcoin].Tokens[runeID] = common.Token{
+			ChainSpecific: "840000:3", LockUnlock: true, IsWrappedCurrency: true,
+		}
+		c.BitcoinChains[common.ChainIDStrBitcoin].DestinationChains[common.ChainIDStrPrime] = append(
+			c.BitcoinChains[common.ChainIDStrBitcoin].DestinationChains[common.ChainIDStrPrime],
+			common.TokenPair{SourceTokenID: runeID, DestinationTokenID: primeCurrencyID,
+				TrackSourceToken: true, TrackDestinationToken: true})
+		// the currency of Prime goes to the rune instead of BTC
+		c.CardanoChains[common.ChainIDStrPrime].DestinationChains[common.ChainIDStrBitcoin][1].DestinationTokenID = runeID
+	}
+
+	t.Run("AP3X toward the rune", func(t *testing.T) {
+		appConfig := getAppConfig([]string{addrs.Bridge})
+		runeConfig(appConfig)
+
+		// 30,000,000 AP3X have more units than there are satoshis
+		claims, refunded := run(t, appConfig,
+			receiver{taproot, 2_500_000, primeCurrencyID}, receiver{taproot, 30_000_000_000_000, primeCurrencyID})
+		require.ErrorContains(t, refunded, "greater than maximum allowed")
+		require.Empty(t, claims.BridgingRequestClaims)
+
+		appConfig.BridgingSettings.MaxAmountAllowedToBridge = nil
+
+		claims, refunded = run(t, appConfig,
+			receiver{taproot, 2_500_000, primeCurrencyID}, receiver{taproot, 30_000_000_000_000, primeCurrencyID})
+		require.NoError(t, refunded)
+
+		claim := claims.BridgingRequestClaims[0]
+		postage, feeWei := testutil.SatsWei(330), testutil.SatsWei(feeAddrBridgingSats)
+		first, second := common.DfmToWei(big.NewInt(2_500_000)), common.DfmToWei(big.NewInt(30_000_000_000_000))
+		sum := new(big.Int).Add(first, second)
+
+		require.Equal(t, []cCore.BridgingRequestReceiver{
+			{DestinationAddress: taproot, Amount: postage, AmountWrapped: first, TokenId: runeID},
+			{DestinationAddress: taproot, Amount: postage, AmountWrapped: second, TokenId: runeID},
+			{DestinationAddress: addrs.Fee, Amount: feeWei, AmountWrapped: big.NewInt(0), TokenId: 0},
+		}, claim.Receivers)
+		require.Equal(t, testutil.SatsWei(2*330+feeAddrBridgingSats), claim.NativeCurrencyAmountDestination)
+		require.Equal(t, sum, claim.WrappedTokenAmountDestination)
+		require.Zero(t, claim.WrappedTokenAmountSource.Sign())
+		require.Equal(t, new(big.Int).Add(sum, common.DfmToWei(new(big.Int).SetUint64(bridgingFee))),
+			claim.NativeCurrencyAmountSource)
+
+		units, err := bitcointx.WeiToRunes(first)
+		require.NoError(t, err)
+		require.Equal(t, "250000000", units.String()) // 2.5 with 8 decimals
+	})
+
+	for name, tc := range map[string]struct {
+		receiver receiver
+		tweak    func(*cCore.AppConfig)
+		wantErr  string
+	}{
+		"P2WPKH receiver":            {receiver{wpkh, 2_500_000, primeCurrencyID}, nil, "not a taproot address"},
+		"bridging address":           {receiver{addrs.Bridge, 2_500_000, primeCurrencyID}, nil, "bridging or the fee address"},
+		"another token to the rune":  {receiver{taproot, 2_500_000, usdtID}, dropFirstUSDTPair, "only the currency of chain prime"},
+		"another token to a rune id": {receiver{taproot, 2_500_000, otherID}, nil, "is not the wrapped BTC"},
+		"no pair back": {receiver{taproot, 2_500_000, primeCurrencyID}, func(c *cCore.AppConfig) {
+			chain := c.BitcoinChains[common.ChainIDStrBitcoin]
+			chain.DestinationChains[common.ChainIDStrPrime] = chain.DestinationChains[common.ChainIDStrPrime][:1]
+		}, "cannot be bridged back"},
+	} {
+		t.Run("rune refused: "+name, func(t *testing.T) {
+			appConfig := getAppConfig([]string{addrs.Bridge})
+			runeConfig(appConfig)
+
+			if tc.tweak != nil {
+				tc.tweak(appConfig)
+			}
+
+			_, refunded := run(t, appConfig, tc.receiver)
+			require.ErrorContains(t, refunded, tc.wantErr)
+		})
+	}
 
 	refusals := []struct {
 		name      string
@@ -359,4 +444,10 @@ func TestBridgingRequestedProcessorSkyline_BitcoinDestination(t *testing.T) {
 			require.ErrorContains(t, refunded, tc.wantErr)
 		})
 	}
+}
+
+// dropFirstUSDTPair leaves the pair of USDT to the rune as its only one.
+func dropFirstUSDTPair(c *cCore.AppConfig) {
+	pairs := c.CardanoChains[common.ChainIDStrPrime].DestinationChains
+	pairs[common.ChainIDStrBitcoin] = slices.Delete(pairs[common.ChainIDStrBitcoin], 2, 3)
 }

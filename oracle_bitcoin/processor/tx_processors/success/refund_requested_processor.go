@@ -86,7 +86,21 @@ func (p *RefundRequestProcessorImpl) addRefundRequestClaim(
 	// (the same rule as the source total of a bridging claim: the fees always, the rest only on a
 	// tracked path). When the tx is a valid bridging request the total is taken from the same plan
 	// as the claim, so what a failed batch gives back is exactly what the claim added.
-	originAmount := p.originAmount(tx, metadata, appConfig)
+	originAmount, originRunes := p.originAmounts(tx, metadata, appConfig)
+
+	// one entry for a deposit of the rune as well: the batcher pays the runes and the bitcoin of it with
+	// bitcointx.ValidateRuneRefund
+	tokenAmount := oCore.RefundTokenAmount{
+		TokenId:        currencyID,
+		AmountCurrency: new(big.Int).Set(tx.Value),
+		AmountTokens:   big.NewInt(0),
+	}
+
+	if tx.Runes != nil {
+		runeToken, _ := chainConfig.GetRuneToken() // checked by validate
+		tokenAmount.TokenId = runeToken.TokenID
+		tokenAmount.AmountTokens.Set(tx.Runes)
+	}
 
 	claim := oCore.RefundRequestClaim{
 		OriginChainId:            chainIDConverter.ToChainIDNum(tx.OriginChainID),
@@ -94,15 +108,11 @@ func (p *RefundRequestProcessorImpl) addRefundRequestClaim(
 		OriginTransactionHash:    tx.TxID[:],
 		OriginSenderAddress:      metadata.SenderAddr,
 		OriginAmount:             originAmount,
-		OriginWrappedAmount:      big.NewInt(0),
+		OriginWrappedAmount:      originRunes,
 		OutputIndexes:            []byte{},
 		ShouldDecrementHotWallet: tx.BatchTryCount > 0,
 		RetryCounter:             uint64(tx.RefundTryCount),
-		TokenAmounts: []oCore.RefundTokenAmount{{
-			TokenId:        currencyID,
-			AmountCurrency: new(big.Int).Set(tx.Value),
-			AmountTokens:   big.NewInt(0),
-		}},
+		TokenAmounts:             []oCore.RefundTokenAmount{tokenAmount},
 	}
 
 	claims.RefundRequestClaims = append(claims.RefundRequestClaims, claim)
@@ -133,6 +143,19 @@ func (*RefundRequestProcessorImpl) validate(
 		return fmt.Errorf("tx value is not set")
 	}
 
+	if tx.Runes != nil {
+		runeToken, err := chainConfig.GetRuneToken()
+		if err != nil {
+			return err
+		}
+
+		if runeToken == nil {
+			return fmt.Errorf("runes in a deposit of chain %s, which has no rune", chainConfig.ChainID)
+		}
+
+		return btcutils.ValidateRuneRefundTarget(chainConfig, appConfig, metadata.SenderAddr, tx.Value, tx.Runes)
+	}
+
 	// the sender address is the script of the first input: the refund goes only to a standard
 	// script, and only when what is left after the bridging fee is above the dust limit
 	if err := btcutils.ValidateRefundTarget(chainConfig, metadata.SenderAddr, tx.Value); err != nil {
@@ -148,27 +171,36 @@ func (*RefundRequestProcessorImpl) validate(
 	return nil
 }
 
-// originAmount is the amount the refund tracks at the source chain.
-func (*RefundRequestProcessorImpl) originAmount(
+// originAmounts are the amounts of bitcoin and of the rune the refund tracks at the source chain.
+func (*RefundRequestProcessorImpl) originAmounts(
 	tx *core.BitcoinTx, metadata *core.RefundBridgingRequestBtcMetadata, appConfig *oCore.AppConfig,
-) *big.Int {
+) (originAmount, originRunes *big.Int) {
 	if bridging, err := core.UnmarshalBtcMetadata[core.BridgingRequestBtcMetadata](tx.Metadata); err == nil &&
 		bridging.BridgingTxType == common.BridgingTxTypeBridgingRequest {
 		if plan, err := (&BridgingRequestedProcessorImpl{}).plan(tx, bridging, appConfig); err == nil {
-			return plan.sourceTotal()
+			return plan.sourceTotal(), plan.sourceRunes()
 		}
 	}
 
 	// not a valid bridging request (a request that failed validation, or a payment without a note):
 	// the whole value on a tracked path, else the fees of the request when it states them
 	chainConfig := appConfig.BitcoinChains[tx.OriginChainID]
-	currencyID, _ := chainConfig.GetCurrencyID()
-	originAmount := new(big.Int)
+	tokenID, _ := chainConfig.GetCurrencyID()
+	originAmount, originRunes = new(big.Int), new(big.Int)
+
+	if tx.Runes != nil {
+		runeToken, _ := chainConfig.GetRuneToken() // checked by validate
+		tokenID = runeToken.TokenID
+	}
 
 	if tokenPair, err := oUtils.GetTokenPair(
-		chainConfig.DestinationChains, chainConfig.ChainID, metadata.DestinationChainID, currencyID,
+		chainConfig.DestinationChains, chainConfig.ChainID, metadata.DestinationChainID, tokenID,
 	); err == nil && tokenPair.TrackSourceToken {
-		return originAmount.Set(tx.Value)
+		if tx.Runes != nil {
+			originRunes.Set(tx.Runes)
+		}
+
+		return originAmount.Set(tx.Value), originRunes
 	}
 
 	for _, fee := range []*big.Int{metadata.BridgingFee, metadata.OperationFee} {
@@ -181,5 +213,5 @@ func (*RefundRequestProcessorImpl) originAmount(
 		originAmount.Set(tx.Value)
 	}
 
-	return originAmount
+	return originAmount, originRunes
 }

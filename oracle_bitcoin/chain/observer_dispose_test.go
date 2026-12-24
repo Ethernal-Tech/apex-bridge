@@ -106,7 +106,7 @@ func newTestObserver(t *testing.T, ctx context.Context, db indexer.Database) *Bi
 	cfg := *testutil.NewTestAppConfig(t, addrs).BitcoinChains[common.ChainIDStrBitcoin]
 
 	observer, err := NewBitcoinChainObserver(
-		ctx, &cfg, []string{addrs.Bridge}, &core.BitcoinTxsReceiverMock{}, db, hclog.NewNullLogger(), hclog.NewNullLogger())
+		ctx, &cfg, []string{addrs.Bridge}, []string{addrs.Bridge}, &core.BitcoinTxsReceiverMock{}, db, hclog.NewNullLogger(), hclog.NewNullLogger())
 	require.NoError(t, err)
 
 	observer.newSource = func() (nodeSource, error) { return deepNode{}, nil }

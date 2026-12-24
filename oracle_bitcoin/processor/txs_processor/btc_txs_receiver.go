@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"sync"
 
+	bitcointx "github.com/Ethernal-Tech/apex-bridge/bitcoin"
 	"github.com/Ethernal-Tech/apex-bridge/common"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/core"
 	btcutils "github.com/Ethernal-Tech/apex-bridge/oracle_bitcoin/utils"
@@ -17,6 +18,7 @@ import (
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/sendtx"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/txbuilder"
 	cardanowallet "github.com/Ethernal-Tech/cardano-infrastructure/wallet"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	goEthCommon "github.com/ethereum/go-ethereum/common"
 	"github.com/gagliardetto/solana-go"
@@ -95,6 +97,8 @@ type classifier struct {
 	// controlled by the validators, so an input that spends either is never a deposit.
 	bridgeScripts [][]byte
 	feeScripts    [][]byte
+	// rune is the bridged rune, nil when the chain has none.
+	rune *bitcointx.RuneToken
 	// inFlight are the batches the bridge has in flight (the expected txs), with their records.
 	inFlight []*inFlightBatch
 	// settled maps the txid of a batch (its expected tx) to the tx that settled it: a settlement
@@ -125,6 +129,8 @@ type classifier struct {
 //   - a tx the oracle stored already (a reindex offers it again) is not classified again;
 //   - a tx that pays the bridge address with a valid SKY note is a deposit (bridge) or a hot
 //     wallet increment (fund);
+//   - a tx that moves the bridged rune to the bridge address with a valid SKY note is a deposit of the rune,
+//     whatever the note or the runestone claims about the amount: the indexer worked out what arrived;
 //   - a tx that pays the bridge address without a valid note is refunded when the paid amount
 //     covers the minimum fee and the first input can take the refund, else it is ignored (warning
 //     and counter).
@@ -286,7 +292,13 @@ func (r *BtcTxsReceiverImpl) newClassifier(originChainID string, latestHeight in
 		}
 	}
 
+	runeToken, err := config.GetRuneToken()
+	if err != nil {
+		return nil, fmt.Errorf("chain %s: %w", originChainID, err)
+	}
+
 	cl := &classifier{
+		rune:          runeToken,
 		r:             r,
 		chainID:       originChainID,
 		converter:     r.appConfig.ChainIDConverter,
@@ -494,10 +506,13 @@ func (c *classifier) classify(tx *indexer.Tx) (*core.BitcoinTx, outcome, error) 
 	}
 
 	if c.paidToBridge(tx) == 0 {
-		// does not touch the bridge address (it pays the fee address, for example)
-		c.r.logger.Debug("Tx does not pay the bridge address", "txHash", txHash)
+		// runes can arrive at an output of 0 satoshis
+		if runesWei, err := c.runesToBridge(tx); err == nil && runesWei == nil {
+			// does not touch the bridge address (it pays the fee address, for example)
+			c.r.logger.Debug("Tx does not pay the bridge address", "txHash", txHash)
 
-		return btcTx, outcomeIgnored, nil
+			return btcTx, outcomeIgnored, nil
+		}
 	}
 
 	res, outc := c.classifyPayment(btcTx, tx, txHash)
@@ -538,6 +553,24 @@ func (c *classifier) classifyPayment(
 		refundAddr = first.Address
 	}
 
+	runesWei, err := c.runesToBridge(tx)
+	if err != nil {
+		return c.refundOrIgnore(btcTx, tx, txHash, refundAddr, err)
+	}
+
+	if runesWei != nil {
+		btcTx.Runes = runesWei
+		refundAddr = runeRefundAddress(tx)
+	}
+
+	if tx.Runes != nil && len(tx.Runes.ForeignRunes) > 0 {
+		c.alert(true, telemetry.BitcoinAlertForeignRunes,
+			"a payment to the bridge address sends other runes than the bridged one, they cannot be refunded",
+			"txHash", txHash, "runes", tx.Runes.ForeignRunes)
+
+		return c.refundOrIgnore(btcTx, tx, txHash, refundAddr, errors.New("other runes in a deposit"))
+	}
+
 	// a user cannot make a batch or a cancel: such a tag in a deposit is refunded
 	for _, out := range tx.Outputs {
 		if _, ok := txbuilder.ParseBatchTag(out.PkScript); ok {
@@ -561,10 +594,14 @@ func (c *classifier) classifyPayment(
 		return c.refundOrIgnore(btcTx, tx, txHash, refundAddr, err)
 	}
 
+	if deposit.Note.Type == sendtx.TypeFund && btcTx.Runes != nil {
+		return c.refundOrIgnore(btcTx, tx, txHash, refundAddr, errors.New("runes in a fund deposit"))
+	}
+
 	if refundAddr == "" {
 		// the deposit is bridged, but a refund after a failure has nowhere to go
 		c.alert(false, telemetry.BitcoinAlertNonRefundableDeposit,
-			"deposit whose first input is not a standard script: it cannot be refunded if the bridging fails",
+			"deposit without an input a refund can be paid to: it cannot be refunded if the bridging fails",
 			"txHash", txHash)
 	}
 
@@ -574,7 +611,7 @@ func (c *classifier) classifyPayment(
 		return c.fund(btcTx, tx, txHash, refundAddr, value)
 	}
 
-	metadata, err := c.bridgingMetadata(deposit, refundAddr)
+	metadata, err := c.bridgingMetadata(deposit, btcTx.Runes, refundAddr)
 	if err != nil {
 		c.r.logger.Warn("Failed to build the bridging metadata of a deposit", "txHash", txHash, "err", err)
 
@@ -584,6 +621,47 @@ func (c *classifier) classifyPayment(
 	btcTx.Metadata = metadata
 
 	return btcTx, outcomeRelevant
+}
+
+// runesToBridge returns what arrived of the bridged rune at the bridge addresses, in wei; nil for none.
+func (c *classifier) runesToBridge(tx *indexer.Tx) (*big.Int, error) {
+	if tx.Runes == nil {
+		return nil, nil //nolint:nilnil
+	}
+
+	total := new(big.Int)
+
+	for _, out := range tx.Runes.Outputs {
+		if int(out.Vout) >= len(tx.Outputs) {
+			return nil, fmt.Errorf("runes at output %d of a tx with %d outputs", out.Vout, len(tx.Outputs))
+		}
+
+		if c.isBridgeScript(tx.Outputs[out.Vout].PkScript) {
+			total.Add(total, bitcointx.RunesToWei(out.Amount))
+		}
+	}
+
+	if total.Sign() == 0 {
+		return nil, nil //nolint:nilnil
+	}
+
+	if c.rune == nil {
+		return nil, errors.New("runes at the bridge address of a chain without a rune")
+	}
+
+	return total, nil
+}
+
+// runeRefundAddress is the address of the first taproot input: runes are refunded to such an address only.
+// A wallet that keeps runes at a taproot address may pay the fee from another one.
+func runeRefundAddress(tx *indexer.Tx) string {
+	for _, in := range tx.Inputs {
+		if txscript.IsPayToTaproot(in.Prevout.PkScript) {
+			return in.Prevout.Address
+		}
+	}
+
+	return ""
 }
 
 // fund keeps a fund note of at least the minimum hot wallet increment; a smaller one is not worth
@@ -614,6 +692,9 @@ func (c *classifier) fund(
 // with a refund above the dust limit; without them the funds stay in the bridge address as
 // unaccounted liquidity (an admin can defund) and the tx is ignored with a warning and a counter.
 //
+// The bitcoin of a payment with runes has to cover the postage of the runes as well
+// (bitcointx.ValidateRuneRefund), and its refund address has to be a taproot address.
+//
 // The refund address is the address of the first input as the node reported it (the indexer's
 // prevout). It is trusted as such; a follow-up can derive it from the previous tx with
 // sendtx.RefundScript.
@@ -623,14 +704,19 @@ func (c *classifier) refundOrIgnore(
 	paid := c.paidToBridge(tx)
 
 	value, err := common.SatsToWei(big.NewInt(paid))
-	if err == nil {
+
+	switch {
+	case err != nil:
+	case btcTx.Runes != nil:
+		err = btcutils.ValidateRuneRefundTarget(c.config, c.r.appConfig, refundAddr, value, btcTx.Runes)
+	default:
 		err = btcutils.ValidateRefundTarget(c.config, refundAddr, value)
 	}
 
 	if err != nil {
-		c.alert(false, telemetry.BitcoinAlertIgnoredPayment,
+		c.alert(btcTx.Runes != nil, telemetry.BitcoinAlertIgnoredPayment,
 			"payment to the bridge address is neither bridged nor refundable, ignoring it",
-			"txHash", txHash, "paidSats", paid, "cause", cause, "refundErr", err)
+			"txHash", txHash, "paidSats", paid, "paidRunesWei", btcTx.Runes, "cause", cause, "refundErr", err)
 
 		return btcTx, outcomeIgnored
 	}
@@ -649,7 +735,11 @@ func (c *classifier) refundOrIgnore(
 	return btcTx, outcomeRelevant
 }
 
-func (c *classifier) bridgingMetadata(deposit *sendtx.Deposit, refundAddr string) ([]byte, error) {
+// bridgingMetadata is the request of a deposit: of runesWei of the rune when it is not nil, else of the
+// bitcoin above the fees. The fees are bitcoin in both cases.
+func (c *classifier) bridgingMetadata(
+	deposit *sendtx.Deposit, runesWei *big.Int, refundAddr string,
+) ([]byte, error) {
 	note := deposit.Note
 
 	receiver, err := receiverAddress(note.Receiver)
@@ -660,6 +750,18 @@ func (c *classifier) bridgingMetadata(deposit *sendtx.Deposit, refundAddr string
 	amount, err := common.SatsToWei(big.NewInt(deposit.BridgedAmount))
 	if err != nil {
 		return nil, err
+	}
+
+	tokenID := c.currencyID
+
+	if runesWei != nil {
+		// one request bridges one token: bitcoin above the postage would be lost for the user
+		if deposit.BridgedAmount != txbuilder.RunePostage {
+			return nil, fmt.Errorf("a deposit of runes pays %d sat above the fees instead of the postage of %d sat",
+				deposit.BridgedAmount, txbuilder.RunePostage)
+		}
+
+		amount, tokenID = runesWei, c.rune.TokenID
 	}
 
 	bridgingFee, err := common.SatsToWei(new(big.Int).SetUint64(note.BridgingFee))
@@ -679,7 +781,7 @@ func (c *classifier) bridgingMetadata(deposit *sendtx.Deposit, refundAddr string
 		Transactions: []core.BridgingRequestBtcMetadataTransaction{{
 			Address: receiver,
 			Amount:  amount,
-			TokenID: c.currencyID,
+			TokenID: tokenID,
 		}},
 		BridgingFee:  bridgingFee,
 		OperationFee: operationFee,

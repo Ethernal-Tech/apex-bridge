@@ -28,7 +28,10 @@ type BitcoinTx struct {
 	BlockHash Hash   `json:"block_hash"`
 	TxID      Hash   `json:"tx_id"`
 	// Value is what the transaction pays to the bridge address, in wei (see common.SatsToWei).
-	Value    *big.Int `json:"value"`
+	Value *big.Int `json:"value"`
+	// Runes is the amount of the bridged rune that arrived at the bridge address, in wei (see
+	// bitcointx.RunesToWei); nil when none did.
+	Runes    *big.Int `json:"runes,omitempty"`
 	Metadata []byte   `json:"metadata"`
 	// InnerActionHash is the txid of a batch execution; zero for every other transaction.
 	InnerActionHash Hash `json:"ia_hash"`

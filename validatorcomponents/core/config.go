@@ -302,10 +302,19 @@ func (appConfig *AppConfig) ValidateDirectionConfig() error {
 		dirConfig := appConfig.DirectionConfig[bc.ChainID]
 
 		for _, tok := range dirConfig.Tokens {
-			if tok.ChainSpecific != bitcointx.CurrencyTokenName {
-				return fmt.Errorf("invalid bitcoin token %s in direction config for chain: %s",
-					tok.ChainSpecific, bc.ChainID)
+			if tok.ChainSpecific == bitcointx.CurrencyTokenName {
+				continue
 			}
+
+			if _, err := bitcointx.ParseRuneToken(tok); err != nil {
+				return fmt.Errorf("invalid bitcoin token %s in direction config for chain: %s: %w",
+					tok.ChainSpecific, bc.ChainID, err)
+			}
+
+			// the oracle would accept deposits of the rune, and the batcher would lose them: it neither pays
+			// runes nor keeps their UTXOs out of bitcoin batches. AD-1281 adds that and removes this check.
+			return fmt.Errorf("rune %s in direction config for chain: %s: the batcher does not support runes yet",
+				tok.ChainSpecific, bc.ChainID)
 		}
 	}
 

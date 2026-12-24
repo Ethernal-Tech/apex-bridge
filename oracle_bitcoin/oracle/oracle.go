@@ -167,6 +167,7 @@ func NewBitcoinOracle(
 			ctx,
 			bitcoinChainConfig,
 			compact(addressesOfInterest),
+			appConfig.GetBridgingMultisigAddresses(chainID),
 			bitcoinTxsReceiver,
 			indexerDB,
 			indexerLogger.Named("bitcoin_indexer_"+chainID),

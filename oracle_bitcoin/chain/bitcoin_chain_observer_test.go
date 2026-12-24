@@ -82,7 +82,7 @@ func TestObserverStartDoesNotLogCredentials(t *testing.T) {
 		logger := hclog.New(&hclog.LoggerOptions{Output: &buf, JSONFormat: json, Level: hclog.Debug})
 
 		observer, err := NewBitcoinChainObserver(
-			t.Context(), cfg, []string{addrs.Bridge}, &core.BitcoinTxsReceiverMock{}, nil, logger, logger)
+			t.Context(), cfg, []string{addrs.Bridge}, []string{addrs.Bridge}, &core.BitcoinTxsReceiverMock{}, nil, logger, logger)
 		require.NoError(t, err)
 
 		require.ErrorContains(t, observer.Start(), "failed to create the node client")
