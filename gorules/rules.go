@@ -33,3 +33,15 @@ func NoUseOfTimeNowWithoutUTCRule(m dsl.Matcher) {
 		Suggest("time.Now().UTC()").
 		Report(`use UTC time when calling time.Now`)
 }
+
+// SolanaCLIByExitCodeRule: Solana CLI tools write to stderr on success (`solana program deploy`
+// always prints the buffer recovery phrase), so a stderr-means-failure runner reports a landed
+// deploy as failed. Run them only through common.ExecuteCLICommandByExitCode.
+func SolanaCLIByExitCodeRule(m dsl.Matcher) {
+	m.Match(`common.ExecuteCLICommand($bin, $*_)`,
+		`ExecuteCLICommand($bin, $*_)`,
+		`exec.Command($bin, $*_)`,
+		`exec.CommandContext($_, $bin, $*_)`).
+		Where(m["bin"].Text.Matches(`^"(solana|cargo-build-sbf|anchor)`)).
+		Report(`run $bin through common.ExecuteCLICommandByExitCode: it writes to stderr on success`)
+}
