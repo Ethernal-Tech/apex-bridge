@@ -43,6 +43,13 @@ func (*BridgingRequestedProcessorImpl) PreValidate(tx *core.CardanoTx, appConfig
 func (p *BridgingRequestedProcessorImpl) ValidateAndAddClaim(
 	claims *cCore.BridgeClaims, tx *core.CardanoTx, appConfig *cCore.AppConfig,
 ) error {
+	// A bridging claim retried after a refund claim would never add the amount to the source chain,
+	// so a request that was refunded once stays a refund.
+	if tx.RefundTryCount > 0 {
+		return p.refundRequestProcessor.HandleBridgingProcessorError(
+			claims, tx, appConfig, nil, "refund already claimed for tx")
+	}
+
 	metadata, err := common.UnmarshalMetadata[common.BridgingRequestMetadata](common.MetadataEncodingTypeCbor, tx.Metadata)
 	if err != nil {
 		return p.refundRequestProcessor.HandleBridgingProcessorError(
