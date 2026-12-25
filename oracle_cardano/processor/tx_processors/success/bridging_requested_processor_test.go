@@ -8,6 +8,7 @@ import (
 
 	cardanotx "github.com/Ethernal-Tech/apex-bridge/cardano"
 	"github.com/Ethernal-Tech/apex-bridge/common"
+	"github.com/Ethernal-Tech/apex-bridge/oracle_cardano/chain"
 	"github.com/Ethernal-Tech/apex-bridge/oracle_cardano/core"
 	cCore "github.com/Ethernal-Tech/apex-bridge/oracle_common/core"
 	"github.com/Ethernal-Tech/cardano-infrastructure/indexer"
@@ -1075,5 +1076,82 @@ func TestBridgingRequestedProcessor(t *testing.T) {
 		require.Equal(t, strings.Join(receivers[0].Address, ""),
 			claims.BridgingRequestClaims[0].Receivers[1].DestinationAddress)
 		require.Equal(t, feeAddrBridgingAmount, claims.BridgingRequestClaims[0].Receivers[1].Amount.Uint64())
+	})
+
+	// The bridge contract adds a bridging request's amount to the source chain only when the
+	// claim's retry counter is zero, and a failed refund batch gives nothing back. Once a refund
+	// was claimed, a later bridging claim would leave the source chain undercounted, so the
+	// request has to stay a refund even if it passes validation now.
+	t.Run("ValidateAndAddClaim request stays a refund after its refund batch failed", func(t *testing.T) {
+		receivers := []sendtx.BridgingRequestMetadataTransaction{
+			{Address: sendtx.AddrToMetaDataAddr(vectorBridgingFeeAddr), Amount: minFeeForBridging},
+			{Address: sendtx.AddrToMetaDataAddr(validTestAddress), Amount: utxoMinValue},
+		}
+
+		metadata, err := common.SimulateRealMetadata(common.MetadataEncodingTypeCbor, common.BridgingRequestMetadata{
+			BridgingTxType:     sendtx.BridgingRequestType(common.BridgingTxTypeBridgingRequest),
+			DestinationChainID: common.ChainIDStrVector,
+			SenderAddr:         sendtx.AddrToMetaDataAddr(validTestAddress),
+			Transactions:       receivers,
+		})
+		require.NoError(t, err)
+
+		cardanoTx := &core.CardanoTx{
+			Tx: indexer.Tx{
+				Hash:     [32]byte(common.NewHashFromHexString("0x2244FF")),
+				Metadata: metadata,
+				Outputs: []*indexer.TxOutput{
+					{Address: primeBridgingAddr, Amount: minFeeForBridging + utxoMinValue},
+				},
+			},
+			OriginChainID: common.ChainIDStrPrime,
+		}
+
+		newAppConfig := func(maxAmountAllowedToBridge *big.Int) *cCore.AppConfig {
+			appConfig := getAppConfig(true)
+			appConfig.BridgingSettings.MaxAmountAllowedToBridge = maxAmountAllowedToBridge
+			appConfig.TryCountLimits = cCore.TryCountLimits{
+				MaxBatchTryCount:  70,
+				MaxSubmitTryCount: 50,
+				MaxRefundTryCount: 50,
+			}
+
+			return appConfig
+		}
+
+		chainInfos := make(map[string]*chain.CardanoChainInfo)
+
+		for _, cc := range newAppConfig(maxAmountAllowedToBridge).CardanoChains {
+			info := chain.NewCardanoChainInfo(cc)
+			info.ProtocolParams = protocolParameters
+			chainInfos[cc.ChainID] = info
+		}
+
+		proc := NewBridgingRequestedProcessor(
+			NewRefundRequestProcessor(hclog.NewNullLogger(), chainInfos), hclog.NewNullLogger())
+
+		// the request is above the allowed maximum, so it goes to refund
+		claims := &cCore.BridgeClaims{}
+
+		require.NoError(t, proc.ValidateAndAddClaim(claims, cardanoTx, newAppConfig(big.NewInt(1))))
+		require.Empty(t, claims.BridgingRequestClaims)
+		require.Len(t, claims.RefundRequestClaims, 1)
+		// the source chain was never credited, so the contract does not subtract the amount
+		require.False(t, claims.RefundRequestClaims[0].ShouldDecrementHotWallet)
+		require.Zero(t, claims.RefundRequestClaims[0].RetryCounter)
+
+		// the refund batch failed, and the maximum was raised in the meantime
+		cardanoTx.BatchTryCount = 1
+		cardanoTx.RefundTryCount = 1
+
+		claims = &cCore.BridgeClaims{}
+
+		require.NoError(t, proc.ValidateAndAddClaim(claims, cardanoTx, newAppConfig(maxAmountAllowedToBridge)))
+		require.Empty(t, claims.BridgingRequestClaims,
+			"a bridging claim with a non-zero retry counter does not add the amount to the source chain")
+		require.Len(t, claims.RefundRequestClaims, 1)
+		// a refund retry: the contract does not subtract the amount, even with the flag set
+		require.True(t, claims.RefundRequestClaims[0].ShouldDecrementHotWallet)
+		require.Equal(t, uint64(1), claims.RefundRequestClaims[0].RetryCounter)
 	})
 }

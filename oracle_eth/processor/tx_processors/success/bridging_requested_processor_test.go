@@ -848,4 +848,68 @@ func TestBridgingRequestedProcessor(t *testing.T) {
 			claims.BridgingRequestClaims[0].Receivers[1].DestinationAddress)
 		require.Equal(t, feeAddrBridgingAmount, claims.BridgingRequestClaims[0].Receivers[1].Amount.Uint64())
 	})
+
+	// The bridge contract adds a bridging request's amount to the source chain only when the
+	// claim's retry counter is zero, and a failed refund batch gives nothing back. Once a refund
+	// was claimed, a later bridging claim would leave the source chain undercounted, so the
+	// request has to stay a refund even if it passes validation now.
+	t.Run("ValidateAndAddClaim request stays a refund after its refund batch failed", func(t *testing.T) {
+		metadata, err := core.MarshalEthMetadata(core.BridgingRequestEthMetadata{
+			BridgingTxType:     common.BridgingTxTypeBridgingRequest,
+			DestinationChainID: common.ChainIDStrPrime,
+			SenderAddr:         "0x8F6DEd1A4F7B3f0a2B1Cd9bd2B3e4B0D1c9A1F2e",
+			Transactions: []core.BridgingRequestEthMetadataTransaction{
+				{Address: primeBridgingFeeAddr, Amount: common.DfmToWei(new(big.Int).SetUint64(minFeeForBridging))},
+				{Address: validTestAddress, Amount: common.DfmToWei(new(big.Int).SetUint64(utxoMinValue))},
+			},
+			FeeAmount: big.NewInt(0),
+		})
+		require.NoError(t, err)
+
+		ethTx := &core.EthTx{
+			Hash:          [32]byte(common.NewHashFromHexString("0x2244FF")),
+			Metadata:      metadata,
+			OriginChainID: common.ChainIDStrNexus,
+			Value:         common.DfmToWei(new(big.Int).SetUint64(utxoMinValue + minFeeForBridging)),
+		}
+
+		newAppConfig := func(maxAmountAllowedToBridge *big.Int) *oCore.AppConfig {
+			appConfig := getAppConfig(true)
+			appConfig.BridgingSettings.MaxAmountAllowedToBridge = maxAmountAllowedToBridge
+			appConfig.TryCountLimits = oCore.TryCountLimits{
+				MaxBatchTryCount:  70,
+				MaxSubmitTryCount: 50,
+				MaxRefundTryCount: 50,
+			}
+
+			return appConfig
+		}
+
+		proc := NewEthBridgingRequestedProcessor(
+			NewRefundRequestProcessor(hclog.NewNullLogger()), hclog.NewNullLogger())
+
+		// the request is above the allowed maximum, so it goes to refund
+		claims := &oCore.BridgeClaims{}
+
+		require.NoError(t, proc.ValidateAndAddClaim(claims, ethTx, newAppConfig(big.NewInt(1))))
+		require.Empty(t, claims.BridgingRequestClaims)
+		require.Len(t, claims.RefundRequestClaims, 1)
+		// the source chain was never credited, so the contract does not subtract the amount
+		require.False(t, claims.RefundRequestClaims[0].ShouldDecrementHotWallet)
+		require.Zero(t, claims.RefundRequestClaims[0].RetryCounter)
+
+		// the refund batch failed, and the maximum was raised in the meantime
+		ethTx.BatchTryCount = 1
+		ethTx.RefundTryCount = 1
+
+		claims = &oCore.BridgeClaims{}
+
+		require.NoError(t, proc.ValidateAndAddClaim(claims, ethTx, newAppConfig(maxAmountAllowedToBridge)))
+		require.Empty(t, claims.BridgingRequestClaims,
+			"a bridging claim with a non-zero retry counter does not add the amount to the source chain")
+		require.Len(t, claims.RefundRequestClaims, 1)
+		// a refund retry: the contract does not subtract the amount, even with the flag set
+		require.True(t, claims.RefundRequestClaims[0].ShouldDecrementHotWallet)
+		require.Equal(t, uint64(1), claims.RefundRequestClaims[0].RetryCounter)
+	})
 }
