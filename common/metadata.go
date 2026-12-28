@@ -78,10 +78,11 @@ var getAuxiliaryDataDecMode = sync.OnceValues(func() (cbor.DecMode, error) {
 		// nest arbitrarily deep. cardano-ledger applies no depth counter, so the only
 		// bound is max_tx_size; the default of 32 is far below it. The counter
 		// is per message, so one deep script makes the whole envelope - metadata
-		// included - undecodable, and the bridging request is dropped as invalid. This
-		// is the same limit, for the same reason, as the gouroboros fork go.mod points
-		// at. 65535 is the maximum fxamacker allows and stays finite because decoding
-		// recurses on the Go stack.
+		// included - undecodable, and the bridging request is dropped as invalid. The
+		// indexer's gouroboros decoder caps nesting at its own cbor.MaxNestedLevels
+		// (16384, derived from max_tx_size) before a tx reaches this code, so this
+		// limit only has to be at least that. 65535 is the maximum fxamacker allows
+		// and stays finite because decoding recurses on the Go stack.
 		MaxNestedLevels: 65535,
 	}.DecMode()
 })

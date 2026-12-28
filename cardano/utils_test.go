@@ -10,7 +10,7 @@ import (
 	"github.com/Ethernal-Tech/cardano-infrastructure/indexer"
 	"github.com/Ethernal-Tech/cardano-infrastructure/wallet"
 	"github.com/Ethernal-Tech/cardano-infrastructure/wallet/bech32"
-	"github.com/blinklabs-io/gouroboros/base58"
+	"github.com/btcsuite/btcd/btcutil/base58"
 	"github.com/fxamacker/cbor/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
