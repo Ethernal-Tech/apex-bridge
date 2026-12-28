@@ -6,7 +6,7 @@ require (
 	github.com/DataDog/dd-trace-go/v2 v2.12.0
 	github.com/Ethernal-Tech/blockchain-event-tracker v0.0.0-20261023113908-ed976452bc2d
 	github.com/Ethernal-Tech/bn256 v0.0.0-20240711150404-47c82e53dd19
-	github.com/Ethernal-Tech/cardano-infrastructure v0.0.0-20261228183829-c0ed523ad6ca
+	github.com/Ethernal-Tech/cardano-infrastructure v0.0.0-20261228193326-229e8db6d68a
 	github.com/Ethernal-Tech/ethgo v0.0.0-20240902085129-307ec04e3e94
 	github.com/Ethernal-Tech/solana-infrastructure v0.0.0-20261214161437-b9ef67f77511
 	github.com/btcsuite/btcd/btcutil v1.2.0

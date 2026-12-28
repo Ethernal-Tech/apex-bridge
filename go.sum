@@ -56,8 +56,8 @@ github.com/Ethernal-Tech/blockchain-event-tracker v0.0.0-20261023113908-ed976452
 github.com/Ethernal-Tech/blockchain-event-tracker v0.0.0-20261023113908-ed976452bc2d/go.mod h1:PVyFIDYImtT8fzpX5Q9xLi0TqAVENf5oif0uxvBQbXU=
 github.com/Ethernal-Tech/bn256 v0.0.0-20240711150404-47c82e53dd19 h1:a96KsZz67W/Nn6Kx55A4eaMngFNsm5A5A6MRYF2xu8U=
 github.com/Ethernal-Tech/bn256 v0.0.0-20240711150404-47c82e53dd19/go.mod h1:ikj6EuZ/ISPyR1DYKnqoE5F2geyI3KzVllndxg7vFs8=
-github.com/Ethernal-Tech/cardano-infrastructure v0.0.0-20261228183829-c0ed523ad6ca h1:5AytJtnpXTqzd1U2iy8Dgtn2C5XlAFWLTZTkbmDTRnQ=
-github.com/Ethernal-Tech/cardano-infrastructure v0.0.0-20261228183829-c0ed523ad6ca/go.mod h1:SAkdmxvuwtx6ueQTr2k8viYqkUbh9IQHGfFZP4QDxzY=
+github.com/Ethernal-Tech/cardano-infrastructure v0.0.0-20261228193326-229e8db6d68a h1:CBt41XrVZcRdSMo8nfPWsDjauza0exUoJQBQ2nMVyvw=
+github.com/Ethernal-Tech/cardano-infrastructure v0.0.0-20261228193326-229e8db6d68a/go.mod h1:SAkdmxvuwtx6ueQTr2k8viYqkUbh9IQHGfFZP4QDxzY=
 github.com/Ethernal-Tech/ethgo v0.0.0-20240902085129-307ec04e3e94 h1:xUvsP9JPf8BKZ0ZJt0kC0UlernoKTkAzm4JVo4Mig/M=
 github.com/Ethernal-Tech/ethgo v0.0.0-20240902085129-307ec04e3e94/go.mod h1:B8gumPuc8eynSJmAcMd2CEjhlOSE8CynwFx9G3AlaQ8=
 github.com/Ethernal-Tech/solana-infrastructure v0.0.0-20261214161437-b9ef67f77511 h1:mZoJA6Slcbh5fCPpUuxLffNpoz1O5kRk9DQGQHAMf1I=
