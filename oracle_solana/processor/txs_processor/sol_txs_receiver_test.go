@@ -49,7 +49,7 @@ func TestParseHotWalletIncrementEvent(t *testing.T) {
 	})
 
 	t.Run("unknown token mint", func(t *testing.T) {
-		_, err := receiver.parseHotWalletIncrementEvent(common.ChainIDStrSolana, tracker.EventNotification{
+		tx, err := receiver.parseHotWalletIncrementEvent(common.ChainIDStrSolana, tracker.EventNotification{
 			EventName: core.HotWalletIncrementEvent,
 			EventData: &skyline.HotWalletIncrementEvent{
 				Sender: solana.NewWallet().PublicKey(),
@@ -57,7 +57,26 @@ func TestParseHotWalletIncrementEvent(t *testing.T) {
 				Amount: 10,
 			},
 		})
-		require.ErrorContains(t, err, "failed to get token id by mint")
+		require.NoError(t, err)
+		require.Nil(t, tx)
+	})
+
+	t.Run("unknown token mint does not stop the tracker", func(t *testing.T) {
+		// no expectations: any db call fails the test
+		db := &core.SolanaTxsProcessorDBMock{}
+		receiver := NewSolTxsReceiver(appConfig, db, nil, nil, hclog.NewNullLogger())
+
+		err := receiver.NewUnprocessedEvent(common.ChainIDStrSolana, tracker.EventNotification{
+			EventName:   core.HotWalletIncrementEvent,
+			TxSignature: solana.Signature{4, 5, 6},
+			EventData: &skyline.HotWalletIncrementEvent{
+				Sender: solana.NewWallet().PublicKey(),
+				Mint:   solana.NewWallet().PublicKey(),
+				Amount: 10,
+			},
+		})
+		require.NoError(t, err)
+		db.AssertExpectations(t)
 	})
 
 	t.Run("valid", func(t *testing.T) {

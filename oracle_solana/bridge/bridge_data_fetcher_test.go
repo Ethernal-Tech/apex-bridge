@@ -117,6 +117,100 @@ func TestSolanaBridgeDataFetcher(t *testing.T) {
 		expectedTx, err := fetcher.FetchExpectedTx(common.ChainIDStrSolana)
 		require.Error(t, err)
 		require.ErrorContains(t, err, "failed to unmarshal payload")
+		require.ErrorContains(t, err, "legacy layout")
+		require.Nil(t, expectedTx)
+	})
+
+	// the legacy layout is the current one without ExpirySlot, its last 8 bytes
+	legacyRawPayload := func(t *testing.T, payload sendtx.SolanaPayload) []byte {
+		t.Helper()
+
+		raw, err := payload.Marshal()
+		require.NoError(t, err)
+
+		return raw[:len(raw)-8]
+	}
+
+	t.Run("FetchExpectedTx accepts a batch signed in the legacy layout", func(t *testing.T) {
+		chainID := common.ChainIDStrSolana
+		batchID := uint64(2055)
+		blockNumber := uint64(1_000)
+		blockhash := solana.Hash(solana.NewWallet().PublicKey())
+
+		rawPayload := legacyRawPayload(t, sendtx.SolanaPayload{
+			Blockhash: blockhash,
+			Receivers: []sendtx.PayloadReceiver{{Address: [32]byte{7}}},
+			FeeAmount: 11,
+			BatchID:   batchID,
+		})
+
+		bridgeSC := &eth.OracleBridgeSmartContractMock{}
+		bridgeSC.On("GetRawTransactionFromLastBatch").Return(rawPayload, nil).Once()
+
+		// no GetBlockBySlot: a legacy batch has no expiry slot to check
+		indexerDB := &solanaTxsStore.MockStorageHandler{}
+		indexerDB.On("GetBlockNumberByBlockhash", blockhash).Return(blockNumber, nil).Once()
+
+		fetcher := NewSolanaBridgeDataFetcher(context.Background(), bridgeSC,
+			map[string]solanaTxsStore.StorageHandler{chainID: indexerDB}, hclog.NewNullLogger(), appConfig)
+
+		expectedTx, err := fetcher.FetchExpectedTx(chainID)
+		require.NoError(t, err)
+		require.NotNil(t, expectedTx)
+
+		expectedMetadata, err := core.MarshalSolMetadata(core.BatchExecutedSolMetadata{
+			BridgingTxType: common.BridgingTxTypeBatchExecution,
+			BatchNonceID:   batchID,
+		})
+		require.NoError(t, err)
+
+		require.Equal(t, sha256.Sum256(rawPayload), expectedTx.Hash)
+		require.Equal(t, blockNumber+sol.BatchTTLOffset, expectedTx.TTL)
+		require.Equal(t, expectedMetadata, expectedTx.Metadata)
+
+		bridgeSC.AssertExpectations(t)
+		indexerDB.AssertExpectations(t)
+	})
+
+	t.Run("FetchExpectedTx rejects a legacy layout with trailing bytes", func(t *testing.T) {
+		rawPayload := append(legacyRawPayload(t, sendtx.SolanaPayload{
+			Blockhash: solana.Hash(solana.NewWallet().PublicKey()),
+			BatchID:   42,
+		}), 1, 2, 3, 4)
+
+		bridgeSC := &eth.OracleBridgeSmartContractMock{}
+		bridgeSC.On("GetRawTransactionFromLastBatch").Return(rawPayload, nil).Once()
+
+		fetcher := NewSolanaBridgeDataFetcher(context.Background(), bridgeSC, emptyIndexerDbs, hclog.NewNullLogger(), appConfig)
+
+		expectedTx, err := fetcher.FetchExpectedTx(common.ChainIDStrSolana)
+		require.ErrorContains(t, err, "4 trailing bytes")
+		require.Nil(t, expectedTx)
+	})
+
+	t.Run("FetchExpectedTx rejects a legacy layout cut off in a receiver", func(t *testing.T) {
+		blockhash := solana.Hash(solana.NewWallet().PublicKey())
+		first := sendtx.PayloadReceiver{Address: [32]byte{7}}
+		second := sendtx.PayloadReceiver{Address: [32]byte{8}}
+
+		raw := legacyRawPayload(t, sendtx.SolanaPayload{
+			Blockhash: blockhash, Receivers: []sendtx.PayloadReceiver{first, second}, BatchID: 42,
+		})
+		// the payload with only the first receiver, minus FeeAmount and BatchID, ends where the second
+		// receiver starts; cut in the middle of its address
+		secondStart := len(legacyRawPayload(t, sendtx.SolanaPayload{
+			Blockhash: blockhash, Receivers: []sendtx.PayloadReceiver{first}, BatchID: 42,
+		})) - 16
+		rawPayload := raw[:secondStart+16]
+
+		bridgeSC := &eth.OracleBridgeSmartContractMock{}
+		bridgeSC.On("GetRawTransactionFromLastBatch").Return(rawPayload, nil).Once()
+
+		fetcher := NewSolanaBridgeDataFetcher(context.Background(), bridgeSC, emptyIndexerDbs, hclog.NewNullLogger(), appConfig)
+
+		expectedTx, err := fetcher.FetchExpectedTx(common.ChainIDStrSolana)
+		require.ErrorContains(t, err, "failed to unmarshal payload")
+		require.ErrorContains(t, err, "legacy layout")
 		require.Nil(t, expectedTx)
 	})
 
@@ -248,11 +342,13 @@ func TestSolanaBridgeDataFetcher(t *testing.T) {
 		chainID := common.ChainIDStrSolana
 		batchID := uint64(42)
 		blockNumber := uint64(1_000)
+		blockSlot := uint64(1_100)
 		blockhash := solana.Hash(solana.NewWallet().PublicKey())
 
 		payload := sendtx.SolanaPayload{
-			Blockhash: blockhash,
-			BatchID:   batchID,
+			Blockhash:  blockhash,
+			BatchID:    batchID,
+			ExpirySlot: blockSlot + sol.BatchTTLOffset,
 		}
 		rawPayload, err := payload.Marshal()
 		require.NoError(t, err)
@@ -265,6 +361,9 @@ func TestSolanaBridgeDataFetcher(t *testing.T) {
 		indexerDB := &solanaTxsStore.MockStorageHandler{}
 		indexerDB.On("GetBlockNumberByBlockhash", blockhash).
 			Return(blockNumber, nil).
+			Once()
+		indexerDB.On("GetBlockBySlot", blockSlot).
+			Return(solanaTxsStore.BlockPoint{BlockSlot: blockSlot, BlockHash: blockhash, BlockNumber: blockNumber}, nil).
 			Once()
 
 		indexerDbs := map[string]solanaTxsStore.StorageHandler{
@@ -288,11 +387,80 @@ func TestSolanaBridgeDataFetcher(t *testing.T) {
 
 		require.Equal(t, chainID, expectedTx.ChainID)
 		require.Equal(t, expectedHash, expectedTx.Hash)
-		require.Equal(t, blockNumber+TTLOfset, expectedTx.TTL)
+		require.Equal(t, blockNumber+sol.BatchTTLOffset, expectedTx.TTL)
 		require.Equal(t, expectedMetadata, expectedTx.Metadata)
 		require.EqualValues(t, 0, expectedTx.Priority)
 
 		bridgeSC.AssertExpectations(t)
 		indexerDB.AssertExpectations(t)
+	})
+
+	t.Run("FetchExpectedTx rejects an expiry slot from another batch TTL", func(t *testing.T) {
+		chainID := common.ChainIDStrSolana
+		blockSlot := uint64(1_100)
+		blockhash := solana.Hash(solana.NewWallet().PublicKey())
+
+		tests := map[string]struct {
+			expirySlot uint64
+			queried    uint64
+			stored     solanaTxsStore.BlockPoint
+		}{
+			// a longer signed TTL: the oracle would declare the batch failed before its expiry slot
+			"longer TTL, the queried slot walks back to the blockhash's block": {
+				expirySlot: blockSlot + sol.BatchTTLOffset + 5,
+				queried:    blockSlot + 5,
+				stored:     solanaTxsStore.BlockPoint{BlockSlot: blockSlot, BlockHash: blockhash},
+			},
+			"shorter TTL, another block": {
+				expirySlot: blockSlot + sol.BatchTTLOffset - 5,
+				queried:    blockSlot - 5,
+				stored:     solanaTxsStore.BlockPoint{BlockSlot: blockSlot - 5, BlockHash: solana.Hash{1}},
+			},
+		}
+
+		for name, tc := range tests {
+			t.Run(name, func(t *testing.T) {
+				rawPayload, err := sendtx.SolanaPayload{
+					Blockhash: blockhash, BatchID: 42, ExpirySlot: tc.expirySlot,
+				}.Marshal()
+				require.NoError(t, err)
+
+				bridgeSC := &eth.OracleBridgeSmartContractMock{}
+				bridgeSC.On("GetRawTransactionFromLastBatch").Return(rawPayload, nil).Once()
+
+				indexerDB := &solanaTxsStore.MockStorageHandler{}
+				indexerDB.On("GetBlockNumberByBlockhash", blockhash).Return(uint64(1_000), nil).Once()
+				indexerDB.On("GetBlockBySlot", tc.queried).Return(tc.stored, nil).Once()
+
+				fetcher := NewSolanaBridgeDataFetcher(context.Background(), bridgeSC,
+					map[string]solanaTxsStore.StorageHandler{chainID: indexerDB}, hclog.NewNullLogger(), appConfig)
+
+				expectedTx, err := fetcher.FetchExpectedTx(chainID)
+				require.ErrorContains(t, err, "slots after the block of blockhash")
+				require.Nil(t, expectedTx)
+				indexerDB.AssertExpectations(t)
+			})
+		}
+	})
+
+	t.Run("FetchExpectedTx rejects an expiry slot below the batch TTL", func(t *testing.T) {
+		chainID := common.ChainIDStrSolana
+		blockhash := solana.Hash(solana.NewWallet().PublicKey())
+
+		rawPayload, err := sendtx.SolanaPayload{Blockhash: blockhash, BatchID: 42, ExpirySlot: 10}.Marshal()
+		require.NoError(t, err)
+
+		bridgeSC := &eth.OracleBridgeSmartContractMock{}
+		bridgeSC.On("GetRawTransactionFromLastBatch").Return(rawPayload, nil).Once()
+
+		indexerDB := &solanaTxsStore.MockStorageHandler{}
+		indexerDB.On("GetBlockNumberByBlockhash", blockhash).Return(uint64(1_000), nil).Once()
+
+		fetcher := NewSolanaBridgeDataFetcher(context.Background(), bridgeSC,
+			map[string]solanaTxsStore.StorageHandler{chainID: indexerDB}, hclog.NewNullLogger(), appConfig)
+
+		expectedTx, err := fetcher.FetchExpectedTx(chainID)
+		require.ErrorContains(t, err, "lower than the batch TTL")
+		require.Nil(t, expectedTx)
 	})
 }
