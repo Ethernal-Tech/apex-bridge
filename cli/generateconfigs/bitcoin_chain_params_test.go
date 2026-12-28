@@ -72,6 +72,7 @@ func TestBitcoinChainParams_DefaultsAndOutput(t *testing.T) {
 	require.EqualValues(t, 1, chain["maxFeeUtxoCount"])
 	require.EqualValues(t, 10_000_000_000_000, chain["minFeeForBridging"])     // 1000 sat in wei
 	require.EqualValues(t, 100_000_000, chain["maxAmountAllowedToBridgeSats"]) // 1 BTC
+	require.EqualValues(t, 1, chain["minColCoinsAllowedToBridge"])
 
 	feeRate := chain["feeRate"].(map[string]any)
 	require.EqualValues(t, 120, feeRate["batchMultiplierPct"])
@@ -375,6 +376,30 @@ func TestBitcoinChainParams_MaxAmountSats(t *testing.T) {
 	vc := readJSONFile(t, filepath.Join(dir, "vc.json"))
 	chain := vc["bitcoinChains"].(map[string]any)["bitcoin"].(map[string]any)
 	require.EqualValues(t, 2_500_000, chain["maxAmountAllowedToBridgeSats"])
+}
+
+// AD-1313: cardano-api refuses every transfer from a chain whose minimum is 0, which is what
+// generate-configs wrote for Bitcoin.
+func TestBitcoinChainParams_MinAmountSats(t *testing.T) {
+	t.Parallel()
+
+	for _, args := range [][]string{
+		{"--" + btcMinAmountSatsFlag, "0"},
+		{"--" + btcMinAmountSatsFlag, "2001", "--" + btcMaxAmountSatsFlag, "2000"},
+	} {
+		require.ErrorContains(t, newBitcoinParams(t, t.TempDir(), args...).validateFlags(), btcMinAmountSatsFlag, args)
+	}
+
+	dir := t.TempDir()
+	p := newBitcoinParams(t, dir, "--"+btcMinAmountSatsFlag, "1000")
+	require.NoError(t, p.validateFlags())
+
+	_, err := p.Execute(nil)
+	require.NoError(t, err)
+
+	vc := readJSONFile(t, filepath.Join(dir, "vc.json"))
+	chain := vc["bitcoinChains"].(map[string]any)["bitcoin"].(map[string]any)
+	require.EqualValues(t, 1000, chain["minColCoinsAllowedToBridge"])
 }
 
 // AD-1270: the output loads through the validator components loader and passes the network
